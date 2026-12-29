@@ -1,0 +1,7 @@
+*.stripped
+*.o
+*.a
+*.so
+target/
+.DS_Store
+._*

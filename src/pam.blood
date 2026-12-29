@@ -1,0 +1,144 @@
+namespace omarchy_shell
+
+pub struct LockPin {
+    pub digits: Vec<u8> = [],
+    pub busy: bool = false,
+    pub failed: u32 = 0,
+    pub error: bool = false,
+    priv seq: u64 = 0,
+}
+
+priv fn lock_message(pin: LockPin) -> str {
+    if pin.busy { "Checking..." } else if pin.error { "Authentication failed (${pin.failed})" } else { "" }
+}
+
+priv fn pin_clear(mut pin: LockPin) needs { OsSys } {
+    let n = pin.digits.len()
+    if n > 0 { OsSys.erase(mut pin.digits.slice_mut(0,n)) }
+    pin.digits.clear()
+    pin.error = false
+}
+
+priv fn pin_reset(mut pin: LockPin) needs { OsSys } {
+    pin_clear(mut pin)
+    pin.seq = pin.seq.wrapping_add(1)
+    pin.busy = false
+    pin.failed = 0
+}
+
+priv fn pin_digit(mut pin: LockPin, digit: u8) {
+    if pin.busy || digit > 9 || pin.digits.len() >= 6 { return }
+    if pin.digits.is_empty() { pin.digits = Vec.with_capacity<u8>(6) }
+    pin.error = false
+    pin.digits.push(48+digit)
+    if pin.digits.len() == 6 {
+        pin.busy = true
+        pin.seq = pin.seq.wrapping_add(1)
+    }
+}
+
+priv fn pin_backspace(mut pin: LockPin) {
+    if pin.busy { return }
+    pin.error = false
+    let n = pin.digits.len()
+    if n == 0 { return }
+    pin.digits[n-1] = 0
+    let _ = try pin.digits.pop()
+}
+
+priv fn pin_key(mut pin: LockPin, key: u32, ctrl: bool) needs { OsSys } {
+    if pin.busy { return }
+    if key == KEY_ESC || (ctrl && key == 22) { return pin_clear(mut pin) }
+    if key == KEY_BACKSPACE || key == 111 { return pin_backspace(mut pin) }
+    if key >= 2 && key <= 11 { return pin_digit(mut pin,((key-1)%10).to_u8()) }
+    let digit: u8 = match key {
+        71 => 7, 72 => 8, 73 => 9, 75 => 4, 76 => 5, 77 => 6,
+        79 => 1, 80 => 2, 81 => 3, 82 => 0, _ => return,
+    }
+    pin_digit(mut pin,digit)
+}
+
+@derive(Copy)
+pub enum PamMode { System, Fixed { expected: u32 } }
+
+priv struct PamJob { priv seq: u64, priv secret: Vec<u8> }
+@derive(Copy)
+priv struct PamReply { priv seq: u64, priv ok: bool }
+
+priv fn pam_verify(mode: PamMode, secret: Vec<u8>) -> bool needs { OsSys } {
+    if secret.len() != 6 { return false }
+    if mode is .Fixed(expected) {
+        let value = 0u32
+        for b in secret { value = value*10+b.to_u32()-48 }
+        return value == expected
+    }
+    let user = Vec.filled<u8>(1024,0)
+    let n = OsSys.current_user(mut user.slice_mut(0,1024))
+    if n <= 0 { return false }
+    let rc = OsSys.pam_authenticate("omarchy-lock-password",user.view_of()[..n.to_u64()],secret)
+    rc == 1 || (rc == -1 && OsSys.pam_helper(secret) == 1)
+}
+
+pub linear struct PamWorker {
+    priv jobs: std.sync.Channel<PamJob>,
+    priv results: std.sync.Channel<PamReply>,
+    priv thread: std.sys.Thread<()>,
+}
+
+priv linear struct PamEndpoints {
+    priv jobs: std.sync.Receiver<PamJob>,
+    priv results: std.sync.Sink<PamReply>,
+    priv mode: PamMode,
+}
+
+priv fn pam_release(move ep: PamEndpoints) {
+    let PamEndpoints { jobs,results,.. } = move ep
+    std.sync.Receiver.release(move jobs)
+    std.sync.Sink.release(move results)
+}
+
+priv fn pam_thread(move ep: PamEndpoints) needs { OsSys } {
+    loop {
+        let job = ep.jobs.recv() ?? break
+        let ok = pam_verify(ep.mode,job.secret)
+        OsSys.erase(mut job.secret.slice_mut(0,6))
+        if ep.results.try_send(PamReply { seq: job.seq,ok }).is_ok() { OsSys.wake_signal() }
+    }
+    pam_release(move ep)
+}
+
+pub fn pam_worker_start(mode: PamMode) -> Option<PamWorker> needs { std.sys.Threads, OsSys } {
+    let jobs = std.sync.Channel.new<PamJob>(0)
+    let results = std.sync.Channel.new<PamReply>(0)
+    let receiver = jobs.with_receiver { rx => rx.share() }
+    let ep = PamEndpoints { jobs: move receiver,results: results.sink(),mode }
+    let options = std.sys.Thread.Options { name: .Some("lock-pam") }
+    match std.sys.Thread.spawn(move ep,options,{ move arg => pam_thread(move arg) }) {
+        .Ok(thread) => .Some(PamWorker { jobs: move jobs,results: move results,thread: move thread }),
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg,.. } = move err
+            pam_release(move arg)
+            std.sync.Channel.release(move jobs)
+            std.sync.Channel.release(move results)
+            .None
+        },
+    }
+}
+
+pub fn pam_worker_stop(move worker: PamWorker) {
+    let PamWorker { jobs,results,thread } = move worker
+    jobs.close()
+    std.sys.Thread.join(move thread)
+    results.close()
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move results)
+}
+
+priv fn pin_result(mut pin: LockPin, reply: PamReply) -> bool {
+    if !pin.busy || pin.seq != reply.seq { return false }
+    pin.busy = false
+    if reply.ok { return true }
+    pin.error = true
+    if pin.failed < 4294967295u32 { pin.failed += 1 }
+    false
+}

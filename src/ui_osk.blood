@@ -1,0 +1,329 @@
+namespace omarchy_shell
+
+pub const OSK_HEIGHT: f32 = 264.0
+priv const OSK_GAP: f32 = 6.0
+
+@derive(Copy, Eq)
+pub enum OskLayer { Alpha, Numbers, Symbols }
+
+pub fn osk_layer_as_str(layer: OskLayer) -> str {
+    match layer { .Alpha => "alpha", .Numbers => "numbers", .Symbols => "symbols" }
+}
+
+@derive(Copy, Eq)
+pub enum ShiftMode { Off, OneShot, CapsLock }
+
+@derive(Copy, Eq)
+pub enum OskKey {
+    Char { ch: u32 }, Shift, Ctrl, Alt, Home, End, Delete, Backspace, Enter, Space, Tab, Esc,
+    ArrowLeft, ArrowRight, ArrowUp, ArrowDown, Layer { layer: OskLayer }, Hide,
+}
+
+@derive(Copy)
+pub struct OskState {
+    pub visible: bool,
+    pub layer: OskLayer,
+    pub shift: ShiftMode,
+    pub held: u32 = 0,
+    pub sticky: u32 = 0,
+    pub last_shift_tap: Option<u64>,
+    pub backspace_held_since: Option<u64>,
+    pub last_repeat: Option<u64>,
+}
+
+pub fn osk_state_default() -> OskState {
+    OskState { visible: false, layer: .Alpha, shift: .Off, last_shift_tap: .None, backspace_held_since: .None, last_repeat: .None }
+}
+
+pub fn osk_tap_shift(mut s: OskState, now_ms: u64) {
+    if s.shift == .Off {
+        s.shift = .OneShot
+        s.last_shift_tap = .Some(now_ms)
+    } else {
+        let double = s.shift == .OneShot && s.last_shift_tap is .Some(t) && now_ms <= t + 400
+        s.shift = if double { .CapsLock } else { .Off }
+        s.last_shift_tap = .None
+    }
+}
+
+pub fn osk_consume_oneshot(mut s: OskState) -> bool {
+    let changed = s.sticky != 0
+    s.sticky = 0
+    if s.shift != .OneShot { return changed }
+    s.shift = .Off
+    s.last_shift_tap = .None
+    true
+}
+
+pub fn osk_set_layer(mut s: OskState, layer: OskLayer) {
+    s.layer = layer
+    let _ = osk_consume_oneshot(mut s)
+}
+
+pub fn osk_hold_backspace(mut s: OskState, now_ms: u64) {
+    s.backspace_held_since = .Some(now_ms)
+    s.last_repeat = .None
+}
+
+pub fn osk_release_backspace(mut s: OskState) {
+    s.backspace_held_since = .None
+    s.last_repeat = .None
+}
+
+pub fn osk_repeat_at(s: OskState) -> Option<u64> {
+    let held = s.backspace_held_since?
+    if s.last_repeat is .Some(last) { .Some(last + 75) } else { .Some(held + 420) }
+}
+
+pub fn osk_should_repeat(s: OskState, now_ms: u64) -> bool {
+    osk_repeat_at(s) is .Some(at) && now_ms >= at
+}
+
+pub fn osk_reset(mut s: OskState) {
+    let visible = s.visible
+    s = osk_state_default()
+    s.visible = visible
+}
+
+priv fn osk_cell(unit: f32, v: f32, row: u64, x: f32, span: f32) -> Rect {
+    let y: f32 = if row == 0 { 5.0 } else { 49.0 + (row - 1).to_f32() * 52.0 }
+    let h: f32 = if row == 0 { 44.0 } else if row == 4 { 54.0 } else { 52.0 }
+    let left = OSK_GAP * 0.5 + x * unit
+    let right = OSK_GAP * 0.5 + (x + span) * unit
+    rect(left, y * v, right - left, h * v)
+}
+
+// Six 44 pt rows fit the same exclusive zone on narrow outputs. Keep
+// navigation beside Space when the utility strip cannot fit across the top.
+priv fn osk_compact(mut keys: Vec<(Rect,OskKey)>, w: f32, h: f32, layer: OskLayer) {
+    let height = h/6.0
+    if w >= 446.0 {
+        for i in 0..keys.len() {
+            let (r,key) = keys[i]
+            if i < 12 {
+                r.x = (i%6).to_f32()*w/6.0
+                r.w = w/6.0
+                r.y = (i/6).to_f32()*height
+            } else {
+                r.y = (2.0+std.f32.floor((r.y*OSK_HEIGHT/h-48.0)/52.0))*height
+            }
+            r.h = height
+            keys[i] = (r,key)
+        }
+        return
+    }
+    let narrow = w < 352.0
+    let columns = if narrow { 7u64 } else { 8u64 }
+    let order: Vec<OskKey> = [.Esc,.Tab,.Ctrl,.Alt,.Home,.End]
+    if !narrow { order.push(.Delete) }
+    order.push(.Hide)
+    for i in 12..38u64 {
+        let key = keys[i].1
+        // On seven-column devices use a duplicate punctuation slot for Del.
+        if narrow && ((layer == .Numbers && key == .Char(63)) || (layer == .Symbols && key == .Char(39))) { key = .Delete }
+        order.push(key)
+    }
+    order.push(keys[38].1)
+    if !narrow {
+        order.push(.Char(44))
+        order.push(.Char(46))
+    }
+    order.push(.Backspace)
+    order.push(keys[40].1)
+    for k in [OskKey.ArrowLeft,.ArrowDown,.ArrowUp,.ArrowRight,.Space,.Enter] { order.push(k) }
+    keys.clear()
+    let y = 0u64
+    let x = 0u64
+    for key in order {
+        let n = if !narrow && y == 4 { 6u64 } else if y == 5 { 7u64 } else { columns }
+        let left = x.to_f32()*w/n.to_f32()
+        let right = (x+1).to_f32()*w/n.to_f32()
+        keys.push((rect(left,y.to_f32()*height,right-left,height),key))
+        x += 1
+        if x == n {
+            x = 0
+            y += 1
+        }
+    }
+}
+
+pub fn osk_key_rects(w: f32, h: f32, state: OskState) -> Vec<(Rect, OskKey)> {
+    let unit = (w - OSK_GAP) / 10.0
+    let v = h / OSK_HEIGHT
+    let keys = Vec.with_capacity<(Rect, OskKey)>(48)
+    let utility: Vec<OskKey> = [.Esc,.Tab,.Ctrl,.Alt,.Home,.End,.Delete,.ArrowLeft,.ArrowDown,.ArrowUp,.ArrowRight,.Hide]
+    for i in 0..utility.len() {
+        keys.push((osk_cell((w-OSK_GAP)/12.0,v,0,i.to_f32(),1.0),utility[i]))
+    }
+    let rows: Vec<str> = match state.layer {
+        .Alpha => ["qwertyuiop", "asdfghjkl", "zxcvbnm"],
+        .Numbers => ["1234567890", "-/:\x3b()$&@\"", ".,?!'_"],
+        .Symbols => ["[]{}#%^*+=", "_\\|~<>\x60!?'", ".,?!'\x3b"],
+    }
+    for i in 0..3u64 {
+        let n = rows[i].len()
+        let indent: f32 = if i == 2 { 1.5 } else { (10.0 - n.to_f32()) * 0.5 }
+        let span: f32 = if i == 2 { 7.0 / n.to_f32() } else { 1.0 }
+        for j in 0..n {
+            let ch = rows[i].byte(j).to_u32()
+            if (osk_mods(state) & MOD_SHIFT) != 0 && ch >= 97 && ch <= 122 { ch -= 32 }
+            keys.push((osk_cell(unit, v, i + 1, indent + j.to_f32() * span, span), .Char(ch)))
+        }
+    }
+    let left: OskKey = match state.layer {
+        .Alpha => .Shift, .Numbers => .Layer(.Symbols), .Symbols => .Layer(.Numbers),
+    }
+    let next: OskLayer = if state.layer == .Alpha { .Numbers } else { .Alpha }
+    keys.push((osk_cell(unit, v, 3, 0.0, 1.5), left))
+    keys.push((osk_cell(unit, v, 3, 8.5, 1.5), .Backspace))
+    keys.push((osk_cell(unit, v, 4, 0.0, 1.5), .Layer(next)))
+    keys.push((osk_cell(unit, v, 4, 1.5, 1.0), .Char(44)))
+    keys.push((osk_cell(unit, v, 4, 2.5, 5.0), .Space))
+    keys.push((osk_cell(unit, v, 4, 7.5, 1.0), .Char(46)))
+    keys.push((osk_cell(unit, v, 4, 8.5, 1.5), .Enter))
+    if w < 534.0 { osk_compact(mut keys,w,h,state.layer) }
+    move keys
+}
+
+priv fn osk_key_colors(t: Theme, key: OskKey, shift: ShiftMode, down: bool) -> (u32, u32, u32) {
+    let c = t.palette
+    let cap = theme_card_rgb(t)
+    let edge = theme_border_rgb(t)
+    if down {
+        let fill = mix_rgb(cap, c.accent, 0.3)
+        return (fill, c.accent, theme_ink_on(t, fill))
+    }
+    if key == .Shift && shift != .Off {
+        let hue = if shift == .OneShot { c.accent } else { c.cyan }
+        let fill = mix_rgb(cap, hue, 0.2)
+        return (fill, hue, theme_hue_on(t, hue, fill))
+    }
+    match key {
+        .Enter => (c.accent, c.accent, theme_on_accent(t)),
+        .Char { .. } => (cap, edge, theme_text_on(t, c.bright_foreground, cap)),
+        .Space => (cap, edge, theme_subtext_on(t, c.foreground, cap)),
+        _ => {
+            let fill = theme_elevated_rgb(t)
+            (fill, edge, theme_text_on(t, c.foreground, fill))
+        },
+    }
+}
+
+priv fn osk_arrow(mut p: Painter, x: f32, y: f32, dx: f32, dy: f32, ink: u32) {
+    let tx = x + 7.0 * dx
+    let ty = y + 7.0 * dy
+    painter_line(mut p, x - 7.0 * dx, y - 7.0 * dy, tx, ty, 1.6, ink)
+    for side in [-4.5f32, 4.5f32] {
+        painter_line(mut p, tx - 4.5 * dx + side * dy, ty - 4.5 * dy + side * dx, tx, ty, 1.6, ink)
+    }
+}
+
+priv fn osk_draw_key(mut p: Painter, t: Theme, r: Rect, key: OskKey, s: OskState, down: bool) needs { GlSys } {
+    let (fill, edge, ink) = osk_key_colors(t, key, s.shift, down)
+    ui_outlined(mut p, t, r, 9.0, fill, edge)
+    let x = r.x + r.w * 0.5
+    let y = r.y + r.h * 0.5
+    let word = t.font.subtitle
+    match key {
+        .Char { ch } => {
+            let label = ""
+            std.text.push_scalar(mut label, ch)
+            ui_centered(mut p, r, label, t.font.scale(20.0), ink)
+        },
+        .Space => ui_centered(mut p, r, "space", word, ink),
+        .Ctrl => ui_centered(mut p,r,"Ctrl",word,ink),
+        .Alt => ui_centered(mut p,r,"Alt",word,ink),
+        .Home => ui_centered(mut p,r,"Home",word,ink),
+        .End => ui_centered(mut p,r,"End",word,ink),
+        .Delete => ui_centered(mut p,r,"Del",word,ink),
+        .Tab => ui_centered(mut p, r, "Tab", word, ink),
+        .Esc => ui_centered(mut p, r, "Esc", word, ink),
+        .ArrowLeft => osk_arrow(mut p, x, y, -1.0, 0.0, ink),
+        .ArrowRight => osk_arrow(mut p, x, y, 1.0, 0.0, ink),
+        .ArrowUp => osk_arrow(mut p, x, y, 0.0, -1.0, ink),
+        .ArrowDown => osk_arrow(mut p, x, y, 0.0, 1.0, ink),
+        .Layer { layer } => {
+            let label = match layer {
+                .Alpha => "ABC", .Symbols => "#+=", .Numbers => if s.layer == .Alpha { "?123" } else { "123" },
+            }
+            ui_centered(mut p, r, label, t.font.title, ink)
+        },
+        .Shift => {
+            if s.shift == .CapsLock {
+                ui_centered(mut p, r, "CAPS", word, ink)
+            } else {
+                ui_block(mut p, t, rect(x - 4.0, y - 0.5, 8.0, 8.0), 1.0, ink)
+                painter_triangle(mut p, x - 9.0, y, x + 9.0, y, x, y - 9.0, ink)
+            }
+        },
+        .Backspace => {
+            for d in [-7.0f32, 7.0f32] {
+                painter_line(mut p, x - 12.0, y, x - 5.0, y + d, 1.6, ink)
+                painter_line(mut p, x - 5.0, y + d, x + 11.0, y + d, 1.6, ink)
+            }
+            painter_line(mut p, x + 11.0, y - 7.0, x + 11.0, y + 7.0, 1.6, ink)
+            painter_line(mut p, x, y - 3.0, x + 6.0, y + 3.0, 1.6, ink)
+            painter_line(mut p, x + 6.0, y - 3.0, x, y + 3.0, 1.6, ink)
+        },
+        .Enter => {
+            painter_line(mut p, x + 9.0, y - 7.0, x + 9.0, y + 2.0, 2.0, ink)
+            painter_line(mut p, x + 9.0, y + 2.0, x - 9.0, y + 2.0, 2.0, ink)
+            for d in [-5.0f32, 5.0f32] {
+                painter_line(mut p, x - 4.0, y + 2.0 + d, x - 9.0, y + 2.0, 2.0, ink)
+            }
+        },
+        .Hide => {
+            if r.w < 55.0 { return ui_centered(mut p,r,"Hide",word,ink) }
+            for d in [-5.0f32, 5.0f32] {
+                painter_line(mut p, x - 20.0 + d, y - 2.5, x - 20.0, y + 2.5, 1.6, ink)
+            }
+            ui_centered(mut p, rect(x - 11.0, r.y, 38.0, r.h), "Hide", word, ink)
+        },
+    }
+}
+
+priv fn osk_modifier(key: OskKey) -> u32 {
+    match key { .Shift => MOD_SHIFT, .Ctrl => MOD_CTRL, .Alt => MOD_ALT, _ => 0 }
+}
+
+priv fn osk_mods(s: OskState) -> u32 {
+    s.held | s.sticky | (if s.shift == .Off { 0 } else { MOD_SHIFT })
+}
+
+priv fn osk_preview(r: Rect, width: f32) -> Rect {
+    let w = std.f32.max(56.0,r.w*1.25)
+    let h = r.h*1.25
+    rect(std.num.clamp(r.x+(r.w-w)*0.5,2.0,width-w-2.0),std.f32.max(2.0,r.y-h),w,h)
+}
+
+pub fn ui_osk_draw(mut p: Painter, m: Model, pressed_hits: Vec<Hit>, mut hits: Vec<Hit>) needs { GlSys } {
+    let t: view Theme = m.theme
+    let s = m.osk
+    let deck = theme_osk_background(t)
+    let bounds = rect(0.0, 0.0, p.w, p.h)
+    painter_rect(mut p, bounds, 0.0, deck)
+    let line = t.controls.normal_border
+    let hair = rect(0.0, 0.0, p.w, 1.0 / p.scale)
+    painter_rect(mut p, hair, 0.0, swatch_over(line,deck))
+    p.stroke_ink = true
+    let gap = theme_spacing_pad(t, OSK_GAP)
+    let keys = osk_key_rects(p.w, p.h, s)
+    for item in keys {
+        let (cell, key) = item
+        let action = UiAction.OskKey(key)
+        let down = (pressed_hits.any { hit => rect_contains(hit.bounds,cell.x+cell.w*0.5,cell.y+cell.h*0.5) })
+            || (s.sticky & osk_modifier(key)) != 0
+        osk_draw_key(mut p,t,rect_inset(cell,gap*0.5),key,s,down)
+        ui_hit(mut hits,cell,action)
+    }
+    for hit in pressed_hits {
+        if hit.action is .OskKey(.Char(ch)) {
+            let box = osk_preview(hit.bounds,p.w)
+            painter_shadow_alpha(mut p,box,12.0,5.0,0,0.35)
+            ui_outlined(mut p,t,box,12.0,theme_elevated_rgb(t),t.palette.accent)
+            let label = ""
+            std.text.push_scalar(mut label,ch)
+            ui_centered(mut p,box,label,34.0,theme_ink_on(t,theme_elevated_rgb(t)))
+        }
+    }
+}

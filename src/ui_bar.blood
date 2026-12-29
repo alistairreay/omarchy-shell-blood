@@ -1,0 +1,167 @@
+namespace omarchy_shell
+
+priv fn bar_ground(t: Theme) -> Ground {
+    let base = if t.bar_background_mode == .Transparent { bar_gray(t.palette.background) } else { theme_bar_rgb(t) }
+    let text = bar_gray(t.bar.text)
+    if t.bar_background_mode == .Transparent && theme_contrast(text,base) < 4.5 {
+        text = if t.palette.mode == .Light { 0x111111 } else { 0xffffff }
+    }
+    if theme_contrast(text, base) < 4.5 { text = contrast_ink(base, 0, 0xffffff) }
+    Ground { base, text }
+}
+
+priv fn bar_clock(m: Model, w: f32) -> str {
+    if w < 900.0 { return m.clock.clone() }
+    let parts = std.text.split_once(m.date, ", ") ?? return m.clock.clone()
+    let day = ""
+    for cp in parts.before.chars() {
+        std.text.push_scalar(mut day, cp)
+        if day.len() >= 3 { break }
+    }
+    if day.is_empty() || parts.after.is_empty() { return m.clock.clone() }
+    "$day ${parts.after}  ${m.clock}"
+}
+
+priv fn bar_target(mut p: Painter, mut hits: Vec<Hit>, r: Rect, action: UiAction, pressed: Option<UiAction>, g: Ground) {
+    if pressed == .Some(action) { painter_rect_rgba(mut p, r, 0.0, g.text, 0.14) }
+    ui_hit(mut hits, r, action)
+}
+
+priv fn bar_keyboard(mut p: Painter, y: f32, s: f32, g: Ground, visible: bool) {
+    let x = 45.0f32
+    painter_border_rgba(mut p,rect(x,y-7.0*s,21.0*s,14.0*s),2.0*s,g.base,0.0,g.text,1.0,1.4*s)
+    for row in 0..2 {
+        for col in 0..4 {
+            painter_rect(mut p,rect(x+(3.0+4.4*col.to_f32())*s,y+(-4.0+3.0*row.to_f32())*s,1.8*s,1.6*s),0.4*s,g.text)
+        }
+    }
+    painter_rect(mut p,rect(x+6.0*s,y+2.0*s,9.0*s,1.5*s),0.5*s,g.text)
+    if visible { painter_rect(mut p,rect(x+5.0*s,y+9.0*s,11.0*s,1.5*s),0.75*s,g.text) }
+}
+
+// Join a 270-degree outer arc to a semicircle on its chord. Leaving the
+// cutout unpainted keeps the moon silhouette intact on transparent bars.
+priv fn bar_crescent(mut p: Painter, x: f32, y: f32, radius: f32, rgb: u32) {
+    let cx = x*p.scale
+    let cy = y*p.scale
+    let a = radius*p.scale
+    let b = 0.0f32
+    let half = a*0.5
+    let u = half
+    let v = half
+    let color = ink(rgb,1.0)
+    for i in 0..12 {
+        let outer_x = 0.9238795*a - 0.3826834*b
+        let outer_y = 0.3826834*a + 0.9238795*b
+        let inner_x = 0.9659258*u - 0.2588190*v
+        let inner_y = 0.2588190*u + 0.9659258*v
+        painter_opaque_quad(mut p, cx+a,cy+b, cx+outer_x,cy+outer_y,
+            cx+half+inner_x,cy-half+inner_y, cx+half+u,cy-half+v, color,true)
+        a = outer_x
+        b = outer_y
+        u = inner_x
+        v = inner_y
+    }
+}
+
+priv fn bar_indicator(mut p: Painter, i: u64, x: f32, y: f32, s: f32, g: Ground) {
+    let c = g.text
+    let d = 7.0*s
+    if i == 0 {
+        painter_border_rgba(mut p, rect(x-2.6*s,y-d,5.2*s,9.0*s), 2.6*s, g.base, 0.0, c, 1.0, 1.5*s)
+        ui_arc(mut p, x, y-s, 5.4*s, 0.0, 16, 1.5*s, c)
+        painter_line(mut p, x, y+4.0*s, x, y+d, 1.5*s, c)
+        painter_line(mut p, x-3.0*s, y+d, x+3.0*s, y+d, 1.5*s, c)
+    } else if i == 1 {
+        painter_rect(mut p, rect(x-3.6*s,y-s,7.2*s,5.4*s), s, c)
+        ui_arc(mut p, x, y, 0.0, 6.7*s, 28, 1.5*s, c)
+        painter_triangle(mut p, x+3.0*s,y+3.0*s, x+7.0*s,y+6.0*s, x+3.0*s,y+d, c)
+        ui_arc(mut p, x, y-s, -2.3*s, 0.0, 16, 1.5*s, c)
+    } else if i == 2 {
+        bar_crescent(mut p,x,y,7.4*s,c)
+    } else if i == 3 {
+        painter_rect(mut p, rect(x-2.5*s,y-2.5*s,5.0*s,5.0*s), 2.5*s,c)
+        for sign in [-1.0f32, 1.0f32] {
+            let a = sign*6.4*s
+            painter_line(mut p, x-7.0*s,y, x-3.0*s,y+a, 1.5*s,c)
+            painter_line(mut p, x-3.0*s,y+a, x+3.0*s,y+a, 1.5*s,c)
+            painter_line(mut p, x+3.0*s,y+a, x+7.0*s,y, 1.5*s,c)
+        }
+    } else if i == 4 {
+        painter_rect(mut p, rect(x-d,y-3.0*s,4.5*s,6.0*s), 0.6*s,c)
+        painter_triangle(mut p, x-6.0*s,y, x+s,y-d, x+s,y+d,c)
+        ui_arc(mut p, x, y, 4.0*s, -4.0*s, 8, 1.5*s,c)
+    } else if i == 6 {
+        ui_arc(mut p,x,y+2.0*s,-5.0*s,0.0,16,1.5*s,c)
+        painter_line(mut p,x-d,y+2.0*s,x+d,y+2.0*s,1.5*s,c)
+        painter_line(mut p,x-4.0*s,y+6.25*s,x+4.0*s,y+6.25*s,1.5*s,c)
+        painter_line(mut p,x,y-5.0*s,x,y-d,1.5*s,c)
+    } else {
+        ui_bt_icon(mut p, x, y, s, c)
+    }
+    if i == 0 || i == 4 {
+        painter_line(mut p, x-6.2*s,y-6.2*s, x+6.2*s,y+6.2*s, 3.6*s,g.base)
+        painter_line(mut p, x-6.2*s,y-6.2*s, x+6.2*s,y+6.2*s, 1.5*s,c)
+    }
+}
+
+pub fn ui_bar_draw(mut p: Painter, m: Model, pressed: Option<UiAction>, mut hits: Vec<Hit>) needs { GlSys } {
+    let w = p.w
+    let h = p.h
+    let mid = w * 0.5
+    let y = h * 0.5
+    let t: view Theme = m.theme
+    let hw: view Hardware = m.hw
+    let g = bar_ground(t)
+    let s = std.num.clamp(h / 34.0, 1.0, 1.1)
+    let pixel = 1.0 / p.scale
+    if t.bar_background_mode != .Transparent {
+        let edge = if m.bar_bottom { 0.0f32 } else { h-pixel }
+        painter_rect_rgba(mut p,rect(0.0,edge,w,pixel),0.0,g.text,if t.bar_background_mode == .Opaque { 0.14 } else { 0.12 })
+    }
+    bar_target(mut p,mut hits,rect(0.0,0.0,44.0,h),.Toggle(.Launcher),pressed,g)
+    ui_omarchy_logo(mut p,15.0,y-7.5*s,15.0*s,g.text)
+    bar_target(mut p,mut hits,rect(44.0,0.0,44.0,h),.ToggleOsk,pressed,g)
+    bar_keyboard(mut p,y,s,g,m.osk.visible)
+
+    let half = std.f32.min(mid-88.0,if w >= 900.0 { 124.0 } else { 62.0 })
+    bar_target(mut p, mut hits, rect(mid-half,0.0,half*2.0,h), .Toggle(.Notif), pressed,g)
+    let label = bar_clock(m, w)
+    let size = painter_fitted(mut p, 2.0*half-44.0, label, std.num.clamp(t.font.title, 12.0, 19.0))
+    painter_center(mut p, rect(mid-half,0.0,half*2.0,h), label, size, g.text)
+    if m.unread {
+        let px = std.f32.round(size*p.scale).to_u32()
+        let x = mid + text_measure_advance_only(mut p.text, label, px, true) / (2.0*p.scale) + 6.0
+        let total = notif_count(m.notes)
+        if total == 0 {
+            painter_rect(mut p, rect(x,y-2.5,5.0,5.0), 2.5, g.text)
+        } else {
+            let badge = rect(x,y-7.5,15.0,15.0)
+            painter_rect(mut p, badge, 7.5,g.text)
+            let count = if total > 9 { "9+" } else { "$total" }
+            ui_centered(mut p, badge, count, 10.0,g.base)
+        }
+    }
+
+    let flags: Vec<bool> = [hw.mic_muted, m.rotation_locked, m.dnd, m.awake, hw.muted, hw.bluetooth, hw.night_light]
+    // Measure from the right edge, reserving a 13 pt gap between optical boxes.
+    let battery = if hw.battery.is_some() { ui_battery_width(hw,m.battery_percentage) } else { 0.0f32 }
+    let span: f32 = 15.0+19.0+if battery > 0.0 { 13.0+battery } else { 0.0 }
+    for active in flags { if active { span += 28.0 } }
+    for i in 0..flags.len() {
+        if span*s <= mid-half { break }
+        if flags[i] { flags[i] = false; span -= 28.0 }
+    }
+    s = std.f32.min(s,(mid-half)/span)
+    let start = std.f32.max(mid+half,w-span*s)
+    let left = std.f32.max(mid+half,std.f32.min(start-8.0,w-72.0))
+    bar_target(mut p,mut hits,rect(left,0.0,w-left,h),.Toggle(.Control),pressed,g)
+    let x = start
+    for i in 0..flags.len() {
+        if !flags[i] { continue }
+        bar_indicator(mut p,i,x+7.5*s,y,s,g)
+        x += 28.0*s
+    }
+    ui_wifi_arc_icon(mut p,t,g,hw,x+9.5*s,y,s,true)
+    if battery > 0.0 { ui_battery(mut p,g,hw,w-(15.0+battery)*s,y,s,m.battery_percentage) }
+}

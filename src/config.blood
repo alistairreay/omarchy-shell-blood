@@ -1,0 +1,335 @@
+namespace omarchy_shell
+
+pub struct Options {
+    pub runtime: str,
+    pub display_name: str,
+    pub display_path: str,
+    pub use_env_socket: bool,
+    pub socket_path: str,
+    pub force_locked: bool = false,
+    pub start_locked_env: bool = false,
+    pub software: bool,
+    pub markers: bool,
+    pub self_test: bool,
+    pub chime_test: bool = false,
+    pub exit_early: bool,
+    pub exit_code: u8,
+}
+
+pub fn options_start_locked(opts: Options, require_pin: bool) -> bool {
+    opts.force_locked || (opts.start_locked_env && require_pin)
+}
+
+priv fn shell_env(key: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var(key) ?? ""
+}
+
+priv fn option_error(move opts: Options, message: str) -> Options needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(message)
+    opts.exit_early = true
+    opts.exit_code = 1
+    move opts
+}
+
+pub fn parse_options() -> Options needs { std.sys.Env, std.sys.Stdio } {
+    let opts = Options {
+        runtime: shell_env("XDG_RUNTIME_DIR"),
+        display_name: "",
+        display_path: "",
+        use_env_socket: std.sys.Env.var("WAYLAND_SOCKET").is_some(),
+        socket_path: shell_env("OMARCHY_SHELL_SOCKET"),
+        start_locked_env: shell_env("OMARCHY_START_LOCKED") == "1",
+        software: shell_env("OMARCHY_ALLOW_SOFTWARE") == "1" || shell_env("RUNE_GPU_BACKEND") == "gles2",
+        markers: true,
+        self_test: false,
+        exit_early: false,
+        exit_code: 0,
+    }
+    let args = std.os.args()
+    let i: u64 = 0
+    while i < args.len() {
+        match args[i] {
+            "--locked" => opts.force_locked = true,
+            "--allow-software" => opts.software = true,
+            "--no-ready-markers" => opts.markers = false,
+            "--self-test" => opts.self_test = true,
+            "--chime-test" => opts.chime_test = true,
+            "--socket" => {
+                i += 1
+                if i >= args.len() || args[i].is_empty() {
+                    return option_error(move opts, "--socket needs a path")
+                }
+                opts.socket_path = args[i].clone()
+            },
+            "--help" | "-h" => {
+                let _ = try std.sys.Stdio.write_out("omarchy-shell-blood [--locked] [--allow-software] [--socket PATH] [--no-ready-markers] [--self-test] [--chime-test] [--version]\n--no-ready-markers keeps only the best-effort /tmp receipt.\n--chime-test plays the charging chime once and reports elapsed time without Wayland.\n")
+                opts.exit_early = true
+                return move opts
+            },
+            "--version" | "-V" => {
+                let _ = try std.sys.Stdio.write_out("omarchy-shell-blood 0.1.0\n")
+                opts.exit_early = true
+                return move opts
+            },
+            _ => return option_error(move opts, "Unknown option ${std.json.encode(args[i])}"),
+        }
+        i += 1
+    }
+    if opts.chime_test { return move opts }
+    if opts.runtime.is_empty() && !opts.self_test {
+        return option_error(move opts, "XDG_RUNTIME_DIR is required")
+    }
+    let display = shell_env("WAYLAND_DISPLAY")
+    if display.is_empty() { display = "wayland-0" }
+    opts.display_path = std.path.join(opts.runtime, display)
+    opts.display_name = std.path.file_name(opts.display_path) ?? ""
+    if opts.display_name.is_empty() && !opts.self_test {
+        return option_error(move opts, "Invalid WAYLAND_DISPLAY")
+    }
+    if opts.socket_path.is_empty() {
+        opts.socket_path = std.path.join(opts.runtime, "omarchy-shell-display-${opts.display_name}.sock")
+    }
+    move opts
+}
+
+// Exclusive creation keeps a pre-existing file or symlink out of the write path.
+pub fn atomic_write_file(path: str, data: [u8]) -> bool needs { std.sys.Fs, OsSys } {
+    let pending = "$path.${OsSys.getpid()}.pending"
+    let fd = std.sys.Fs.open(pending, .CreateNew) ?? return false
+    let written = try std.sys.Fs.write_all(fd, data)
+    let closed = try std.sys.Fs.close(move fd)
+    let temp = std.bytes.of_str(pending)
+    if written.is_ok() && closed.is_ok() && OsSys.chmod(temp, 0o644) == 0
+        && OsSys.rename(temp, std.bytes.of_str(path)) == 0 {
+        return true
+    }
+    let _ = OsSys.unlink(temp)
+    false
+}
+
+priv fn write_center_note(path: str, open: bool) needs { std.sys.Fs, OsSys } {
+    if open {
+        let _ = atomic_write_file(path, std.bytes.of_str("1"))
+    } else {
+        let _ = OsSys.unlink(std.bytes.of_str(path))
+    }
+}
+
+pub fn write_center_notes(opts: Options, control: bool, notifications: bool) needs { std.sys.Fs, OsSys } {
+    write_center_note(std.path.join(opts.runtime, "omarchy-control-center-open"), control)
+    write_center_note(std.path.join(opts.runtime, "omarchy-notification-center-open"), notifications)
+}
+
+pub fn write_ready_markers(opts: Options, startup: bool) needs { std.sys.Env, std.sys.Fs, OsSys } {
+    if !startup && !opts.markers { return }
+    let boot = std.sys.Fs.read_text("/proc/sys/kernel/random/boot_id") ?? ""
+    let boot_id = std.json.encode(boot.trim())
+    let socket = std.json.encode(opts.display_path)
+    let receipt = std.bytes.of_str("{\"boot_id\":$boot_id,\"shell_pid\":${OsSys.getpid()},\"wayland_socket\":$socket}")
+    if startup && !opts.self_test {
+        let _ = atomic_write_file("/tmp/omarchy-desktop-ready.json", receipt)
+    }
+    if !opts.markers { return }
+    if startup {
+        let _ = atomic_write_file(std.path.join(opts.runtime, "omarchy-desktop-ready.json"), receipt)
+    }
+    if !opts.self_test { let _ = atomic_write_file("/run/omarchy-session/ready.json", receipt) }
+    if startup {
+        let path = shell_env("LABWC_STARTUP_READY")
+        if !path.is_empty() {
+            // touch_mtime operates on an existing file. Preserve any cover data.
+            let fd = std.sys.Fs.open(path, .Append) ?? return
+            let _ = OsSys.touch_mtime(std.bytes.of_str(path))
+            let _ = try std.sys.Fs.close(move fd)
+        }
+    }
+}
+
+pub struct ShellConfig {
+    pub bottom: bool,
+    pub battery_percentage: bool = true,
+    pub dock: Vec<str>,
+    pub today: Vec<str>,
+    pub weather_unit: str,
+    pub require_pin: bool,
+    pub bar_background: BarBackgroundMode,
+}
+
+priv fn config_pin(data: std.json.Value) -> Option<bool> {
+    let security = data.get("security") ?? return .None
+    let pin = security.get("requirePin") ?? return .None
+    pin.as_bool()
+}
+
+priv fn config_background(data: std.json.Value) -> Option<BarBackgroundMode> {
+    let bar = data.get("bar") ?? return .None
+    if bar.get_view("background").is_none() {
+        let legacy = bar.get_view("transparent") ?? return .None
+        return if legacy.as_bool()? { .Some(.Transparent) } else { .Some(.Opaque) }
+    }
+    let bg = bar.get("background") ?? std.json.Value.Null
+    match bg.as_str() ?? "" {
+        "opaque" => .Some(.Opaque),
+        "glassy" => .Some(.Glassy),
+        "none" | "transparent" => .Some(.Transparent),
+        _ => .None,
+    }
+}
+
+priv fn today_ids(items: std.json.Value) -> Vec<str> {
+    if !items.is_array() { return ["omarchy.agents","omarchy.weather","omarchy.clock"] }
+    let ids: Vec<str> = []
+    for i in 0..items.len() {
+        let item = items.at_view(i) ?? continue
+        let raw = item.as_str() ?? continue
+        let id = raw.trim()
+        if !id.is_empty() && !ids.contains(id) { ids.push(move id) }
+    }
+    move ids
+}
+
+priv fn config_weather_unit(data: std.json.Value) -> Option<str> {
+    if data.get_view("bar") is .Some(bar) && bar.get_view("layout") is .Some(layout) {
+        for key in ["left","centerBegin","center","centerEnd","right","tray"] {
+            let list = layout.get_view(key) ?? continue
+            for i in 0..list.len() {
+                let entry = list.at_view(i) ?? continue
+                if today_string(entry,"id") != "omarchy.weather" { continue }
+                if entry.get_view("unit") is .Some(unit) { return unit.as_str() }
+            }
+        }
+    }
+    let weather = data.get_view("omarchy.weather") ?? return .None
+    let unit = weather.get_view("unit") ?? return .None
+    unit.as_str()
+}
+
+priv fn shell_config_from_value(data: std.json.Value, standard: std.json.Value) -> ShellConfig {
+    let bottom = config_bottom(data) ?? (config_bottom(standard) ?? false)
+    let battery_percentage = config_percentage(data) ?? (config_percentage(standard) ?? true)
+    let home = data.get("home") ?? std.json.Value.Null
+    let fallback = standard.get("home") ?? std.json.Value.Null
+    let items = home.get("dock") ?? (fallback.get("dock") ?? std.json.Value.Null)
+    let dock: Vec<str> = []
+    if items.is_array() {
+        for i in 0..items.len() {
+            if items.at_view(i) is .Some(item) && item.as_str() is .Some(id) {
+                dock.push(move id)
+            }
+        }
+    } else {
+        dock = ["strata", "org.orchardlinux.omaweb", "foot", "org.omarchy.settings"]
+    }
+    let require_pin = config_pin(data) ?? (config_pin(standard) ?? true)
+    let bar_background = config_background(data) ?? (config_background(standard) ?? BarBackgroundMode.Opaque)
+    let today = today_ids(home.get("today") ?? (fallback.get("today") ?? std.json.Value.Null))
+    let unit = config_weather_unit(data) ?? (config_weather_unit(standard) ?? "")
+    ShellConfig { bottom, battery_percentage, dock: move dock, today: move today, weather_unit: move unit, require_pin, bar_background }
+}
+
+pub fn parse_shell_config_json(text: str) -> ShellConfig {
+    shell_config_from_value(std.json.Value.parse(text) ?? std.json.Value.Null, std.json.Value.Null)
+}
+
+pub fn load_shell_config() -> ShellConfig needs { std.sys.Env, std.sys.Fs } {
+    let dirs = theme_config_dirs(true)
+    shell_config_from_value(config_read(dirs, "omarchy-ipad"), config_read(dirs, "omarchy"))
+}
+
+priv fn config_read(dirs: Vec<str>, name: str) -> std.json.Value needs { std.sys.Fs } {
+    for dir in dirs {
+        let raw = std.sys.Fs.read_text("$dir/$name/shell.json") ?? continue
+        if (try std.json.Value.parse(raw)) is .Ok(data) { return move data }
+    }
+    .Null
+}
+
+priv fn config_bottom(data: std.json.Value) -> Option<bool> {
+    let bar = data.get_view("bar") ?? return .None
+    match today_string(bar,"position") {
+        "bottom" => .Some(true), "top" => .Some(false), _ => .None,
+    }
+}
+
+priv fn config_percentage(data: std.json.Value) -> Option<bool> {
+    let bar = data.get_view("bar") ?? return .None
+    if bar.get_view("batteryPercentage") is .Some(v) && v.as_bool() is .Some(show) { return .Some(show) }
+    let layout = bar.get_view("layout") ?? return .None
+    if layout is .Object { keys, values } {
+        for i in 0..keys.len() {
+            for j in 0..values[i].len() {
+                let item = values[i].at_view(j) ?? continue
+                if today_string(item,"id") == "omarchy.power" && item.get_view("showPercentage") is .Some(v)
+                    && v.as_bool() is .Some(show) { return .Some(show) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn percentage_layout(layout: std.json.Value, show: bool) -> std.json.Value {
+    let updated = std.json.object()
+    if layout is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if !values[i].is_array() { updated.push(keys[i].clone(),values[i].clone()); continue }
+            let items = std.buf.new<std.json.Value>()
+            for j in 0..values[i].len() {
+                let item = values[i].at_view(j) ?? continue
+                if today_string(item,"id") == "omarchy.power" {
+                    items.push(json_replace(item,"showPercentage",move std.json.Value.Bool(show)))
+                } else { items.push(item.to_owned()) }
+            }
+            updated.push(keys[i].clone(),.List { items:move items })
+        }
+    }
+    updated.finish()
+}
+
+priv fn bar_config_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    let dirs = theme_config_dirs(true)
+    for name in ["omarchy-ipad","omarchy"] {
+        for dir in dirs {
+            let path = "$dir/$name/shell.json"
+            if std.sys.Fs.exists(path) ?? false { return move path }
+        }
+    }
+    "${dirs[0]}/omarchy-ipad/shell.json"
+}
+
+priv fn persist_bar(mode: Option<BarBackgroundMode>, show: bool) -> bool needs { std.sys.Env, std.sys.Fs, OsSys } {
+    let path = bar_config_path()
+    let data: std.json.Value = .Null
+    if std.sys.Fs.exists(path) ?? true {
+        let raw = std.sys.Fs.read_text(path) ?? return false
+        data = std.json.Value.parse(raw) ?? return false
+        if !data.is_object() { return false }
+    }
+    let bar = data.get("bar") ?? std.json.Value.Null
+    if mode is .Some(bg) {
+        let obj = std.json.object()
+        if bar is .Object { keys, values } {
+            for i in 0..bar.len() {
+                if keys[i] != "transparent" && keys[i] != "background" { obj.push(keys[i].clone(),values[i].clone()) }
+            }
+        }
+        obj.push("background",.Str(if bg == .Transparent { "none" } else { bar_bg_as_str(bg) }))
+        bar = obj.finish()
+    } else {
+        bar = json_replace(bar,"batteryPercentage",move std.json.Value.Bool(show))
+        if bar.get_view("layout") is .Some(layout) && layout.is_object() {
+            bar = json_replace(bar,"layout",move percentage_layout(layout,show))
+        }
+    }
+    let updated = json_replace(data,"bar",move bar)
+    let dir = std.path.parent(path) ?? return false
+    std.sys.Fs.make_dir_all(dir) ?? return false
+    atomic_write_file(path,std.bytes.of_str(updated.encode()))
+}
+
+pub fn persist_bar_background(mode: BarBackgroundMode) -> bool needs { std.sys.Env, std.sys.Fs, OsSys } {
+    persist_bar(.Some(mode),false)
+}
+
+pub fn persist_battery_percentage(show: bool) -> bool needs { std.sys.Env, std.sys.Fs, OsSys } {
+    persist_bar(.None,show)
+}

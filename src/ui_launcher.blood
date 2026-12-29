@@ -1,0 +1,51 @@
+namespace omarchy_shell
+
+pub fn ui_launcher_draw(mut p: Painter, m: Model, pressed: Option<UiAction>, mut hits: Vec<Hit>) needs { GlSys } {
+    let t: view Theme = m.theme
+    let g = ground_panel(.Launcher, t)
+    let field = g.on(t, theme_field_rgb(t))
+    let accent = field.hue(t, t.palette.accent)
+    let search = rect(20.0, 15.0, 508.0, 44.0)
+    ui_hit(mut hits, search, .FocusSearch)
+    ui_card(mut p, t, search, 14.0, field.base)
+    ui_block(mut p, t, rect(36.0, 27.0, 14.0, 14.0), 7.0, accent)
+    ui_block(mut p, t, rect(38.0, 29.0, 10.0, 10.0), 5.0, field.base)
+    painter_line(mut p, 48.0, 39.0, 53.0, 44.0, 2.0, accent)
+    let searching = !m.search.is_empty()
+    let query: view str = if searching { m.search } else { "Search apps" }
+    let color = if searching { field.text } else { field.subtext(t) }
+    ui_clipped(mut p, rect(66.0, 15.0, 449.0, 41.0), query, t.font.title, color)
+    ui_close_btn(mut p, t, g, mut hits)
+
+    let results = catalog_matches(m.catalog, m.search)
+    if results.is_empty() {
+        ui_centered(mut p, rect(20.0, 180.0, 560.0, 60.0), "No matching apps", t.font.heading, g.subtext(t))
+        return
+    }
+    let start = m.page * APPS_PER_PAGE
+    for slot in 0..APPS_PER_PAGE {
+        let .Some(index) = results.get_cloned(start + slot) else { break }
+        let action = UiAction.Launch { index }
+        let x: f32 = 20.0 + 142.0 * (slot % 4).to_f32()
+        let y: f32 = 69.0 + 80.0 * (slot / 4).to_f32()
+        let bounds = rect(x, y, 134.0, 73.0)
+        let selected = slot == 0 && searching
+        let look = t.launcher
+        let fill = theme_card_rgb(t)
+        if selected { fill = swatch_over(look.selected_bg, fill) }
+        if pressed == .Some(action) { fill = swatch_over(t.controls.pressed_fill, fill) }
+        let tile = g.on(t, fill)
+        let ink_rgb = tile.text
+        if selected {
+            ui_framed(mut p, t, bounds, 15.0, fill, look.selected_border, std.f32.max(1.0, t.controls.border_width))
+            ink_rgb = tile.hue(t, look.selected_text)
+        } else {
+            ui_block(mut p, t, bounds, 15.0, fill)
+        }
+        ui_app_icon(mut p, m, index, x + 67.0, y + 25.0, 34.0)
+        let label = rect(x + 4.0, y + 44.0, 126.0, 24.0)
+        painter_center(mut p, label, m.catalog.apps[index].name, ui_held(t.font.body, label), ink_rgb)
+        ui_hit(mut hits, bounds, action)
+    }
+    ui_pager(mut p, t, g, mut hits, m.page, ui_page_count(results.len(), APPS_PER_PAGE))
+}

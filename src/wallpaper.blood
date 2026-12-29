@@ -1,0 +1,767 @@
+namespace omarchy_shell
+
+priv fn wallpaper_side(n: u32, to: u32, from: u32, minimum: u32) -> u32 {
+    let scaled = (n.to_u64() * to.to_u64() + from.to_u64() - 1) / from.to_u64()
+    std.num.min(8192u64, std.num.max(minimum.to_u64(), scaled)).to_u32()
+}
+
+pub fn wallpaper_cover_bounds(sw: u32, sh: u32, dw: u32, dh: u32) -> (u32, u32) {
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 { return (0, 0) }
+    (wallpaper_side(sw, dh, sh, dw), wallpaper_side(sh, dw, sw, dh))
+}
+
+priv fn wallpaper_readable(path: str) -> str needs { std.sys.Fs, OsSys } {
+    if path.is_empty() { return "" }
+    let bytes = std.bytes.of_str(path)
+    if OsSys.is_file(bytes) != 1 { return "" }
+    let buf = Vec.filled<u8>(4096, 0)
+    let n = OsSys.realpath(bytes, mut buf.slice_mut(0, 4096))
+    if n <= 0 { return "" }
+    let real = std.text.from_utf8_slice(buf.view_of()[0..n.to_u64()]) ?? return ""
+    let fd = std.sys.Fs.open(real, .ReadNonBlock) ?? return ""
+    std.sys.Fs.close(move fd) ?? return ""
+    move real
+}
+
+pub fn wallpaper_source_path(explicit: str, theme_dir: str) -> str needs { std.sys.Env, std.sys.Fs, OsSys } {
+    let home = shell_env("HOME")
+    let state = shell_env("XDG_STATE_HOME")
+    let paths: Vec<str> = [explicit.clone(), shell_env("OMARCHY_STARTUP_BACKGROUND")]
+    if !state.is_empty() { paths.push("$state/omarchy/current/background") }
+    if !home.is_empty() {
+        paths.push("$home/.local/state/omarchy/current/background")
+        paths.push("$home/.config/omarchy/current/background")
+    }
+    for path in paths {
+        let real = wallpaper_readable(path)
+        if !real.is_empty() { return move real }
+    }
+    if !theme_dir.is_empty() {
+        let dir = "$theme_dir/backgrounds"
+        let entries = std.sys.Fs.list(dir) ?? []
+        let names: Vec<str> = []
+        for entry in entries {
+            let name = std.text.lower(entry.name)
+            if name.ends_with(".png") || name.ends_with(".jpg") || name.ends_with(".jpeg") || name.ends_with(".webp") {
+                names.push(entry.name.clone())
+            }
+        }
+        names.sort()
+        for name in names {
+            let real = wallpaper_readable("$dir/$name")
+            if !real.is_empty() { return move real }
+        }
+    }
+    wallpaper_readable("/usr/share/omarchy/themes/tokyo-night/backgrounds/0-liftoff.webp")
+}
+
+pub fn wallpaper_persist(path: str) -> bool needs { std.sys.Env, std.sys.Fs, OsSys } {
+    let home = shell_env("HOME")
+    let real = wallpaper_readable(path)
+    if home.is_empty() || real.is_empty() { return false }
+    let dir = "$home/.local/state/omarchy/current"
+    let link = "$dir/background"
+    if path == link || real == link { return true }
+    std.sys.Fs.make_dir_all(dir) ?? return false
+    OsSys.symlink_atomic(std.bytes.of_str(real), std.bytes.of_str(link)) == 0
+}
+
+pub fn wallpaper_cache_key(real: str, sig: str, w: u32, h: u32, crop: str) -> str {
+    // wallpaper-copy.sh includes the space even when crop is empty.
+    let input = std.bytes.of_str("$real\n$sig\n${w}x$h $crop\n")
+    let digest = std.crypto.sha256(input)
+    std.enc.hex_str(digest[0..16])
+}
+
+priv fn wallpaper_cached(dir: str, real: str, w: u32, h: u32) -> str needs { OsSys } {
+    let pair = Vec.filled<i64>(2, 0)
+    if OsSys.stat_mtime_size(std.bytes.of_str(real), mut pair.slice_mut(0, 2)) != 0 { return "" }
+    let sig = "${pair[0]}:${pair[1]}"
+    let side = std.num.max(w, h)
+    let key = wallpaper_cache_key(real, sig, side, side, "crop")
+    for ext in ["jpg", "png"] {
+        let path = "$dir/${key}.$ext"
+        let bytes = std.bytes.of_str(path)
+        if OsSys.is_file(bytes) == 1 && OsSys.stat_mtime_size(bytes, mut pair.slice_mut(0, 2)) == 0 && pair[1] > 0 {
+            return move path
+        }
+    }
+    ""
+}
+
+priv fn wallpaper_copy(real: str, w: u32, h: u32) -> str needs { std.sys.Env, OsSys } {
+    let cache = shell_env("XDG_CACHE_HOME")
+    let home = shell_env("HOME")
+    if cache.is_empty() && !home.is_empty() { cache = "$home/.cache" }
+    if !cache.is_empty() {
+        let path = wallpaper_cached("$cache/omarchy/wallpaper", real, w, h)
+        if !path.is_empty() { return move path }
+    }
+    let prefix = std.sys.Env.var_non_empty("OMARCHY_PATH") ?? "/usr/share/omarchy"
+    let script = "$prefix/shell/Commons/wallpaper-copy.sh"
+    if OsSys.is_file(std.bytes.of_str(script)) != 1 { return "" }
+    let side = std.num.max(w, h)
+    let .Some(argv) = pack_argv([move script, real.clone(), "$side", "$side", "crop"]) else { return "" }
+    let buf = Vec.filled<u8>(4096, 0)
+    let n = OsSys.run_cmd_timeout(argv, 5, 20, mut buf.slice_mut(0, 4096))
+    if n <= 0 { return "" }
+    let path = std.text.from_utf8_slice(buf.view_of()[0..n.to_u64()]) ?? return ""
+    let result = std.text.strip_suffix(path, "\n") ?? path.clone()
+    if OsSys.is_file(std.bytes.of_str(result)) == 1 { move result } else { "" }
+}
+
+priv fn wallpaper_render(
+    path: str, theme_dir: str, w: u32, h: u32, top_rgb: u32, bot_rgb: u32, current: () -> bool,
+) -> i32 needs { std.sys.Env, std.sys.Fs, OsSys, ImgSys } {
+    if w == 0 || h == 0 || w > 536870911u32 / h { return -1 }
+    let real = wallpaper_source_path(path, theme_dir)
+    if !real.is_empty() {
+        let copy = wallpaper_copy(real, w, h)
+        if !current() { return -1 }
+        if !copy.is_empty() && copy != real {
+            let fd = ImgSys.decode_wallpaper_shm(std.bytes.of_str(copy), w, h)
+            if fd >= 0 { return fd }
+            if !current() { return -1 }
+        }
+        let fd = ImgSys.decode_wallpaper_shm(std.bytes.of_str(real), w, h)
+        if fd >= 0 { return fd }
+    }
+    ImgSys.create_shm_gradient(w, h, top_rgb, bot_rgb)
+}
+
+pub fn wallpaper_render_fd(
+    path: str, theme_dir: str, w: u32, h: u32, top_rgb: u32, bot_rgb: u32,
+) -> i32 needs { std.sys.Env, std.sys.Fs, OsSys, ImgSys } {
+    wallpaper_render(path, theme_dir, w, h, top_rgb, bot_rgb) { true }
+}
+
+pub struct WallpaperRequest {
+    pub output: u32,
+    pub width: u32,
+    pub height: u32,
+    pub scale: i32,
+    pub path: str = "",
+    pub theme_dir: str = "",
+    pub top_rgb: u32 = 0,
+    pub bot_rgb: u32 = 0,
+    pub from_path: str = "",
+    // Ownership of these descriptors transfers to the worker on submission.
+    priv single_orientation: bool = false,
+    priv old_fd: i32 = -1,
+    priv cached: WallpaperFrame = WallpaperFrame {},
+}
+
+@derive(Copy)
+pub struct WallpaperFrame {
+    pub output: u32 = 0,
+    pub generation: u64 = 0,
+    pub fd: i32 = -1,
+    pub rotated_fd: i32 = -1,
+    pub width: u32 = 0,
+    pub height: u32 = 0,
+    pub scale: i32 = 1,
+    priv wipe: u64 = 0,
+    priv attempted: bool = false,
+}
+
+priv fn wallpaper_frame_close(frame: WallpaperFrame) needs { OsSys, ImgSys } {
+    if frame.fd >= 0 { OsSys.fd_close(frame.fd) }
+    if frame.rotated_fd >= 0 { OsSys.fd_close(frame.rotated_fd) }
+    if frame.wipe != 0 { ImgSys.wipe_free(frame.wipe) }
+}
+
+priv fn wallpaper_orientation(frame: WallpaperFrame, w: u32, h: u32, scale: i32) -> i32 {
+    if frame.scale != scale { return -1 }
+    if frame.width == w && frame.height == h { return frame.fd }
+    if frame.width == h && frame.height == w { return frame.rotated_fd }
+    -1
+}
+
+priv fn wallpaper_pair(square: i32, w: u32, h: u32, scale: i32) -> WallpaperFrame needs { ImgSys, OsSys } {
+    if square < 0 { return WallpaperFrame {} }
+    let side = std.num.max(w,h)
+    if w == h { return WallpaperFrame { fd: square, width: w, height: h, scale } }
+    let fd = ImgSys.crop_xrgb_shm(square,side,side,w,h)
+    let rotated_fd = ImgSys.crop_xrgb_shm(square,side,side,h,w)
+    OsSys.fd_close(square)
+    if fd < 0 || rotated_fd < 0 {
+        wallpaper_frame_close(WallpaperFrame { fd, rotated_fd })
+        return WallpaperFrame {}
+    }
+    WallpaperFrame { fd, rotated_fd, width: w, height: h, scale }
+}
+
+priv struct WallpaperJob {
+    priv request: WallpaperRequest,
+    priv generation: u64,
+}
+
+pub linear struct WallpaperWorker {
+    priv jobs: std.sync.Channel<WallpaperJob>,
+    priv frames: std.sync.Channel<WallpaperFrame>,
+    priv latest: std.sync.Shared<std.sync.Mutex<Map<u32, u64>>>,
+    priv thread: std.sys.Thread<()>,
+    priv sequence: u64 = 0,
+}
+
+priv linear struct WallpaperEndpoints {
+    priv jobs: std.sync.Receiver<WallpaperJob>,
+    priv frames: std.sync.Sink<WallpaperFrame>,
+    priv latest: std.sync.Shared<std.sync.Mutex<Map<u32, u64>>>,
+}
+
+priv fn wallpaper_release(move ep: WallpaperEndpoints) {
+    let WallpaperEndpoints { jobs, frames, latest } = move ep
+    std.sync.Receiver.release(move jobs)
+    std.sync.Sink.release(move frames)
+    std.sync.Shared.release_mutex(move latest)
+}
+
+priv fn wallpaper_current(ep: WallpaperEndpoints, output: u32, generation: u64) -> bool {
+    ep.latest.with_mutex { mut m => m.lookup(output) == .Some(generation) }
+}
+
+priv fn wallpaper_run(ep: WallpaperEndpoints) needs { std.sys.Env, std.sys.Fs, OsSys, ImgSys } {
+    loop {
+        let job = ep.jobs.recv() ?? break
+        let WallpaperJob { request, generation } = move job
+        let output = request.output
+        let old = request.old_fd
+        if !wallpaper_current(ep, output, generation) {
+            if old >= 0 { OsSys.fd_close(old) }
+            wallpaper_frame_close(request.cached)
+            continue
+        }
+        let scale = request.scale
+        let width = request.width * scale.to_u32()
+        let height = request.height * scale.to_u32()
+        let side = std.num.max(width,height)
+        let frame = request.cached
+        if frame.fd < 0 && request.single_orientation {
+            let fd = wallpaper_render(request.path, request.theme_dir, width, height, request.top_rgb, request.bot_rgb) {
+                wallpaper_current(ep, output, generation)
+            }
+            frame = WallpaperFrame { fd, width, height, scale }
+        } else if frame.fd < 0 {
+            let square = wallpaper_render(request.path, request.theme_dir, side, side, request.top_rgb, request.bot_rgb) {
+                wallpaper_current(ep, output, generation)
+            }
+            frame = wallpaper_pair(square,width,height,scale)
+        }
+        frame.output = output
+        frame.generation = generation
+        if frame.fd >= 0 && wallpaper_current(ep, output, generation) {
+            frame.attempted = old >= 0 || !request.from_path.is_empty()
+            if old < 0 && !request.from_path.is_empty() {
+                old = wallpaper_render_fd(request.from_path, request.theme_dir, width, height, request.top_rgb, request.bot_rgb)
+            }
+            if old >= 0 { frame.wipe = ImgSys.wipe_create(old,frame.fd,width,height) }
+        }
+        if old >= 0 { OsSys.fd_close(old) }
+        if wallpaper_current(ep, output, generation) && ep.frames.try_send(frame).is_ok() {
+            OsSys.wake_signal()
+        } else {
+            wallpaper_frame_close(frame)
+        }
+    }
+}
+
+priv fn wallpaper_thread(move arg: (WallpaperEndpoints, std.sys.EnvMap)) needs { std.sys.Fs, OsSys, ImgSys } {
+    let (endpoints, env) = move arg
+    provide { std.sys.Env.Fixed(move env) } {
+        wallpaper_run(endpoints)
+    }
+    wallpaper_release(move endpoints)
+}
+
+pub fn wallpaper_worker_start() -> Option<WallpaperWorker>
+    needs { std.sys.Threads, std.sys.Env, std.sys.Fs, OsSys, ImgSys } {
+    let jobs = std.sync.Channel.new<WallpaperJob>(0)
+    let frames = std.sync.Channel.new<WallpaperFrame>(0)
+    let latest = std.sync.Shared.new_mutex<Map<u32, u64>>(Map.new())
+    let receiver = jobs.with_receiver { rx => rx.share() }
+    let ep = WallpaperEndpoints { jobs: move receiver, frames: frames.sink(), latest: latest.share() }
+    let options = std.sys.Thread.Options { name: .Some("wallpaper") }
+    match std.sys.Thread.spawn((move ep, std.sys.Env.snapshot()), options, { move arg =>
+        wallpaper_thread(move arg)
+    }) {
+        .Ok(thread) => .Some(WallpaperWorker {
+            jobs: move jobs, frames: move frames, latest: move latest, thread: move thread,
+        }),
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move err
+            let (endpoints, _) = move arg
+            wallpaper_release(move endpoints)
+            std.sync.Channel.release(move jobs)
+            std.sync.Channel.release(move frames)
+            std.sync.Shared.release_mutex(move latest)
+            .None
+        },
+    }
+}
+
+pub fn wallpaper_worker_cancel(w: WallpaperWorker, output: u32) {
+    w.latest.with_mutex { mut m => let _ = m.remove(output) }
+}
+
+// Requests use logical dimensions. Frames carry physical pixels.
+pub fn wallpaper_worker_request(mut w: WallpaperWorker, move request: WallpaperRequest) -> u64 needs { OsSys, ImgSys } {
+    let cached = request.cached
+    let old = request.old_fd
+    let long = std.num.max(request.width, request.height)
+    if request.width == 0 || request.height == 0 || request.scale < 1 || long > 23170u32 / request.scale.to_u32() {
+        if old >= 0 { OsSys.fd_close(old) }
+        wallpaper_frame_close(cached)
+        return 0
+    }
+    let output = request.output
+    w.sequence = std.num.max(1u64, w.sequence.wrapping_add(1))
+    let generation = w.sequence
+    w.latest.with_mutex { mut m => let _ = m.insert(output, generation) }
+    if w.jobs.try_send(WallpaperJob { request: move request, generation }).is_err() {
+        if old >= 0 { OsSys.fd_close(old) }
+        wallpaper_frame_close(cached)
+        wallpaper_worker_cancel(w, output)
+        return 0
+    }
+    generation
+}
+
+// A request may supersede an already queued frame. Only transfer a current fd.
+pub fn wallpaper_worker_poll(w: WallpaperWorker) -> Option<WallpaperFrame> needs { OsSys, ImgSys } {
+    while w.frames.try_recv() is .Ok(frame) {
+        let valid = w.latest.with_mutex { mut m => m.lookup(frame.output) == .Some(frame.generation) }
+        if valid { return .Some(frame) }
+        wallpaper_frame_close(frame)
+    }
+    .None
+}
+
+pub fn wallpaper_worker_stop(move w: WallpaperWorker) needs { OsSys, ImgSys } {
+    let WallpaperWorker { jobs, frames, latest, thread, .. } = move w
+    latest.with_mutex { mut m => m.clear() }
+    jobs.close()
+    std.sys.Thread.join(move thread)
+    while frames.try_recv() is .Ok(frame) { wallpaper_frame_close(frame) }
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move frames)
+    std.sync.Shared.release_mutex(move latest)
+}
+
+pub const WALLPAPER_WIPE_MS: u64 = 840
+
+// The display thread owns every proxy. Current and target are immutable
+// pairs of memfds. Only the two scratch buffers are ever written again.
+@derive(Copy)
+priv struct WipeSlot {
+    priv buffer: u64 = 0,
+    priv busy: bool = false,
+}
+
+priv struct WallpaperLayer {
+    priv output: u32,
+    priv tag: u64,
+    priv surface: u64,
+    priv layer: u64,
+    priv width: u32 = 0,
+    priv height: u32 = 0,
+    priv scale: i32 = 1,
+    priv dirty: bool = false,
+    priv resize: bool = false,
+    priv primary: u64 = 0,
+    priv rotated: u64 = 0,
+    priv current: WallpaperFrame = WallpaperFrame {},
+    priv ready: WallpaperFrame = WallpaperFrame {},
+    priv target: WallpaperFrame = WallpaperFrame {},
+    priv request: u64 = 0,
+    priv epoch: u64 = 0,
+    priv job_single: bool = false,
+    priv job_size: Option<(u32, u32, i32)> = .None,
+    priv active_tag: u64 = 0,
+    priv started: u64 = 0,
+    priv slots: Vec<WipeSlot> = [],
+    priv damage: Vec<i32> = [0,0,0,0],
+    priv next_slot: u32 = 0,
+    priv frame_due: bool = false,
+}
+
+priv fn wallpaper_layers(mut s: Shell) needs { WlSys } {
+    if s.shm == 0 { return }
+    for output in s.outputs {
+        let exists = false
+        for wall in s.wallpapers {
+            if wall.output == output.name { exists = true }
+        }
+        if exists { continue }
+        let surface = WlSys.create_surface(s.compositor)
+        if surface == 0 { continue }
+        s.serial += 1
+        let layer = WlSys.get_layer_surface(s.layers, surface, output.proxy, WL_LAYER_BACKGROUND,
+            std.bytes.of_str("omarchy-wallpaper"), s.serial)
+        if layer == 0 {
+            WlSys.destroy_surface(surface)
+            continue
+        }
+        WlSys.layer_configure_props(layer, 0, 0, WL_ANCHOR_ALL, -1, 0, 0, 0, 0, WL_KB_NONE)
+        WlSys.surface_set_empty_input_rect(s.compositor, surface)
+        WlSys.surface_commit(surface)
+        s.wallpapers.push(move WallpaperLayer { output: output.name, tag: s.serial, surface, layer })
+    }
+}
+
+priv fn wallpaper_theme_dir() -> str needs { std.sys.Env, OsSys } {
+    let home = shell_env("HOME")
+    let roots: Vec<str> = [shell_env("XDG_STATE_HOME")]
+    if !home.is_empty() { roots.push("$home/.local/state") }
+    roots.push(shell_env("XDG_CONFIG_HOME"))
+    if !home.is_empty() { roots.push("$home/.config") }
+    for root in roots {
+        if root.is_empty() { continue }
+        let dir = "$root/omarchy/current/theme"
+        if OsSys.is_dir(std.bytes.of_str(dir)) == 1 { return move dir }
+    }
+    ""
+}
+
+priv fn wallpaper_drop_slots(mut wall: WallpaperLayer) needs { WlSys, ImgSys } {
+    for slot in wall.slots { WlSys.buffer_destroy(slot.buffer) }
+    wall.slots.clear()
+    ImgSys.wipe_free(wall.target.wipe)
+    wall.target.wipe = 0
+    wall.active_tag = 0
+    wall.frame_due = false
+}
+
+priv fn wallpaper_remove(mut walls: Vec<WallpaperLayer>, i: u64) needs { WlSys, OsSys, ImgSys } {
+    let .Some(wall) = walls.try_remove(i) else { return }
+    WlSys.layer_destroy(wall.layer)
+    WlSys.destroy_surface(wall.surface)
+    wallpaper_drop_slots(mut wall)
+    WlSys.buffer_destroy(wall.primary)
+    WlSys.buffer_destroy(wall.rotated)
+    wallpaper_frame_close(wall.current)
+    wallpaper_frame_close(wall.target)
+    wallpaper_frame_close(wall.ready)
+}
+
+priv fn wallpaper_resize(mut wall: WallpaperLayer, output: OutputInfo, width: u32, height: u32) {
+    let size = output_logical(output)
+    let w = if width == 0 { size.0 } else { width }
+    let h = if height == 0 { size.1 } else { height }
+    if w != wall.width || h != wall.height || output.scale != wall.scale {
+        wall.width = w
+        wall.height = h
+        wall.scale = output.scale
+        wall.resize = true
+        wall.dirty = true
+    }
+}
+
+priv fn wallpaper_physical(wall: WallpaperLayer) -> (u32,u32) {
+    let scale = wall.scale.to_u32()
+    (wall.width*scale, wall.height*scale)
+}
+
+// Both proxies are immutable and can be reattached before a release. A
+// rotation is just a pointer selection and a surface commit.
+priv fn wallpaper_present(wall: WallpaperLayer, compositor: u64) -> bool needs { WlSys } {
+    let (w,h) = wallpaper_physical(wall)
+    let fd = wallpaper_orientation(wall.current,w,h,wall.scale)
+    if fd < 0 { return false }
+    let buf = if fd == wall.current.fd { wall.primary } else { wall.rotated }
+    WlSys.shm_commit_damage(compositor,wall.surface,buf,w.to_i32(),h.to_i32(),wall.scale,0,0,w.to_i32(),h.to_i32(),0)
+    true
+}
+
+// Borrow only until the next wallpaper update. The worker sequence is global
+// across outputs. Never use an fd number as a cache key (Linux reuses them).
+@derive(Copy)
+priv struct LockWallpaper {
+    priv fd: i32 = -1,
+    priv w: u32 = 0,
+    priv h: u32 = 0,
+    priv rev: u64 = 0,
+}
+
+priv fn wallpaper_for_lock(walls: Vec<WallpaperLayer>, output: u32, w: u32, h: u32, scale: i32) -> LockWallpaper {
+    for wall in walls {
+        if wall.output != output { continue }
+        let f = if wall.target.fd >= 0 { wall.target } else { wall.current }
+        let fd = wallpaper_orientation(f,w,h,scale)
+        if fd >= 0 {
+            let side: u64 = if w == f.width { 0 } else { 1 }
+            return LockWallpaper { fd,w,h,rev: (f.generation << 1) | side }
+        }
+    }
+    LockWallpaper {}
+}
+
+priv fn wallpaper_finish(mut wall: WallpaperLayer, shm: u64, compositor: u64) needs { WlSys, OsSys, ImgSys } {
+    wallpaper_drop_slots(mut wall)
+    let f = wall.target
+    wall.target = WallpaperFrame {}
+    WlSys.buffer_destroy(wall.primary)
+    WlSys.buffer_destroy(wall.rotated)
+    wallpaper_frame_close(wall.current)
+    wall.current = f
+    wall.primary = WlSys.shm_create_buffer(shm,f.fd,f.width.to_i32(),f.height.to_i32(),wall.tag)
+    wall.rotated = if f.rotated_fd >= 0 {
+        WlSys.shm_create_buffer(shm,f.rotated_fd,f.height.to_i32(),f.width.to_i32(),wall.tag)
+    } else { 0 }
+    let _ = wallpaper_present(wall,compositor)
+}
+
+priv fn wallpaper_begin(mut wall: WallpaperLayer, shm: u64, compositor: u64, tag: u64, now: u64, animate: bool)
+    needs { WlSys, OsSys, ImgSys } {
+    // A new transition supersedes an unfinished one. Its source was seeded
+    // from that previous destination, never from a compositor-owned slot.
+    if wall.target.fd >= 0 { wallpaper_finish(mut wall,shm,compositor) }
+    wall.target = wall.ready
+    wall.ready = WallpaperFrame {}
+    let f = wall.target
+    if animate && f.wipe != 0 && wallpaper_physical(wall) == (f.width,f.height) {
+        for i in 0u32..2u32 {
+            let fd = ImgSys.wipe_fd(f.wipe,i)
+            let buffer = WlSys.shm_create_buffer(shm,fd,f.width.to_i32(),f.height.to_i32(),tag)
+            if buffer == 0 { break }
+            wall.slots.push(WipeSlot { buffer })
+        }
+        if wall.slots.len() == 2 && WlSys.wallpaper_frame(wall.surface,tag) != 0 {
+            wall.active_tag = tag
+            wall.started = now
+            wall.next_slot = 1
+            wall.slots[0].busy = true
+            let w = f.width.to_i32()
+            let h = f.height.to_i32()
+            WlSys.shm_commit_damage(compositor,wall.surface,wall.slots[0].buffer,w,h,f.scale,0,0,w,h,0)
+            return
+        }
+    }
+    wallpaper_finish(mut wall,shm,compositor)
+}
+
+priv fn wallpaper_tick(mut wall: WallpaperLayer, shm: u64, compositor: u64, now: u64)
+    needs { WlSys, OsSys, ImgSys } {
+    if !wall.frame_due || wall.active_tag == 0 { return }
+    let elapsed = std.num.max(now,wall.started) - wall.started
+    if elapsed >= WALLPAPER_WIPE_MS {
+        wallpaper_finish(mut wall,shm,compositor)
+        return
+    }
+    let i = wall.next_slot
+    if wall.slots[i.to_u64()].busy { i = 1-i }
+    // Hold the callback credit until a release arrives. Never poll or
+    // write into a buffer still being read by the compositor.
+    if wall.slots[i.to_u64()].busy { return }
+    let t = elapsed.to_f32()/WALLPAPER_WIPE_MS.to_f32()
+    let f = wall.target
+    if ImgSys.wipe_advance(f.wipe,i,t,mut wall.damage.slice_mut(0,4)) != 0
+        || WlSys.wallpaper_frame(wall.surface,wall.active_tag) == 0 {
+        wallpaper_finish(mut wall,shm,compositor)
+        return
+    }
+    wall.frame_due = false
+    wall.next_slot = 1-i
+    wall.slots[i.to_u64()].busy = true
+    WlSys.shm_commit_damage(compositor,wall.surface,wall.slots[i.to_u64()].buffer,
+        f.width.to_i32(),f.height.to_i32(),f.scale,wall.damage[0],wall.damage[1],wall.damage[2],wall.damage[3],1)
+}
+
+priv fn wallpaper_event(mut s: Shell, photos: WallpaperWorker, ev: WlEvent) needs { WlSys, OsSys, ImgSys } {
+    if ev.kind == WL_EV_BUFFER_RELEASE || (ev.kind == WL_EV_CALLBACK_DONE && ev.i0 == WL_CB_WALLPAPER_FRAME) {
+        for wall in mut s.wallpapers {
+            if wall.active_tag == 0 || ev.tag != wall.active_tag { continue }
+            if ev.kind == WL_EV_CALLBACK_DONE { wall.frame_due = true }
+            else {
+                for slot in mut wall.slots {
+                    if slot.buffer == ev.handle { slot.busy = false }
+                }
+            }
+            return
+        }
+        return
+    }
+    if ev.kind != WL_EV_LAYER_CONFIGURE && ev.kind != WL_EV_LAYER_CLOSED && ev.kind != WL_EV_GLOBAL_REMOVE { return }
+    for i in 0..s.wallpapers.len() {
+        let name = s.wallpapers[i].output
+        if ev.kind == WL_EV_GLOBAL_REMOVE {
+            if name != ev.u0 { continue }
+        } else if s.wallpapers[i].tag != ev.tag || s.wallpapers[i].layer != ev.handle {
+            continue
+        }
+        if ev.kind == WL_EV_LAYER_CONFIGURE {
+            WlSys.layer_ack_configure(ev.handle, ev.u0)
+            if output_for(s.outputs, name) is .Some(output) {
+                wallpaper_resize(mut s.wallpapers[i], output, ev.u1, ev.u2)
+            }
+        } else {
+            wallpaper_worker_cancel(photos, name)
+            wallpaper_remove(mut s.wallpapers, i)
+        }
+        return
+    }
+}
+
+priv struct WallpaperChange {
+    priv epoch: u64 = 1,
+    priv prepare: str = "",
+    priv from_path: str = "",
+    priv animate: bool = false,
+    priv theme: Option<Theme> = .None,
+    priv persist: str = "",
+}
+
+priv fn wallpaper_invalidate(mut s: Shell) {
+    s.change = move WallpaperChange { epoch: s.change.epoch + 1 }
+    for wall in mut s.wallpapers { wall.dirty = true }
+}
+
+priv fn wallpaper_queue(mut s: Shell, path: str, from_path: str, animate: bool, prepare: bool) {
+    let reuse = !path.is_empty() && s.change.prepare == path
+    if !reuse { wallpaper_invalidate(mut s) }
+    if prepare {
+        s.change.prepare = path.clone()
+    } else {
+        s.background = path.clone()
+        s.change.prepare = ""
+    }
+    s.change.from_path = from_path.clone()
+    s.change.animate = animate
+}
+
+priv fn wallpaper_apply_pending(mut s: Shell) needs { std.sys.Env, std.sys.Fs, WlSys, GlSys, OsSys } {
+    if std.mem.take(mut s.change.theme) is .Some(theme) {
+        let before = shell_layout(s)
+        theme_replace(mut s.model.theme, move theme)
+        shell_invalidate_icons(mut s)
+        shell_reload_fonts(mut s)
+        shell_restyle(mut s,before,false)
+    }
+    if !s.change.persist.is_empty() {
+        let path = std.mem.take(mut s.change.persist)
+        if wallpaper_persist(path) {
+            s.persisted_background = wallpaper_readable(path)
+            s.background = path.clone()
+        }
+    }
+}
+
+priv fn wallpaper_configured(s: Shell) -> bool {
+    for wall in s.wallpapers { if wall.width != 0 && wall.height != 0 { return true } }
+    false
+}
+
+priv fn wallpaper_launch_ready(mut s: Shell) needs { std.sys.Env, std.sys.Fs, OsSys, WlSys, ImgSys, GlSys } {
+    if !s.change.prepare.is_empty() { return }
+    let ready = s.change.theme.is_some() || !s.change.persist.is_empty()
+    // Wait for all configured outputs before restyling a shared model.
+    for wall in s.wallpapers {
+        if wall.width > 0 && wall.height > 0 && (wall.dirty || wall.request != 0) { return }
+        if wall.ready.fd >= 0 { ready = true }
+    }
+    if !ready { return }
+    wallpaper_apply_pending(mut s)
+    let now = OsSys.monotonic_ms()
+    for wall in mut s.wallpapers {
+        if wall.ready.fd < 0 { continue }
+        s.serial += 1
+        wallpaper_begin(mut wall,s.shm,s.compositor,s.serial,now,s.change.animate)
+    }
+    shell_dirty(mut s,.Lock)
+    // A later output addition or scale change needs the destination only.
+    s.change.from_path = ""
+    s.change.animate = false
+}
+
+// Retain the shape of the submitted job even before its descriptors arrive.
+priv fn wallpaper_job_size(w: u32, h: u32, scale: i32, single: bool) -> (u32,u32,i32) {
+    if single { (w,h,scale) } else { (std.num.max(w,h),std.num.min(w,h),scale) }
+}
+
+priv fn wallpaper_update(mut s: Shell, mut photos: WallpaperWorker)
+    needs { std.sys.Env, std.sys.Fs, OsSys, WlSys, ImgSys, GlSys } {
+    for wall in mut s.wallpapers {
+        if wall.width == 0 || wall.height == 0 { continue }
+        if wall.resize {
+            wall.resize = false
+            if wall.target.fd >= 0 { wallpaper_finish(mut wall,s.shm,s.compositor) }
+            else { let _ = wallpaper_present(wall,s.compositor) }
+        }
+        if wall.frame_due { wallpaper_tick(mut wall,s.shm,s.compositor,OsSys.monotonic_ms()) }
+        if !wall.dirty { continue }
+        wall.dirty = false
+        let (w,h) = wallpaper_physical(wall)
+        let single = if wall.request != 0 { wall.job_single }
+            else if wall.ready.fd >= 0 { wall.ready.rotated_fd < 0 }
+            else if wall.target.fd >= 0 { wall.target.rotated_fd < 0 }
+            else { wall.current.rotated_fd < 0 }
+        let size = wallpaper_job_size(w,h,wall.scale,single)
+        if wall.epoch == s.change.epoch && wall.job_size == .Some(size) { continue }
+        wall.job_single = s.background.is_empty() && wall.job_size.is_none() && wall.current.fd < 0 && !s.change.animate
+            && s.change.from_path.is_empty() && s.change.prepare.is_empty()
+        wall.epoch = s.change.epoch
+        wall.job_size = .Some(wallpaper_job_size(w,h,wall.scale,wall.job_single))
+        wallpaper_frame_close(wall.ready)
+        wall.ready = WallpaperFrame {}
+        let old_fd = -1i32
+        if s.change.animate {
+            let source = if wall.target.fd >= 0 { wall.target } else { wall.current }
+            let fd = wallpaper_orientation(source,w,h,wall.scale)
+            if fd >= 0 { old_fd = ImgSys.dup_frame(fd) }
+        }
+        let (top_rgb,bot_rgb) = theme_lock_gradient(s.model.theme)
+        if s.change.theme is .Some(theme) {
+            let colors = theme_lock_gradient(theme)
+            top_rgb = colors.0
+            bot_rgb = colors.1
+        }
+        let path = if s.change.prepare.is_empty() { s.background.clone() } else { s.change.prepare.clone() }
+        wall.request = wallpaper_worker_request(mut photos, move WallpaperRequest {
+            output: wall.output, width: wall.width, height: wall.height, scale: wall.scale,
+            single_orientation: wall.job_single,
+            path: move path, old_fd, from_path: s.change.from_path.clone(), top_rgb, bot_rgb,
+            theme_dir: if s.model.theme.dir.is_empty() { wallpaper_theme_dir() } else { s.model.theme.dir.clone() },
+        })
+    }
+    while wallpaper_worker_poll(photos) is .Some(frame) {
+        let found = false
+        for wall in mut s.wallpapers {
+            if wall.output != frame.output || wall.request != frame.generation { continue }
+            wall.request = 0
+            wall.ready = frame
+            found = true
+            break
+        }
+        if !found { wallpaper_frame_close(frame) }
+    }
+    // A prepared target can outlive a rotation, or acquire a "from" path
+    // only when transition arrives. Re-seed the scratch slots off-thread
+    // from the same two decoded descriptors. Never reopen the target.
+    if s.change.animate {
+        for wall in mut s.wallpapers {
+            if wall.ready.fd < 0 { continue }
+            let (w,h) = wallpaper_physical(wall)
+            let turned = wall.ready.width != w
+            if !turned && (wall.ready.attempted || s.change.from_path.is_empty()) { continue }
+            let cached = wall.ready
+            wall.ready = WallpaperFrame {}
+            ImgSys.wipe_free(cached.wipe)
+            cached.wipe = 0
+            if turned {
+                let fd = cached.fd
+                cached.fd = cached.rotated_fd
+                cached.rotated_fd = fd
+                cached.width = w
+                cached.height = h
+            }
+            let source = if wall.target.fd >= 0 { wall.target } else { wall.current }
+            let old = wallpaper_orientation(source,w,h,wall.scale)
+            wall.request = wallpaper_worker_request(mut photos, move WallpaperRequest {
+                output: wall.output, width: wall.width, height: wall.height, scale: wall.scale,
+                old_fd: if old < 0 { -1 } else { ImgSys.dup_frame(old) }, cached,
+                from_path: s.change.from_path.clone(),
+            })
+        }
+    }
+    wallpaper_launch_ready(mut s)
+}

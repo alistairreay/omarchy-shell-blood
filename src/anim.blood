@@ -1,0 +1,100 @@
+namespace omarchy_shell
+
+@derive(Copy)
+pub struct Spring {
+    pub pos: f32 = 0.0,
+    pub vel: f32 = 0.0,
+    pub target: f32 = 0.0,
+    pub stiffness: f32,
+    pub damping_ratio: f32,
+    pub active: bool = false,
+}
+
+pub const SPRING_LAUNCH: Spring = Spring { stiffness: 400.0, damping_ratio: 0.92 }
+pub const SPRING_OPEN: Spring = Spring { stiffness: 260.0, damping_ratio: 0.86 }
+pub const SPRING_CLOSE: Spring = Spring { stiffness: 195.0, damping_ratio: 1.0 }
+pub const SPRING_SNAPPY: Spring = Spring { stiffness: 320.0, damping_ratio: 0.90 }
+
+pub fn spring_start(preset: Spring, pos: f32, target: f32, vel: f32) -> Spring {
+    let s = preset
+    s.pos = pos
+    s.target = target
+    s.vel = vel
+    s.active = pos != target || vel != 0.0
+    s
+}
+
+// Semi-implicit Euler with a bounded step even after missed callbacks.
+pub fn spring_tick(mut s: Spring, elapsed: f32) -> bool {
+    if !s.active { return false }
+    let seconds = std.num.clamp(elapsed, 0.0, 0.1)
+    let steps = std.num.max(1u32, std.f32.ceil(seconds * 240.0).to_u32())
+    let dt = seconds / steps.to_f32()
+    let damping = 2.0 * std.f32.sqrt(s.stiffness) * s.damping_ratio
+    for i in 0u32..steps {
+        s.vel += ((s.target - s.pos) * s.stiffness - damping * s.vel) * dt
+        s.pos += s.vel * dt
+    }
+    if std.f32.abs(s.pos - s.target) < 0.002 && std.f32.abs(s.vel) < 0.02 {
+        s.pos = s.target
+        s.vel = 0.0
+        s.active = false
+    }
+    s.active
+}
+
+@derive(Copy, Eq)
+pub enum EaseKind { OutCubic, InOutCubic, InCubic }
+
+@derive(Copy, Eq)
+pub struct EaseTrack {
+    pub from: f32 = 0.0,
+    pub to: f32 = 0.0,
+    pub start_ms: u64 = 0,
+    pub duration_ms: u64 = 0,
+    pub kind: EaseKind = .OutCubic,
+    pub value: f32 = 0.0,
+    pub active: bool = false,
+}
+
+pub fn ease_eval(kind: EaseKind, t: f32) -> f32 {
+    let x = std.num.clamp(t, 0.0, 1.0)
+    let y = 1.0 - x
+    match kind {
+        .OutCubic => 1.0 - y * y * y,
+        .InCubic => x * x * x,
+        .InOutCubic => if x < 0.5 { 4.0 * x * x * x } else { 1.0 - 4.0 * y * y * y },
+    }
+}
+
+pub fn ease_tick(mut track: EaseTrack, now_ms: u64) -> bool {
+    if !track.active { return false }
+    if now_ms < track.start_ms { return true }
+    let elapsed = now_ms - track.start_ms
+    if elapsed >= track.duration_ms {
+        track.value = track.to
+        track.active = false
+    } else {
+        let t = ease_eval(track.kind, elapsed.to_f32() / track.duration_ms.to_f32())
+        track.value = track.from + (track.to - track.from) * t
+    }
+    track.active
+}
+
+@derive(Copy)
+pub struct HostAnim {
+    pub reveal: Spring = SPRING_OPEN,
+    pub subpage: EaseTrack = EaseTrack {},
+    pub last_frame_ms: u64 = 0,
+}
+
+pub fn anim_active(a: HostAnim) -> bool { a.reveal.active || a.subpage.active }
+
+pub fn anim_tick(mut a: HostAnim, now_ms: u64) -> bool {
+    if !anim_active(a) { return false }
+    let elapsed = std.num.max(a.last_frame_ms, now_ms) - a.last_frame_ms
+    a.last_frame_ms += elapsed
+    let _ = spring_tick(mut a.reveal, elapsed.to_f32() / 1000.0)
+    let _ = ease_tick(mut a.subpage, now_ms)
+    anim_active(a)
+}

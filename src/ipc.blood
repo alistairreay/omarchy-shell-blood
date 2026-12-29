@@ -1,0 +1,378 @@
+namespace omarchy_shell
+
+priv const IPC_LIMIT: u64 = 65536
+priv const IPC_CLIENTS: u64 = 32
+priv const IPC_TIMEOUT_MS: u64 = 3000
+priv const IPC_PLUGINS: str = "[\"omarchy.bar\",\"omarchy.dock\",\"omarchy.controlcenter\",\"omarchy.notificationcenter\",\"omarchy.lock\",\"omarchy.notifications\",\"omarchy.osk\",\"omarchy.theme\",\"omarchy.home\",\"omarchy.overview\",\"omarchy.settings\"]"
+
+@derive(Copy, Eq)
+pub enum IpcMode { Open, Close, Toggle }
+
+pub enum IpcCommand {
+    Reply { text: str },
+    Home { overview: str, timestamp_ms: u64 },
+    GoHome,
+    HomePage,
+    HomeActive,
+    Overview,
+    OverviewChanged { opened: bool },
+    WindowModeStatus,
+    SetWindowMode { mode: WindowMode },
+    ToggleMaximize,
+    ToggleTitlebars,
+    WindowCount,
+    CloseAllWindows,
+    FocusWindow { pattern: str },
+    Panel { kind: SurfaceKind, mode: IpcMode },
+    Osd { payload: str },
+    OsdCommand { method: str },
+    Flash,
+    Notifications { method: str, arg: str, key: str },
+    Nightlight { method: str },
+    Media { method: str },
+    ControlPage { module: str, mode: IpcMode },
+    SettingsOpen { page: str },
+    PowerMenu,
+    Lock { locked: bool },
+    LockWoke, IsLocked, LockPreview { show: bool },
+    Status,
+    Dnd { toggle: bool },
+    Push { title: str, body: str },
+    ApplyTheme { colors_b64: str, shell_b64: str },
+    ReloadTheme,
+    ThemeStatus,
+    ReloadConfig,
+    ReloadAll,
+    ToggleBarTransparency, ToggleBatteryPercentage,
+    Background { path: str, persist: bool },
+    Prepare { path: str },
+    SetInstant { path: str },
+    Transition { from_path: str, path: str },
+    ThemeTransition { from_path: str, path: str, final_path: str, colors_b64: str, shell_b64: str },
+    Osk { mode: IpcMode },
+    OskStatus,
+    Refresh,
+    Quit,
+}
+
+priv fn ipc_target(name: str) -> Option<SurfaceKind> {
+    match name {
+        "omarchy.menu" | "omarchy.dock" => .Some(.Launcher),
+        "omarchy.notificationcenter" => .Some(.Notif),
+        "omarchy.settings" => .Some(.Settings),
+        "omarchy.controlcenter" | "omarchy.audio" | "omarchy.bluetooth"
+        | "omarchy.monitor" | "omarchy.network" | "omarchy.power" => .Some(.Control),
+        _ => .None,
+    }
+}
+
+priv fn ipc_field(record: str, mut offset: u64) -> Option<str> {
+    (try std.text.next_field(record, "\x1f", mut offset)).ok()
+}
+
+pub fn parse_ipc_record(record: str) -> Option<IpcCommand> {
+    let offset: u64 = 0
+    let svc = ipc_field(record, mut offset)?
+    let method = ipc_field(record, mut offset)?
+    let cmd: IpcCommand = match svc {
+        "shell" => match method {
+            "ping" => .Reply { text: "pong" },
+            "listPlugins" => .Reply { text: IPC_PLUGINS },
+            "windowCount" => .WindowCount,
+            "closeAllWindows" => .CloseAllWindows,
+            "focusWindow" => .FocusWindow { pattern: ipc_field(record, mut offset) ?? "" },
+            "quit" => .Quit,
+            "rescanPlugins" | "reloadPlugins" => .Reply { text: "ok" },
+            "applyTheme" => {
+                let colors_b64 = ipc_field(record, mut offset)?
+                let shell_b64 = ipc_field(record, mut offset)?
+                .ApplyTheme { colors_b64: move colors_b64, shell_b64: move shell_b64 }
+            },
+            "reloadConfig" => .ReloadConfig,
+            "reload" => .ReloadAll,
+            "toggleBarTransparency" => .ToggleBarTransparency,
+            "switchBackground" => .Background { path: ipc_field(record, mut offset)?, persist: true },
+            "home" => {
+                let overview = ipc_field(record, mut offset) ?? ""
+                let timestamp_ms = std.num.parse_u64(ipc_field(record, mut offset) ?? "") ?? 0
+                .Home { overview: move overview, timestamp_ms }
+            },
+            "windowMode" => .WindowModeStatus,
+            "setWindowMode" => .SetWindowMode(window_mode_parse(ipc_field(record, mut offset)?)?),
+            "toggleMaximize" => .ToggleMaximize,
+            "toggleTitlebars" => .ToggleTitlebars,
+            "overview" => .Overview,
+            "toggle" => {
+                let name = ipc_field(record, mut offset)?
+                if name == "omarchy.osk" { .Osk(.Toggle) }
+                else {
+                    let kind = ipc_target(name)?
+                    if kind == .Control && name != "omarchy.controlcenter" {
+                        .ControlPage { module:name.replace("omarchy.",""),mode:.Toggle }
+                    } else { .Panel { kind,mode:.Toggle } }
+                }
+            },
+            "summon" => {
+                let name = ipc_field(record, mut offset)?
+                if name != "omarchy.osd" { return .None }
+                .Osd { payload: ipc_field(record, mut offset)? }
+            },
+            _ => return .None,
+        },
+        "osd" | "omarchy.osd" if method == "show" => .Osd { payload: ipc_field(record, mut offset)? },
+        "osd" | "omarchy.osd" => match method {
+            "ping" => .Reply("pong"),
+            "state" | "drawn" | "close" => .OsdCommand(method.clone()),
+            _ => return .None,
+        },
+        "flash" | "omarchy.flash" => match method {
+            "ping" => .Reply("pong"), "show" => .Flash, _ => return .None,
+        },
+        "media" | "omarchy.media" => match method {
+            "ping" => .Reply("pong"),
+            "status" | "playPause" | "next" | "previous" | "play" | "pause" => .Media(method.clone()),
+            _ => return .None,
+        },
+        "nightlight" | "omarchy.nightlight" => match method {
+            "status" | "refresh" | "enable" | "disable" | "toggle" => .Nightlight(method.clone()),
+            _ => return .None,
+        },
+        "omarchy.settings" if method == "open" => .SettingsOpen { page: ipc_field(record, mut offset) ?? "" },
+        "omarchy.controlcenter" if method == "page" => {
+            let page = ipc_field(record,mut offset)?
+            let name = page.replace("omarchy.","")
+            match name {
+                "network" | "bluetooth" | "audio" | "monitor" | "power" | "main" => .ControlPage { module: name.clone(), mode: .Open },
+                _ => return .None,
+            }
+        },
+        "omarchy.power" if method == "togglePercentage" => .ToggleBatteryPercentage,
+        "omarchy.network" | "omarchy.bluetooth" | "omarchy.audio" | "omarchy.monitor" | "omarchy.power" => match method {
+            "refresh" => .Refresh,
+            "open" | "close" | "toggle" => .ControlPage { module: svc.replace("omarchy.",""),
+                mode: if method == "open" { .Open } else if method == "close" { .Close } else { .Toggle } },
+            _ => return .None,
+        },
+        "theme" | "omarchy.theme" => match method {
+            "reload" => .ReloadTheme,
+            "status" => .ThemeStatus,
+            _ => return .None,
+        },
+        "config" if method == "reload" => .ReloadConfig,
+        "background" => match method {
+            "set" => .Background { path: ipc_field(record, mut offset)?, persist: false },
+            "setInstant" => .SetInstant { path: ipc_field(record, mut offset)? },
+            "prepare" => .Prepare { path: ipc_field(record, mut offset)? },
+            "transition" => .Transition { from_path: ipc_field(record, mut offset)?, path: ipc_field(record, mut offset)? },
+            "themeTransition" => .ThemeTransition {
+                from_path: ipc_field(record, mut offset)?, path: ipc_field(record, mut offset)?,
+                final_path: ipc_field(record, mut offset)?, colors_b64: ipc_field(record, mut offset)?,
+                shell_b64: ipc_field(record, mut offset)?,
+            },
+            _ => return .None,
+        },
+        "omarchy.home" => match method {
+            "powerMenu" => .PowerMenu,
+            "goHome" => .GoHome,
+            "homePage" => .HomePage,
+            "active" => .HomeActive,
+            "toggleSearch" => .Panel { kind: .Launcher, mode: .Toggle },
+            "closeSearch" => .Panel { kind: .Launcher, mode: .Close },
+            _ => return .None,
+        },
+        "omarchy.overview" => match method {
+            "opened" => .OverviewChanged(true),
+            "closed" => .OverviewChanged(false),
+            _ => return .None,
+        },
+        "omarchy.osk" if method == "status" => .OskStatus,
+        "omarchy.dock" | "omarchy.controlcenter" | "omarchy.settings" | "omarchy.notificationcenter" | "omarchy.osk" => {
+            let mode: IpcMode = match method {
+                "apps" | "openApps" | "search" if svc == "omarchy.dock" => .Open,
+                "closeApps" if svc == "omarchy.dock" => .Close,
+                "open" => .Open,
+                "close" => .Close,
+                "toggle" => .Toggle,
+                _ => return .None,
+            }
+            if svc == "omarchy.osk" { .Osk(mode) } else { .Panel { kind: ipc_target(svc)?, mode } }
+        },
+        "lock" => match method {
+            "lock" => .Lock { locked: true },
+            "unlock" => .Lock { locked: false },
+            "status" => .Status,
+            "woke" => .LockWoke,
+            "isLocked" => .IsLocked,
+            "preview" => .LockPreview(true),
+            "hidePreview" => .LockPreview(false),
+            _ => return .None,
+        },
+        "notifications" | "omarchy.notifications" => match method {
+            "ping" => .Reply("pong"),
+            "setDnd" | "setStack" | "act" | "dismissOne" | "dismissAll" | "dismiss" | "count" | "showHistory" | "expand" =>
+                .Notifications { method: method.clone(), arg: ipc_field(record,mut offset) ?? "", key: ipc_field(record,mut offset) ?? "" },
+            "isDnd" => .Dnd { toggle: false },
+            "toggleDnd" => .Dnd { toggle: true },
+            "push" => {
+                let title = ipc_field(record, mut offset)?
+                let body = ipc_field(record, mut offset) ?? ""
+                .Push { title: move title, body: move body }
+            },
+            _ => return .None,
+        },
+        "omarchy.indicators" if method == "refresh" => .Refresh,
+        _ => return .None,
+    }
+    .Some(move cmd)
+}
+
+pub struct IpcPeer {
+    pub fd: i32,
+    pub input: Vec<u8>,
+    pub reply: Vec<u8>,
+    pub sent: u64,
+    pub expires_ms: u64,
+}
+
+pub struct IpcServer {
+    pub listen_fd: i32,
+    pub path: str,
+    pub inode: u64,
+    pub peers: Vec<IpcPeer>,
+}
+
+pub fn ipc_bind(path: str) -> Option<IpcServer> needs { OsSys } {
+    if path.is_empty() || path.contains("\0") { return .None }
+    let name = std.bytes.of_str(path)
+    let fd = OsSys.unix_bind_listen(name, 0o600)
+    if fd == -std.os.EADDRINUSE {
+        let stale = OsSys.path_inode(name)
+        if stale == 0 || OsSys.is_socket(name) != 1 { return .None }
+        let probe = OsSys.unix_connect(name)
+        if probe >= 0 {
+            OsSys.fd_close(probe)
+            return .None
+        }
+        if probe != -std.os.ECONNREFUSED { return .None }
+        if OsSys.path_inode(name) != stale || OsSys.unlink(name) != 0 { return .None }
+        fd = OsSys.unix_bind_listen(name, 0o600)
+    }
+    if fd < 0 { return .None }
+    let inode = OsSys.path_inode(name)
+    if inode == 0 {
+        OsSys.fd_close(fd)
+        return .None
+    }
+    .Some(IpcServer { listen_fd: fd, path: path.clone(), inode, peers: [] })
+}
+
+pub fn ipc_close(mut srv: IpcServer) needs { OsSys } {
+    for peer in srv.peers { OsSys.fd_close(peer.fd) }
+    srv.peers.clear()
+    if srv.listen_fd >= 0 {
+        OsSys.fd_close(srv.listen_fd)
+        srv.listen_fd = -1
+    }
+    let name = std.bytes.of_str(srv.path)
+    if srv.inode != 0 && OsSys.path_inode(name) == srv.inode {
+        let _ = OsSys.unlink(name)
+    }
+    srv.inode = 0
+}
+
+pub fn ipc_fill_poll(srv: IpcServer, mut fds: Vec<OsPollFd>, mut deadline_ms: u64) {
+    fds.push(OsPollFd { fd: srv.listen_fd, events: OS_POLLIN, revents: 0 })
+    for peer in srv.peers {
+        deadline_ms = std.num.min(deadline_ms, peer.expires_ms)
+        let events = if peer.reply.is_empty() { OS_POLLIN } else { OS_POLLOUT }
+        fds.push(OsPollFd { fd: peer.fd, events, revents: 0 })
+    }
+}
+
+priv fn ipc_reply(input: [u8], handler: IpcCommand -> str) -> Vec<u8> {
+    if (try std.text.from_utf8_slice(input)) is .Ok(record) {
+        if parse_ipc_record(record) is .Some(cmd) {
+            let out = handler(cmd)
+            return std.bytes.of_str("OK\x1f$out\x1e")
+        }
+    }
+    std.bytes.of_str("SKIP\x1e")
+}
+
+priv fn ipc_retry(rc: i32) -> bool {
+    rc == -std.os.EAGAIN || rc == -std.os.EINTR
+}
+
+// Service one request through the first record terminator, then send one reply
+// and close. Partial reads and writes keep their positions across poll cycles.
+pub fn ipc_peer_step(mut peer: IpcPeer, handler: IpcCommand -> str) -> i32 needs { OsSys } {
+    if peer.reply.is_empty() {
+        let buf = Vec.filled<u8>(2048, 0)
+        loop {
+            let rc = OsSys.fd_read(peer.fd, mut buf.slice_mut(0, 2048))
+            if ipc_retry(rc) { return 1 }
+            if rc <= 0 { return 0 }
+            let n = rc.to_u64()
+            let end = std.bytes.find_byte(buf, 0, n, 0x1e)
+            if peer.input.len() + end > IPC_LIMIT {
+                peer.reply = std.bytes.of_str("SKIP\x1e")
+                break
+            }
+            peer.input.push_bytes(buf.view_of()[0..end])
+            if end < n {
+                peer.reply = ipc_reply(peer.input, handler)
+                break
+            }
+        }
+    }
+    while peer.sent < peer.reply.len() {
+        let rc = OsSys.fd_write(peer.fd, peer.reply.view_of()[peer.sent..peer.reply.len()])
+        if ipc_retry(rc) { return 1 }
+        if rc <= 0 { return 0 }
+        peer.sent += rc.to_u64()
+    }
+    0
+}
+
+pub fn ipc_service(
+    mut srv: IpcServer,
+    fds: [OsPollFd],
+    start_idx: u64,
+    now_ms: u64,
+    handler: IpcCommand -> str,
+) needs { OsSys } {
+    if start_idx >= fds.len() { return }
+    // Keep the original poll indices until every existing peer has been serviced.
+    let idx = start_idx + 1
+    for peer in mut srv.peers {
+        let ready: i16 = if idx < fds.len() { fds[idx].revents } else { 0 }
+        idx += 1
+        let close_peer = now_ms >= peer.expires_ms
+        if !close_peer && ready != 0 {
+            close_peer = ipc_peer_step(mut peer, handler) == 0
+                || (ready & (OS_POLLERR | OS_POLLHUP | OS_POLLNVAL)) != 0
+        }
+        if close_peer {
+            OsSys.fd_close(peer.fd)
+            peer.fd = -1
+        }
+    }
+    srv.peers.retain { peer => peer.fd >= 0 }
+    if fds[start_idx].revents == 0 { return }
+    for _ in 0..IPC_CLIENTS {
+        let fd = OsSys.unix_accept_nonblock(srv.listen_fd)
+        if fd == -std.os.EINTR || fd == -std.os.ECONNABORTED { continue }
+        if fd < 0 { break }
+        if srv.peers.len() >= IPC_CLIENTS {
+            OsSys.fd_close(fd)
+            continue
+        }
+        srv.peers.push(IpcPeer {
+            fd,
+            input: [],
+            reply: [],
+            sent: 0,
+            expires_ms: now_ms.saturating_add(IPC_TIMEOUT_MS),
+        })
+    }
+}

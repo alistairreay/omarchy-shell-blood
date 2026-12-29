@@ -1,0 +1,36 @@
+namespace omarchy_shell
+
+pub fn ui_power_draw(mut p: Painter, m: Model, mut hits: Vec<Hit>) needs { GlSys } {
+    let t: view Theme = m.theme
+    let g = ground_panel(.Control,t)
+    let code = m.control.confirm
+    if code == 0 {
+        let choices: Vec<(str,UiAction)> = [
+            ("Lock",.Lock),("Log out",.Power(POWER_LOGOUT)),("Restart",.Power(POWER_REBOOT)),
+            ("Power off",.Power(POWER_POWEROFF)),("Menu",.PowerMenuRoot),
+        ]
+        for i in 0..choices.len() {
+            let r = rect(12.0,12.0+i.to_f32()*57.0,p.w-24.0,52.0)
+            ui_pill(mut p,t,r,choices[i].0,theme_card_rgb(t),if i == 3 { t.palette.red } else { g.text },false)
+            ui_hit(mut hits,r,choices[i].1)
+        }
+        return
+    }
+    let (title,detail) = match code {
+        POWER_SUSPEND => ("Suspend?","Pause your session until you wake the device."),
+        POWER_REBOOT => ("Reboot?","Restart the device. Unsaved work may be lost."),
+        POWER_LOGOUT => ("Log out?","End this session and close all applications."),
+        _ => ("Power Off?","Shut down the device. Unsaved work may be lost."),
+    }
+    let y = (p.h-158.0)*0.5
+    ui_centered(mut p,rect(12.0,y,p.w-24.0,44.0),title,t.font.heading,g.text)
+    ui_centered(mut p,rect(12.0,y+44.0,p.w-24.0,40.0),detail,t.font.body,g.subtext(t))
+    let w = (p.w-32.0)*0.5
+    let cancel = rect(12.0,y+104.0,w,54.0)
+    let confirm = rect(20.0+w,y+104.0,w,54.0)
+    ui_pill(mut p,t,cancel,"Cancel",theme_card_rgb(t),g.text,false)
+    ui_block(mut p,t,confirm,12.0,t.palette.red)
+    ui_centered(mut p,confirm,"Confirm",t.font.subtitle,theme_ink_on(t,t.palette.red))
+    ui_hit(mut hits,cancel,.CancelPower)
+    ui_hit(mut hits,confirm,.ConfirmPower(code))
+}

@@ -1,0 +1,331 @@
+namespace omarchy_shell
+
+@derive(Copy, Eq)
+pub enum SettingsPage { Appearance, Display, Power, Network, Bluetooth, Sound, About }
+
+pub struct SettingsState {
+    pub page: SettingsPage = .Appearance,
+    pub narrow_list: bool = true,
+    pub scroll_y: f32 = 0.0, pub max_scroll: f32 = 0.0,
+    pub themes: Vec<str> = [], pub current_theme: str = "",
+    priv facts: Vec<(str,str)> = [],
+    priv revision: u64 = 0,
+    priv reveal: EaseTrack = EaseTrack { value:1.0 },
+}
+
+priv fn settings_page(path: str, current: SettingsPage) -> SettingsPage {
+    let name = std.text.lower(path.trim())
+    if name.is_empty() { return current }
+    let parts = name.split("/")
+    match parts[0] {
+        "display" | "monitor" => .Display,
+        "power" | "battery" => .Power,
+        "network" | "wifi" => .Network,
+        "bluetooth" | "bt" => .Bluetooth,
+        "sound" | "audio" => .Sound,
+        "about" | "system" => .About,
+        _ => .Appearance,
+    }
+}
+
+priv fn settings_title(page: SettingsPage) -> str {
+    match page {
+        .Appearance => "Appearance", .Display => "Display", .Power => "Power",
+        .Network => "Network", .Bluetooth => "Bluetooth", .Sound => "Sound", .About => "About",
+    }
+}
+
+priv fn settings_uptime(raw: str) -> str {
+    let parts = raw.trim().split(".")
+    if parts.is_empty() { return "—" }
+    let seconds = std.num.parse_u64(parts[0]) ?? return "—"
+    let days = seconds/86400
+    let hours = seconds/3600%24
+    let mins = seconds/60%60
+    if days > 0 { "${days}d ${hours}h ${mins}m" }
+    else if hours > 0 { "${hours}h ${mins}m" } else { "${mins}m" }
+}
+
+priv fn settings_facts() -> Vec<(str,str)> needs { std.sys.Fs } {
+    let device = (std.sys.Fs.read_text("/proc/device-tree/model") ?? "").replace("\x00","").trim()
+    let kernel = (std.sys.Fs.read_text("/proc/sys/kernel/osrelease") ?? "").trim()
+    if device.is_empty() { device = "iPad 3,3 / S5L8945X" }
+    if kernel.is_empty() { kernel = "Linux" }
+    let mem = monitor_memory(std.sys.Fs.read_text("/proc/meminfo") ?? "")
+    let used = mem.ram-std.num.min(mem.ram,mem.available)
+    let ram = if mem.ram == 0 { "—" } else { "${used/1024} / ${mem.ram/1024} MiB" }
+    let cma = if mem.cma == 0 { "—" } else { "${mem.free/1024} / ${mem.cma/1024} MiB" }
+    let uptime = settings_uptime(std.sys.Fs.read_text("/proc/uptime") ?? "")
+    [("Device",move device),("Kernel",move kernel),("Shell","Omarchy Blood v2"),
+        ("Memory",move ram),("CMA",move cma),("Uptime",move uptime)]
+}
+
+priv fn settings_refresh(mut a: SettingsState) needs { std.sys.Env, std.sys.Fs } {
+    a.themes.clear()
+    let roots = theme_config_dirs(true)
+    let dirs: Vec<str> = []
+    for root in roots { dirs.push("$root/omarchy/themes") }
+    let path = shell_env("OMARCHY_PATH")
+    if !path.is_empty() { dirs.push("$path/themes") }
+    dirs.push("/usr/share/omarchy/themes")
+    for dir in dirs {
+        let entries = std.sys.Fs.list(dir) ?? continue
+        for entry in entries {
+            let slug = entry.name
+            if slug.starts_with(".") || slug.starts_with("-") || a.themes.contains(slug) { continue }
+            if std.sys.Fs.exists("$dir/$slug/colors.toml") ?? false { a.themes.push(slug.clone()) }
+        }
+    }
+    a.themes.sort_by { x,y => std.text.cmp(x,y) }
+    let home = shell_env("HOME")
+    let state = shell_env("XDG_STATE_HOME")
+    a.current_theme = ""
+    for root in [state.clone(),"$home/.local/state"] {
+        if root.is_empty() { continue }
+        let name = std.sys.Fs.read_text("$root/omarchy/current/theme.name") ?? continue
+        a.current_theme = name.trim()
+        if !a.current_theme.is_empty() { break }
+    }
+    a.facts = settings_facts()
+    a.revision += 1
+}
+
+priv fn settings_card(m: Model, w: f32, h: f32) -> Rect {
+    let dims = panel_dimensions(.Settings,m)
+    let width = std.f32.min(w,dims.0.to_f32())
+    let height = std.f32.min(h,dims.1.to_f32())
+    rect((w-width)*0.5,if dims.2 == 0 { (h-height)*0.5 } else { h-height },width,height)
+}
+
+priv fn settings_wide(card: Rect) -> bool {
+    // A landscape phone can be wide enough for two columns but too short
+    // for all seven rail targets. Keep the list scrollable in that case.
+    card.w >= 600.0 && card.h >= 406.0
+}
+
+priv fn settings_pane(card: Rect) -> Rect {
+    let rail = if settings_wide(card) { 192.0f32 } else { 0.0f32 }
+    rect(card.x+rail,card.y+54.0,card.w-rail,std.f32.max(0.0,card.h-64.0))
+}
+
+priv fn settings_list(m: Model, card: Rect) -> bool { !settings_wide(card) && m.settings.narrow_list }
+
+priv fn settings_bounds(mut m: Model) {
+    let card = settings_card(m,m.home.w,m.home.h)
+    let pane = settings_pane(card)
+    let height = if settings_list(m,card) { 342.0f32 } else {
+        match m.settings.page {
+            .Appearance => 230.0+50.0*m.settings.themes.len().to_f32(),
+            .Display => if pane.w < 364.0 { 376.0 } else { 326.0 },
+            .Power => 266.0,
+            .Network | .Bluetooth => 192.0,
+            .Sound => 306.0+50.0*(m.hw.audio_sinks.len()+m.hw.audio_sources.len()).to_f32(),
+            .About => 326.0,
+        }
+    }
+    m.settings.max_scroll = std.f32.max(0.0,height-pane.h)
+    m.settings.scroll_y = std.num.clamp(m.settings.scroll_y,0.0,m.settings.max_scroll)
+}
+
+priv fn settings_nav(mut p: Painter, m: Model, mut hits: Vec<Hit>, r: Rect) needs { GlSys } {
+    let t: view Theme = m.theme
+    let g = ground_panel(.Settings,t)
+    let pages: Vec<SettingsPage> = [.Appearance,.Display,.Power,.Network,.Bluetooth,.Sound,.About]
+    for i in 0..pages.len() {
+        let page = pages[i]
+        let b = rect(r.x+10.0,r.y+10.0+i.to_f32()*46.0,r.w-20.0,46.0)
+        let active = page == m.settings.page
+        if active { ui_block(mut p,t,rect_inset(b,1.0),11.0,t.palette.accent) }
+        let label = rect(b.x+14.0,b.y,b.w-28.0,b.h)
+        ui_caption(mut p,label,settings_title(page),t.font.body,if active { theme_on_accent(t) } else { g.text })
+        ui_hit(mut hits,b,.SettingsSection(page))
+    }
+}
+
+priv fn settings_toggle(mut p: Painter, m: Model, mut hits: Vec<Hit>, b: Rect, label: str, action: UiAction, on: bool) needs { GlSys } {
+    let t: view Theme = m.theme
+    let g = ground_panel(.Settings,t).on(t,theme_card_rgb(t))
+    ui_card(mut p,t,b,12.0,g.base)
+    ui_caption(mut p,rect(b.x+14.0,b.y,b.w-76.0,b.h),label,t.font.body,g.text)
+    let x = b.x+b.w-52.0
+    let y = b.y+b.h*0.5
+    painter_rect(mut p,rect(x,y-11.0,40.0,22.0),11.0,if on { t.palette.accent } else { g.faint() })
+    painter_rect(mut p,rect(x+if on { 20.0 } else { 2.0 },y-9.0,18.0,18.0),9.0,if on { theme_on_accent(t) } else { g.base })
+    ui_hit(mut hits,b,action)
+}
+
+priv fn settings_section(mut p: Painter, m: Model, r: Rect, title: str) needs { GlSys } {
+    let g = ground_panel(.Settings,m.theme)
+    painter_draw_text(mut p,rect(r.x+4.0,r.y,r.w-8.0,32.0),title,m.theme.font.subtitle,g.text,false,true)
+}
+
+priv fn settings_segment(r: Rect, count: u64, index: u64) -> Rect {
+    let step = (r.w+4.0)/count.to_f32()
+    rect(r.x+index.to_f32()*step,r.y,step-4.0,46.0)
+}
+
+priv fn settings_theme_label(slug: str) -> str {
+    let title = ""
+    for word in slug.replace("-"," ").replace("_"," ").split(" ") {
+        if word.is_empty() { continue }
+        let first = std.text.decode_char(word,0)
+        if !title.is_empty() { title.push(" ") }
+        title.push(std.text.upper(word[..first.len]))
+        title.push(word[first.len..])
+    }
+    move title
+}
+
+priv fn settings_content(mut p: Painter, m: Model, mut hits: Vec<Hit>, pane: Rect) needs { GlSys } {
+    let t: view Theme = m.theme
+    let a: view SettingsState = m.settings
+    let hw: view Hardware = m.hw
+    let g = ground_panel(.Settings,t)
+    let pad = std.num.clamp(theme_spacing_pad(t,16.0),12.0,16.0)
+    let b = rect(pane.x+pad,pane.y+14.0-a.scroll_y,pane.w-2.0*pad,46.0)
+    match a.page {
+        .Appearance => {
+            settings_section(mut p,m,b,"Bar Background")
+            b.y += 34.0
+            let modes: Vec<BarBackgroundMode> = [.Opaque,.Glassy,.Transparent]
+            let labels = ["Opaque","Glassy","None"]
+            for i in 0..3 {
+                page_choice(mut p,m,mut hits,settings_segment(b,3,i),.SetBarBackground(modes[i]),labels[i],t.bar_background_mode == modes[i])
+            }
+            b.y += 64.0
+            page_choice(mut p,m,mut hits,b,.SettingsNextBg,"Next Wallpaper",false)
+            b.y += 64.0
+            settings_section(mut p,m,b,"Theme")
+            b.y += 34.0
+            for i in 0..a.themes.len() {
+                if b.y >= pane.y+pane.h { break }
+                if b.y+b.h > pane.y {
+                    let slug = a.themes[i].clone()
+                    let name = settings_theme_label(slug)
+                    let active = slug == a.current_theme
+                    page_choice(mut p,m,mut hits,b,.SettingsTheme(i),if active { "✓  $name" } else { name.clone() },active)
+                }
+                b.y += 50.0
+            }
+        },
+        .Display => {
+            control_level(mut p,m,mut hits,b.y,.Brightness,false,b.x,b.w)
+            b.y += 56.0
+            settings_toggle(mut p,m,mut hits,b,"Auto-Brightness",.AutoBrightness,hw.auto_brightness)
+            b.y += 52.0
+            settings_toggle(mut p,m,mut hits,b,"Rotation Lock",.RotationLock,m.rotation_locked)
+            b.y += 52.0
+            settings_toggle(mut p,m,mut hits,b,"Night Light",.NightLight,hw.night_light)
+            b.y += 62.0
+            settings_section(mut p,m,b,"Text Size")
+            b.y += 34.0
+            let sizes: Vec<u8> = [9,10,11,12,14,16,20]
+            let cols = if b.w < 332.0 { 4u64 } else { 7u64 }
+            for i in 0..sizes.len() {
+                if i == cols { b.y += 50.0 }
+                page_choice(mut p,m,mut hits,settings_segment(b,cols,i%cols),.TextSize(sizes[i]),"${sizes[i]}",hw.text_size == sizes[i])
+            }
+        },
+        .Power => {
+            settings_section(mut p,m,b,"Battery")
+            b.y += 34.0
+            control_level(mut p,m,mut hits,b.y,.OpenPower,false,b.x,b.w)
+            b.y += 58.0
+            settings_toggle(mut p,m,mut hits,b,"Battery percentage in bar",.ToggleBatteryPercentage,m.battery_percentage)
+            b.y += 62.0
+            settings_section(mut p,m,b,"Power Profile")
+            b.y += 34.0
+            let order = [1u64,0u64,2u64]
+            let names = ["Power Saver","Balanced","Performance"]
+            for i in 0..3 {
+                page_choice(mut p,m,mut hits,settings_segment(b,3,i),.Profile(order[i]),names[i],hw.power_profile == profile_name(order[i]))
+            }
+        },
+        .Network | .Bluetooth => {
+            let wifi = a.page == .Network
+            if wifi { settings_toggle(mut p,m,mut hits,b,"Wi-Fi",.Wifi,hw.wifi) }
+            else { settings_toggle(mut p,m,mut hits,b,"Bluetooth",.Bluetooth,hw.bluetooth) }
+            b.y += 54.0
+            let status = if !wifi { control_bt_name(hw) } else if !hw.wifi { "Off" } else if hw.ssid.is_empty() { "Not connected" }
+                else { "${hw.ssid} · ${hw.signal}%" }
+            ui_card(mut p,t,b,12.0,theme_card_rgb(t))
+            painter_label(mut p,rect_inset(b,10.0),status,t.font.body,g.on(t,theme_card_rgb(t)).text)
+            b.y += 64.0
+            page_choice(mut p,m,mut hits,b,if wifi { .SettingsOpenWifi } else { .SettingsOpenBt },
+                if wifi { "Choose Network / Scan" } else { "Manage Bluetooth Devices" },false)
+        },
+        .Sound => {
+            for input in [false,true] {
+                control_level(mut p,m,mut hits,b.y,if input { .MicVolume } else { .Volume },false,b.x,b.w)
+                b.y += 52.0
+                if input { settings_toggle(mut p,m,mut hits,b,"Mute Mic",.MicMute,hw.mic_muted) }
+                else { settings_toggle(mut p,m,mut hits,b,"Mute Output",.Mute,hw.muted) }
+                b.y += 52.0
+                settings_section(mut p,m,b,if input { "Input Devices" } else { "Output Devices" })
+                b.y += 34.0
+                let devices: view Vec<(str,str,bool)> = if input { hw.audio_sources } else { hw.audio_sinks }
+                for i in 0..devices.len() {
+                    if intersects(pane,b) {
+                        page_choice(mut p,m,mut hits,b,if input { .SetSource(i) } else { .SetSink(i) },devices[i].1,devices[i].2)
+                    }
+                    b.y += 50.0
+                }
+                b.y += 4.0
+            }
+        },
+        .About => {
+            let row = g.on(t,theme_card_rgb(t))
+            for fact in a.facts {
+                ui_card(mut p,t,b,12.0,row.base)
+                ui_caption(mut p,rect(b.x+12.0,b.y,74.0,b.h),fact.0,t.font.body,row.subtext(t))
+                today_right(mut p,rect(b.x+90.0,b.y,b.w-102.0,b.h),fact.1,t.font.body,row.text)
+                b.y += 50.0
+            }
+        },
+    }
+}
+
+pub fn ui_settings_draw(mut p: Painter, m: Model, mut hits: Vec<Hit>) needs { GlSys } {
+    let t: view Theme = m.theme
+    let card = settings_card(m,p.w,p.h)
+    let g = ground_panel(.Settings,t)
+    let look = t.popups
+    if !p.separate_scrim {
+        let sw = t.menu.scrim
+        painter_rect_rgba(mut p,rect(0.0,0.0,p.w,p.h),0.0,sw.rgb,sw.alpha)
+    }
+    painter_border_rgba(mut p,card,ui_rounded(t,card,20.0),look.background.rgb,look.background.alpha,
+        look.border.rgb,look.border.alpha,look.border_width)
+    let pane = settings_pane(card)
+    let list = settings_list(m,card)
+    let pixel = 1.0/p.scale
+    let x = card.x+18.0
+    if !settings_wide(card) && !list {
+        let back = rect(card.x+8.0,card.y+5.0,76.0,44.0)
+        ui_centered(mut p,back,"‹ Back",t.font.body,g.hue(t,t.palette.accent))
+        ui_hit(mut hits,back,.SettingsBack)
+        x += 76.0
+    }
+    let title = if settings_wide(card) || list { "Settings" } else { settings_title(m.settings.page) }
+    painter_draw_text(mut p,rect(x,card.y,card.x+card.w-x-56.0,54.0),title,t.font.heading,g.text,false,true)
+    let cx = card.x+card.w-30.0
+    let cy = card.y+27.0
+    painter_rect_rgba(mut p,rect(cx-14.0,cy-14.0,28.0,28.0),14.0,g.text,0.10)
+    for d in [-4.5f32,4.5f32] { painter_line(mut p,cx-4.5,cy+d,cx+4.5,cy-d,1.7,g.text) }
+    ui_hit(mut hits,rect(cx-22.0,cy-22.0,44.0,44.0),.Close)
+    painter_rect_rgba(mut p,rect(card.x+1.0,pane.y-pixel,card.w-2.0,pixel),0.0,g.text,0.14)
+    if settings_wide(card) {
+        settings_nav(mut p,m,mut hits,rect(card.x,pane.y,192.0,pane.h))
+        painter_rect_rgba(mut p,rect(pane.x-pixel,pane.y,pixel,pane.h),0.0,g.text,0.14)
+    }
+    let local: Vec<Hit> = []
+    painter_push_clip(mut p,pane)
+    if list { settings_nav(mut p,m,mut local,rect(pane.x,pane.y-m.settings.scroll_y,pane.w,pane.h)) }
+    else { settings_content(mut p,m,mut local,pane) }
+    scroll_thumb(mut p,rect_inset(pane,5.0),m.settings.scroll_y,m.settings.max_scroll,g.text)
+    painter_pop_clip(mut p)
+    for hit in local {
+        let b = rect_intersection(hit.bounds,pane)
+        if b.h >= 44.0 && b.w >= 44.0 { ui_hit(mut hits,b,hit.action) }
+    }
+}

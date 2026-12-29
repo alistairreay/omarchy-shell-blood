@@ -1,0 +1,516 @@
+namespace omarchy_shell
+
+priv fn bus_send(mut store: NotifStore) needs { DbusSys } {
+    for cmd in move std.mem.take(mut store.outgoing) {
+        let _ = match cmd {
+            .Closed { id,reason } => DbusSys.notif_closed(id,reason),
+            .Action { id,key } => DbusSys.notif_action(id,std.bytes.of_str(key)),
+            .Reply { id,text } => DbusSys.notif_reply(id,std.bytes.of_str(text)),
+            .Media(cmd) => DbusSys.media_cmd(cmd),
+        }
+    }
+}
+
+priv fn notif_dirty(mut s: Shell) {
+    shell_dirty(mut s,.Bar)
+    shell_dirty(mut s,.Notif)
+    shell_dirty(mut s,.Toast)
+}
+
+priv fn shell_notify(mut s: Shell, note: DbusNotif, now: u64) needs { WlSys, GlSys } {
+    s.note_id += 1
+    let visible = shell_has(s,.Notif)
+    notif_receive(mut s.model,s.note_id,note,now,visible)
+    if s.locked {
+        s.model.notes.toast = 0
+        for n in mut s.model.notes.items { n.banner = false }
+        s.model.notes.items.retain { n => !n.transient }
+        notif_regroup(mut s.model.notes)
+    }
+    if s.model.notes.reply_id != 0 && !visible && s.model.notes.reply_id != s.model.notes.toast { reply_finish(mut s) }
+    notif_dirty(mut s)
+}
+
+priv fn shell_bus_event(mut s: Shell, mut worker: HwWorker, move event: DbusEvent, now: u64) needs { WlSys, GlSys, OsSys } {
+    match move event {
+        .Notify(note) => shell_notify(mut s,note,now),
+        .Close(id) => {
+            let found = 0u64
+            for n in s.model.notes.items { if n.dbus_id == id { found = n.id } }
+            if found != 0 {
+                if s.model.notes.reply_id == found { reply_finish(mut s) }
+                notif_remove(mut s.model,found,DBUS_NOTIF_CLOSED_API)
+                notif_dirty(mut s)
+            }
+        },
+        .HwChanged(mask) => {
+            let edges = DBUS_HW_POWER_ONLINE | DBUS_HW_POWER_OFFLINE
+            if (mask & edges) != 0 {
+                let was_plugged = s.model.hw.plugged
+                s.model.hw.plugged = (mask & DBUS_HW_POWER_ONLINE) != 0
+                shell_dirty(mut s,.Bar)
+                shell_dirty(mut s,.Lock)
+                shell_dirty(mut s,.Control)
+                power_chime(mut s,was_plugged,now)
+                s.power_followup_at = if s.model.hw.plugged { now+2000 } else { 0 }
+            }
+            let fast = DBUS_HW_POWER_FAST | edges
+            if (mask & fast) != 0 { hw_worker_update(mut worker,move HwChange.PowerSample) }
+            let rest = mask & ~fast
+            if rest != 0 { hw_worker_update(mut worker,move HwChange.Changed(rest)) }
+            if (mask & DBUS_HW_NETWORK) != 0 && s.model.control_view == .Wifi { list_networks(mut s,false) }
+            if (mask & DBUS_HW_BLUETOOTH) != 0 && s.model.control_view == .Bluetooth {
+                s.requests.push(move DeviceRequest.BtRefresh)
+            }
+        },
+        .MediaChanged(media) => {
+            s.model.media = media.state.clone()
+            shell_dirty(mut s,.Bar)
+            shell_dirty(mut s,.Control)
+        },
+    }
+}
+
+priv fn notif_app(store: NotifStore, id: u64) -> str {
+    for n in store.items { if n.id == id { return n.app_name.clone() } }
+    ""
+}
+
+priv fn notif_clear(mut s: Shell) needs { WlSys, GlSys } {
+    if s.model.notes.reply_id != 0 { reply_finish(mut s) }
+    for n in s.model.notes.items {
+        if n.dbus_id != 0 { s.model.notes.outgoing.push(move BusCommand.Closed { id: n.dbus_id, reason: DBUS_NOTIF_CLOSED_DISMISSED }) }
+    }
+    s.model.notes.items.clear()
+    s.model.notes.groups.clear()
+    s.model.notes.toast = 0
+    s.model.notes.center.scroll = 0.0
+    s.model.unread = false
+    notif_dirty(mut s)
+}
+
+priv fn notif_action(mut s: Shell, id: u64, key: str) needs { WlSys, GlSys } {
+    let dismiss = false
+    for n in s.model.notes.items {
+        if n.id != id || n.dbus_id == 0 { continue }
+        if !(n.actions.any { a => a.key == key }) { return }
+        s.model.notes.outgoing.push(move BusCommand.Action { id: n.dbus_id,key: key.clone() })
+        dismiss = !n.resident
+    }
+    if dismiss {
+        if s.model.notes.reply_id == id { reply_finish(mut s) }
+        notif_remove(mut s.model,id,DBUS_NOTIF_CLOSED_DISMISSED)
+        notif_dirty(mut s)
+    }
+}
+
+priv fn reply_layer(m: Model) -> u32 {
+    if m.osk.visible { WL_LAYER_TOP } else { WL_LAYER_OVERLAY }
+}
+
+priv fn reply_layers(mut s: Shell) needs { WlSys } {
+    let level = reply_layer(s.model)
+    for h in mut s.hosts {
+        if !(h.kind is .Toast | .Notif | .Control | .Settings) { continue }
+        if h.role is .Layer(proxy) && proxy != 0 {
+            let kb = layer_keyboard(h.kind,s.model,false)
+            if h.reply_level == level && h.reply_kb == kb { continue }
+            if h.scrim.handle != 0 { configure_scrim(h.scrim,level) }
+            configure_layer(proxy,h.surface,h.kind,s.bottom,s.model,true,h.scrim.handle != 0)
+            h.reply_level = level
+            h.reply_kb = kb
+        }
+    }
+}
+
+priv fn reply_finish(mut s: Shell) needs { WlSys, GlSys } {
+    if s.model.notes.reply_id == 0 { return }
+    s.model.notes.reply_id = 0
+    s.model.notes.reply = ""
+    osk_close_auto(mut s)
+    reply_layers(mut s)
+    notif_dirty(mut s)
+}
+
+priv fn reply_focus(mut s: Shell, id: u64) needs { WlSys, OsSys } {
+    if s.model.notes.reply_id != id { s.model.notes.reply = "" }
+    s.model.notes.reply_id = id
+    osk_open_auto(mut s)
+    reply_layers(mut s)
+    for h in s.hosts {
+        if h.kind != .Notif { continue }
+        for hit in h.hits {
+            if hit.action == .ReplyFocus(id) {
+                let bounds = hit.bounds
+                let height = (h.configured ?? (0,0)).1.to_f32()
+                let limit = height-32.0-if s.model.osk.visible { OSK_HEIGHT } else { 0.0 }
+                s.model.notes.center.scroll += std.f32.max(0.0,bounds.y+bounds.h-limit)
+            }
+        }
+    }
+    notif_dirty(mut s)
+}
+
+priv fn reply_type(mut s: Shell, ch: u32) {
+    if ch == 0 { pop_last_char(mut s.model.notes.reply) }
+    else if ch >= 32 && s.model.notes.reply.len() < 1024 { std.text.push_scalar(mut s.model.notes.reply,ch) }
+    notif_dirty(mut s)
+}
+
+priv fn reply_send(mut s: Shell) needs { WlSys, GlSys } {
+    if s.model.notes.reply.is_empty() { return }
+    let id = s.model.notes.reply_id
+    let dismiss = false
+    for n in s.model.notes.items {
+        if n.id != id || !n.inline_reply || n.dbus_id == 0 { continue }
+        s.model.notes.outgoing.push(move BusCommand.Reply { id: n.dbus_id, text: s.model.notes.reply.clone() })
+        dismiss = !n.resident
+    }
+    reply_finish(mut s)
+    if dismiss { notif_remove(mut s.model,id,DBUS_NOTIF_CLOSED_DISMISSED) }
+}
+
+priv fn toast_deadline(store: NotifStore) -> u64 {
+    if store.toast_paused || store.toast == 0 || store.exiting || store.swipe.fling { return 0 }
+    for n in store.items { if n.id == store.toast { return n.expires } }
+    0
+}
+
+priv fn toast_dismiss(mut store: NotifStore, now: u64) {
+    store.dismiss = true
+    toast_exit(mut store,now)
+}
+
+priv fn toast_complete(mut m: Model, now: u64) {
+    let id = m.notes.toast
+    let dismiss = m.notes.dismiss || m.notes.swipe.fling
+    let transient = false
+    for n in mut m.notes.items {
+        if n.id == id {
+            n.banner = false
+            transient = n.transient
+        }
+    }
+    m.notes.toast = 0
+    m.notes.swipe = CardSwipe {}
+    m.notes.exiting = false
+    m.notes.dismiss = false
+    if dismiss || transient { notif_remove(mut m,id,if dismiss { DBUS_NOTIF_CLOSED_DISMISSED } else { DBUS_NOTIF_CLOSED_EXPIRED }) }
+    toast_next(mut m.notes,now)
+}
+
+priv fn toast_next(mut store: NotifStore, now: u64) {
+    let next = 0u64
+    for n in mut store.items {
+        if !n.banner { continue }
+        if n.remaining > 0 {
+            n.expires = now+n.remaining
+            n.remaining = 0
+        }
+        next = n.id
+        break
+    }
+    if next > 0 {
+        if store.toast_paused { store.paused_at = now }
+        toast_show(mut store,next,now)
+    }
+}
+
+priv fn center_dismiss(mut m: Model, id: u64) {
+    let app = notif_app(m.notes,id)
+    let stack = false
+    for g in m.notes.groups { if g.app == app { stack = !g.expanded } }
+    let ids: Vec<u64> = []
+    for n in m.notes.items {
+        if n.id == id || (stack && n.app_name == app) { ids.push(n.id) }
+    }
+    for value in ids { notif_remove(mut m,value,DBUS_NOTIF_CLOSED_DISMISSED) }
+}
+
+priv fn overlay_frame(mut m: Model, kind: SurfaceKind, now: u64) -> bool {
+    if kind == .Settings && m.settings.reveal.active {
+        let _ = ease_tick(mut m.settings.reveal,now)
+        return true
+    }
+    if kind == .Control {
+        let elapsed = std.num.max(now,m.control.last)-m.control.last
+        m.control.last = now
+        let moving = m.control.reveal.active || m.control.subpage_track.active
+        let _ = spring_tick(mut m.control.reveal,elapsed.to_f32()/1000.0)
+        let _ = ease_tick(mut m.control.subpage_track,now)
+        return moving
+    }
+    if kind == .Flash && m.flash.active {
+        let _ = ease_tick(mut m.flash,now)
+        return true
+    }
+    if kind == .Osd && m.display_osd.progress.active {
+        let _ = ease_tick(mut m.display_osd.progress,now)
+        return true
+    }
+    let dirty = false
+    if kind == .Toast {
+        dirty = m.notes.arrival.active || swipe_moving(m.notes.swipe)
+        let _ = ease_tick(mut m.notes.arrival,now)
+        if swipe_tick(mut m.notes.swipe,now) || (m.notes.exiting && !m.notes.arrival.active) { toast_complete(mut m,now) }
+    }
+    if kind == .Notif {
+        let elapsed = std.num.max(now,m.notes.center.last)-m.notes.center.last
+        m.notes.center.last = now
+        dirty = m.notes.center.reveal.active || swipe_moving(m.notes.center.swipe)
+        let _ = spring_tick(mut m.notes.center.reveal,elapsed.to_f32()/1000.0)
+        for group in mut m.notes.groups {
+            if group.expand_track.active {
+                dirty = true
+                let _ = ease_tick(mut group.expand_track,now)
+            }
+        }
+        if swipe_tick(mut m.notes.center.swipe,now) {
+            let id = m.notes.center.swipe.id
+            m.notes.center.swipe = CardSwipe {}
+            center_dismiss(mut m,id)
+        }
+    }
+    dirty
+}
+
+priv fn overlay_host(mut s: Shell, kind: SurfaceKind, visible: bool) needs { WlSys, GlSys } {
+    if !visible || s.locked || s.quit { remove_kind(mut s,kind) }
+    else if !shell_has(s,kind) && !s.outputs.is_empty() { create_host(mut s,kind,0) }
+}
+
+priv fn overlay_sync(mut s: Shell, now: u64) needs { WlSys, GlSys, OsSys, std.sys.Fs } {
+    s.model.notes.now = now
+    if s.model.flash.active && now >= s.model.flash.start_ms+s.model.flash.duration_ms {
+        let _ = ease_tick(mut s.model.flash,now)
+    }
+    if s.model.notes.toast != 0 && s.model.notes.exiting && now >= s.model.notes.arrival.start_ms+s.model.notes.arrival.duration_ms {
+        toast_complete(mut s.model,now)
+        notif_dirty(mut s)
+    }
+    if s.model.notes.reply_id != 0 && !(s.model.notes.items.any { n => n.id == s.model.notes.reply_id && n.inline_reply }) {
+        reply_finish(mut s)
+    }
+    if s.model.notes.toast == 0 && !s.locked && !shell_has(s,.Notif) { toast_next(mut s.model.notes,now) }
+    if s.model.notes.toast != 0 {
+        let size = toast_size(s.model,s.model.home.w.to_u32())
+        if size != s.toast_size {
+            for h in s.hosts {
+                if h.kind == .Toast && h.role is .Layer(proxy) && proxy != 0 {
+                    configure_layer(proxy,h.surface,.Toast,s.bottom,s.model)
+                }
+            }
+            s.toast_size = size
+        }
+    }
+    let hover = false
+    if s.input.cursor is .Some(cursor) {
+        for host in s.hosts { if host.kind == .Toast && host.id == cursor.0 { hover = true } }
+    }
+    let held = s.input.contacts.any { contact => contact.kind == .Toast }
+    let pause = hover || held || s.model.notes.reply_id != 0
+    toast_pause(mut s.model.notes,pause,now)
+    let deadline = toast_deadline(s.model.notes)
+    if deadline > 0 && now >= deadline {
+        toast_exit(mut s.model.notes,now)
+        shell_dirty(mut s,.Toast)
+    }
+    if shell_has(s,.Control) && !s.model.control.pulling && s.model.control.reveal.target == 0.0
+        && (!s.model.control.reveal.active || (s.model.control.close_by != 0 && now >= s.model.control.close_by)) {
+        close_panel(mut s)
+    }
+    let c: view NotifCenter = s.model.notes.center
+    if !c.pulling && shell_has(s,.Notif) && ((!c.reveal.active && c.reveal.pos == 0.0)
+        || (c.close_by != 0 && now >= c.close_by)) { close_panel(mut s) }
+    overlay_host(mut s,.Toast,s.model.notes.toast != 0)
+    overlay_host(mut s,.Osd,s.model.display_osd.visible)
+    overlay_host(mut s,.Flash,s.model.flash.active)
+}
+
+priv fn control_route(mut s: Shell, module: str, mode: IpcMode, power_menu: bool = false) needs { std.sys.Fs, OsSys, WlSys, GlSys } {
+    if s.locked || s.quit { return }
+    let same = s.model.control_module == module
+    if mode == .Close || (mode == .Toggle && same && shell_has(s,.Control)) {
+        if same { panel_mode(mut s,.Control,.Close) }
+        return
+    }
+    panel_mode(mut s,.Control,.Open,power_menu)
+    if s.model.control_view == .Wifi { cancel_password(mut s) }
+    if s.model.control_view == .Bluetooth { stop_bt_scan(mut s) }
+    s.model.control_view = .Main
+    control_slide(mut s.model,module,OsSys.monotonic_ms())
+    s.model.power_menu = power_menu
+    if power_menu { s.model.control.subpage_track = EaseTrack {} }
+    control_clear_hits(mut s)
+    if module == "network" {
+        s.model.control_view = .Wifi
+        list_networks(mut s,false)
+    } else if module == "bluetooth" {
+        s.model.control_view = .Bluetooth
+        s.requests.push(move DeviceRequest.BtRefresh)
+    }
+    shell_dirty(mut s,.Control)
+}
+
+priv fn notification_command(mut s: Shell, method: str, arg: str, key: str) -> str needs { std.sys.Fs, OsSys, WlSys, GlSys } {
+    let now = OsSys.monotonic_ms()
+    match method {
+        "count" => return "${notif_count(s.model.notes)}",
+        "showHistory" => panel_mode(mut s,.Notif,.Open),
+        "setDnd" | "setStack" => {
+            let on = match std.text.lower(arg) {
+                "on" | "true" | "1" => true, "off" | "false" | "0" => false, _ => return "invalid",
+            }
+            if method == "setStack" { s.model.notes.stack = on }
+            else if s.model.dnd != on { shell_dnd(mut s) }
+            return hw_switch(on)
+        },
+        "expand" => notif_expand(mut s.model.notes,arg,now),
+        "dismissAll" => notif_clear(mut s),
+        "dismissOne" | "dismiss" | "act" => {
+            let target = std.num.parse_u64(arg) ?? 0
+            let id = 0u64
+            let action = key.clone()
+            for n in s.model.notes.items {
+                if method == "dismiss" {
+                    if n.summary != arg { continue }
+                } else if !arg.is_empty() && n.id != target && (target == 0 || n.dbus_id.to_u64() != target) { continue }
+                id = n.id
+                if action.is_empty() {
+                    action = "default"
+                    if !n.actions.is_empty() && !(n.actions.any { a => a.key == "default" }) { action = n.actions[0].key.clone() }
+                }
+                break
+            }
+            if id != 0 {
+                if method == "act" { notif_action(mut s,id,action) }
+                else {
+                    if s.model.notes.reply_id == id { reply_finish(mut s) }
+                    notif_remove(mut s.model,id,DBUS_NOTIF_CLOSED_DISMISSED)
+                }
+            }
+        },
+        _ => return "invalid",
+    }
+    notif_dirty(mut s)
+    "ok"
+}
+
+priv fn media_command(mut m: Model, method: str) -> str {
+    let cmd = match method {
+        "playPause" => DBUS_MEDIA_CMD_PLAY_PAUSE, "next" => DBUS_MEDIA_CMD_NEXT, "previous" => DBUS_MEDIA_CMD_PREV,
+        "play" => DBUS_MEDIA_CMD_PLAY, "pause" => DBUS_MEDIA_CMD_PAUSE,
+        _ => {
+            let state = match m.media.status { .Playing => "Playing", .Paused => "Paused", .Stopped => "Stopped", .None => "None" }
+            return "{\"status\":\"$state\",\"player\":${std.json.encode(m.media.player)},\"title\":${std.json.encode(m.media.title)},\"artist\":${std.json.encode(m.media.artist)},\"album\":${std.json.encode(m.media.album)}}"
+        },
+    }
+    m.notes.outgoing.push(move BusCommand.Media(cmd))
+    "ok"
+}
+
+priv fn osd_command(mut s: Shell, method: str) -> str needs { WlSys, GlSys } {
+    if method == "close" {
+        s.osd_until = 0
+        s.model.display_osd = OsdState {}
+        s.model.osd = ""
+        remove_kind(mut s,.Osd)
+        return "ok"
+    }
+    let o: view OsdState = s.model.display_osd
+    if method == "drawn" { return if o.visible && o.drawn { "true" } else { "false" } }
+    let kind = osd_name(o.kind)
+    "{\"visible\":${o.visible},\"kind\":\"$kind\",\"label\":${std.json.encode(o.label)},\"level\":${o.level},\"duration\":${o.duration},\"drawn\":${o.drawn && o.visible}}"
+}
+
+@derive(Copy, Eq)
+priv enum NoteDrag { Idle, Pull, Control, Scroll, Swipe }
+
+priv fn note_motion(mut s: Shell, mut p: Press, x: f32, y: f32, stamp: u64)
+    needs { std.sys.Fs, WlSys, GlSys, OsSys } {
+    let dx = x-p.start_x
+    let dy = y-p.start_y
+    let height = std.f32.max(1.0,s.model.home.h)
+    if stamp > p.stamp {
+        let rate = 1000.0/(stamp-p.stamp).to_f32()
+        p.vx = (x-p.x)*rate
+        p.vy = (y-p.y)*rate
+        p.stamp = stamp
+    }
+    if p.kind == .Control || (p.kind == .Bar && !s.bottom && p.start_x >= s.model.home.w*(2.0/3.0)) {
+        return control_motion(mut s,mut p,dx,dy)
+    }
+    if p.kind == .Bar {
+        if s.bottom || p.start_x >= s.model.home.w*(2.0/3.0) || (dy <= 0.0 && p.drag == .Idle) { return }
+        if p.drag == .Idle {
+            if std.f32.abs(dx) > dy || dy < 1.0 { return }
+            panel_mode(mut s,.Notif,.Open)
+            p.drag = .Pull
+            p.origin = 0.0
+        }
+    } else if !(p.kind is .Toast | .Notif) { return }
+    let layout = notif_layout(s.model.home.w,height,1.0)
+    let limit = notif_max_scroll(s.model.notes,layout.list.h-if s.model.osk.visible { OSK_HEIGHT } else { 0.0 })
+    if p.drag == .Idle && (std.f32.abs(dx) > 6.0 || std.f32.abs(dy) > 6.0) {
+        if p.kind == .Toast || (p.card != 0 && std.f32.abs(dx) > std.f32.abs(dy)) {
+            p.drag = .Swipe
+        } else if p.start_y >= height-32.0 || p.card == 0 || limit == 0.0 {
+            p.drag = .Pull
+            p.origin = s.model.notes.center.reveal.pos
+        } else {
+            p.drag = .Scroll
+            p.origin = std.f32.min(s.model.notes.center.scroll,limit)
+        }
+    }
+    match p.drag {
+        .Idle | .Control => return,
+        .Pull => {
+            s.model.notes.center.pulling = true
+            s.model.notes.center.close_by = 0
+            s.model.notes.center.reveal.active = false
+            s.model.notes.center.reveal.pos = notif_pull(p.origin,dy,height)
+        },
+        .Scroll => s.model.notes.center.scroll = std.num.clamp(p.origin-dy,0.0,limit),
+        .Swipe => {
+            let swipe = CardSwipe { id: p.card, width: layout.list.w }
+            swipe.x.pos = dx
+            if p.kind == .Toast {
+                let (w,h) = toast_size(s.model,s.model.home.w.to_u32())
+                swipe.width = w.to_f32()
+                swipe.height = h.to_f32()-36.0
+                swipe.id = s.model.notes.toast
+                swipe.y.pos = std.f32.min(0.0,dy)
+                s.model.notes.swipe = move swipe
+            } else { s.model.notes.center.swipe = move swipe }
+        },
+    }
+    shell_dirty(mut s,if p.kind == .Toast { .Toast } else { .Notif })
+}
+
+priv fn note_lift(mut s: Shell, p: Press, stamp: u64) -> bool needs { OsSys } {
+    if p.drag == .Idle { return p.cancelled && (p.kind is .Toast | .Notif | .Bar) }
+    let now = OsSys.monotonic_ms()
+    let fresh = stamp >= p.stamp && stamp-p.stamp <= 100
+    let vx = if fresh { p.vx } else { 0.0 }
+    let vy = if fresh { p.vy } else { 0.0 }
+    if p.drag == .Control {
+        let span = control_pull_span(s)
+        let keep = vy > 400.0 || (vy > -400.0 && s.model.control.reveal.pos > 0.4)
+        control_snap(mut s.model.control,keep,vy/span,now)
+        shell_dirty(mut s,.Control)
+        return true
+    }
+    if p.drag == .Pull { center_lift(mut s.model.notes.center,vy,s.model.home.h,now) }
+    if p.drag == .Swipe {
+        if p.kind == .Toast { swipe_release(mut s.model.notes.swipe,vx,vy,now) }
+        else { swipe_release(mut s.model.notes.center.swipe,vx,0.0,now) }
+    }
+    shell_dirty(mut s,if p.kind == .Toast { .Toast } else { .Notif })
+    true
+}
+
+priv fn center_close(mut s: Shell) needs { OsSys, WlSys, GlSys } {
+    reply_finish(mut s)
+    center_snap(mut s.model.notes.center,false,0.0,OsSys.monotonic_ms())
+    shell_dirty(mut s,.Notif)
+}

@@ -1,0 +1,494 @@
+namespace omarchy_shell
+
+pub struct DesktopAction {
+    pub id: str,
+    pub name: str,
+    pub argv: Vec<str>,
+}
+
+pub struct AppEntry {
+    pub desktop_id: str,
+    pub icon: str = "",
+    pub startup_wm_class: str = "",
+    pub actions: Vec<DesktopAction> = [],
+    pub id: str,
+    pub name: str,
+    pub argv: Vec<str>,
+    pub cwd: Option<str>,
+    pub search: str,
+}
+
+pub struct Catalog {
+    pub apps: Vec<AppEntry>,
+    pub dock: Vec<u64>,
+}
+
+// Exec uses double quotes and backslash escapes. Search treats both literally.
+// Track started separately so an empty quoted argument survives tokenization.
+priv fn desktop_words(line: str, quoting: bool) -> Option<Vec<str>> {
+    let words: Vec<str> = []
+    let word = ""
+    let started = false
+    let quoted = false
+    let escaped = false
+    for c in line.chars() {
+        if escaped {
+            std.text.push_char(mut word, std.text.Char(c))
+            escaped = false
+        } else if quoting && c == '\\' {
+            escaped = true
+        } else if quoting && c == '"' {
+            quoted = !quoted
+        } else if !quoted && std.text.is_whitespace(std.text.Char(c)) {
+            if started {
+                words.push(std.mem.take(mut word))
+                started = false
+            }
+            continue
+        } else {
+            std.text.push_char(mut word, std.text.Char(c))
+        }
+        started = true
+    }
+    if quoted || escaped { return .None }
+    if started { words.push(move word) }
+    .Some(move words)
+}
+
+priv fn desktop_argv(command: str, name: str, path: str, icon: str, terminal: bool) -> Option<Vec<str>> {
+    let words = desktop_words(command, true)?
+    let argv: Vec<str> = []
+    if terminal {
+        argv.push("foot")
+        argv.push("-e")
+    }
+    let first = argv.len()
+    for word in words {
+        if word == "%i" {
+            if !icon.is_empty() {
+                argv.push("--icon")
+                argv.push(icon.clone())
+            }
+            continue
+        }
+        let expanded = ""
+        let field = false
+        for c in word.chars() {
+            if field {
+                match c {
+                    '%' => expanded.push("%"),
+                    'k' => expanded.push(path),
+                    'c' => expanded.push(name),
+                    'f' | 'F' | 'u' | 'U' | 'd' | 'D' | 'n' | 'N' | 'v' | 'm' => (),
+                    _ => return .None,
+                }
+                field = false
+            } else if c == '%' {
+                field = true
+            } else {
+                std.text.push_char(mut expanded, std.text.Char(c))
+            }
+        }
+        if field { return .None }
+        if !expanded.is_empty() || word.is_empty() { argv.push(move expanded) }
+    }
+    if argv.len() == first || argv[first].is_empty() { return .None }
+    .Some(move argv)
+}
+
+priv fn desktop_visible(value: str, only: bool, desktops: std.Set<str>) -> bool {
+    let restricted = false
+    for part in value.split(";") {
+        let name = part.trim()
+        if name.is_empty() { continue }
+        restricted = true
+        if desktops.contains(name) { return only }
+    }
+    !restricted || !only
+}
+
+priv fn desktop_entry_for(id: str, path: str, raw: str, desktops: std.Set<str>) -> Option<AppEntry> {
+    let section = false
+    let name = ""
+    let command = ""
+    let icon = ""
+    let action_ids = ""
+    let startup = ""
+    let keywords = ""
+    let terminal = false
+    let cwd: Option<str> = .None
+    for source in raw.lines() {
+        let line = source.trim()
+        if line.starts_with("[") {
+            section = line == "[Desktop Entry]"
+            continue
+        }
+        if !section { continue }
+        let pair = std.text.split_once(line, "=") ?? continue
+        let key = pair.before.trim()
+        let value = pair.after.trim()
+        match key {
+            "Hidden" | "NoDisplay" if std.text.eq_ignore_ascii_case(value, "true") => return .None,
+            "Type" if value != "Application" => return .None,
+            "OnlyShowIn" | "NotShowIn" => {
+                if !desktop_visible(value, key == "OnlyShowIn", desktops) { return .None }
+            },
+            "Name" => name = move value,
+            "Exec" => command = move value,
+            "Icon" => icon = move value,
+            "Actions" => action_ids = move value,
+            "StartupWMClass" => startup = move value,
+            "Keywords" => keywords = move value,
+            "Path" if !value.is_empty() => cwd = .Some(move value),
+            "Terminal" => terminal = std.text.eq_ignore_ascii_case(value, "true"),
+            _ => (),
+        }
+    }
+    if name.is_empty() { return .None }
+    let argv = desktop_argv(command, name, path, icon, terminal)?
+    let search = std.text.lower("$name $id $keywords")
+    let actions: Vec<DesktopAction> = []
+    if !action_ids.is_empty() {
+        for part in action_ids.split(";") {
+            let act = part.trim()
+            if act.is_empty() || (actions.any { a => a.id == act }) { continue }
+            let header = "[Desktop Action $act]"
+            let active = false
+            let label = ""
+            let exec = ""
+            let action_icon = icon.clone()
+            for source in raw.lines() {
+                let line = source.trim()
+                if line.starts_with("[") {
+                    active = line == header
+                    continue
+                }
+                if !active { continue }
+                let pair = std.text.split_once(line, "=") ?? continue
+                match pair.before.trim() {
+                    "Name" => label = pair.after.trim(),
+                    "Exec" => exec = pair.after.trim(),
+                    "Icon" => action_icon = pair.after.trim(),
+                    _ => (),
+                }
+            }
+            if label.is_empty() { continue }
+            let args = desktop_argv(exec, name, path, action_icon, terminal) ?? continue
+            actions.push(move DesktopAction { id: move act, name: move label, argv: move args })
+        }
+    }
+    .Some(AppEntry {
+        desktop_id: desktop_id(id), icon: move icon, startup_wm_class: move startup, actions: move actions,
+        id: desktop_id(id),
+        name: move name,
+        argv: move argv,
+        cwd: move cwd,
+        search: move search,
+    })
+}
+
+pub fn parse_desktop_entry(id: str, path: str, raw: str) -> Option<AppEntry> {
+    desktop_entry_for(id, path, raw, std.Set.new<str>())
+}
+
+priv fn desktop_id(filename: str) -> str {
+    let id = filename.clone()
+    while id.ends_with(".desktop") {
+        id = std.text.strip_suffix(id, ".desktop") ?? ""
+    }
+    move id
+}
+
+priv fn desktop_pin_ranks(pins: Vec<str>) -> Map<str, u64> {
+    let ranks: Map<str, u64> = Map.new()
+    for i in 0..pins.len() {
+        let id = desktop_id(pins[i])
+        if !ranks.contains(id) { ranks.insert(move id, i) }
+    }
+    move ranks
+}
+
+priv struct DesktopCandidate {
+    priv app: AppEntry,
+    priv title: str,
+    priv rank: u64,
+    priv priority: u64,
+}
+
+// Choose one entry per title before sorting the launcher. This keeps directory
+// priority independent of pin order and avoids lowercasing inside the sort.
+priv fn desktop_preference(a: DesktopCandidate, b: DesktopCandidate) -> Ordering {
+    let pinned_a = a.rank != std.u64.MAX
+    let pinned_b = b.rank != std.u64.MAX
+    if pinned_a != pinned_b { return if pinned_a { .Less } else { .Greater } }
+    if (a.app.id == "strata") != (b.app.id == "strata") {
+        return if a.app.id == "strata" { .Less } else { .Greater }
+    }
+    if a.priority != b.priority { return a.priority.cmp(b.priority) }
+    std.text.cmp(a.app.id, b.app.id)
+}
+
+priv fn desktop_order(a: DesktopCandidate, b: DesktopCandidate) -> Ordering {
+    if a.rank != b.rank { return a.rank.cmp(b.rank) }
+    if a.title != b.title { return std.text.cmp(a.title, b.title) }
+    std.text.cmp(a.app.id, b.app.id)
+}
+
+priv fn desktop_catalog(move raw_apps: Vec<AppEntry>, ranks: Map<str, u64>, priorities: Map<str, u64>) -> Catalog {
+    let strata = raw_apps.any { app => app.id == "strata" }
+    let candidates: Vec<DesktopCandidate> = []
+    for app in move raw_apps {
+        let title = std.text.lower(app.name)
+        let rank = std.num.min(ranks.lookup(app.desktop_id) ?? std.u64.MAX, ranks.lookup(app.id) ?? std.u64.MAX)
+        if strata && app.id != "strata" {
+            if title == "files" { continue }
+            if rank == std.u64.MAX && (app.id == "folio" || app.id == "pcmanfm") { continue }
+        }
+        let priority = priorities.lookup(app.id) ?? 0
+        candidates.push(DesktopCandidate { app: move app, title: move title, rank, priority })
+    }
+    candidates.sort_by(desktop_preference)
+    let seen = std.Set.new<str>()
+    candidates.retain { entry => seen.insert(entry.title.clone()) }
+    // Reserve surviving IDs first. Unpinned candidates are still in preference
+    // order here, so strata gets first choice of a shared icon alias.
+    let claimed = std.Set.new<u64>()
+    let seen_ids = std.Set.new<str>()
+    for entry in mut candidates {
+        if entry.rank == std.u64.MAX { continue }
+        let _ = seen_ids.insert(entry.app.id.clone())
+        let _ = seen_ids.insert(entry.app.desktop_id.clone())
+        if !claimed.insert(entry.rank) {
+            entry.rank = std.u64.MAX
+        }
+    }
+    for entry in mut candidates {
+        if entry.rank != std.u64.MAX || entry.app.icon.is_empty() { continue }
+        let key = desktop_id(entry.app.icon)
+        let rank = ranks.lookup(key) ?? continue
+        if !seen_ids.contains(key) && claimed.insert(rank) { entry.rank = rank }
+    }
+    candidates.sort_by(desktop_order)
+    let apps: Vec<AppEntry> = []
+    let dock: Vec<u64> = []
+    for entry in move candidates {
+        if entry.rank != std.u64.MAX { dock.push(apps.len()) }
+        let DesktopCandidate { app, .. } = move entry
+        apps.push(move app)
+    }
+    Catalog { apps: move apps, dock: move dock }
+}
+
+pub fn build_catalog_from_entries(move raw_apps: Vec<AppEntry>, pins: Vec<str>) -> Catalog {
+    desktop_catalog(move raw_apps, desktop_pin_ranks(pins), Map.new<str, u64>())
+}
+
+priv fn launcher_hidden() -> std.Set<str> needs { std.sys.Env, std.sys.Fs } {
+    let hidden = std.Set.new<str>()
+    let defaults: Vec<str> = ["foot-server", "footclient", "qv4l2", "qvidcap"]
+    for id in move defaults { let _ = hidden.insert(move id) }
+    let root = shell_env("OMARCHY_PATH")
+    if root.is_empty() { root = "/usr/share/omarchy" }
+    let path = std.path.join(root, "default/omarchy/launcher.hides")
+    let configured = std.sys.Fs.read_text(path) ?? ""
+    for line in configured.lines() {
+        let before = line.find("#") ?? line.len()
+        let id = desktop_id(line[0..before].trim())
+        if !id.is_empty() { let _ = hidden.insert(move id) }
+    }
+    move hidden
+}
+
+pub fn scan_catalog(pins: Vec<str>) -> Catalog needs { std.sys.Env, std.sys.Fs } {
+    let dirs: Vec<str> = []
+    let home = shell_env("HOME")
+    if !home.is_empty() { dirs.push(std.path.join(home, ".local/share/applications")) }
+    dirs.push("/usr/local/share/applications")
+    dirs.push("/usr/share/applications")
+    let desktops = std.Set.new<str>()
+    let keys: Vec<str> = ["XDG_CURRENT_DESKTOP", "XDG_SESSION_DESKTOP", "DESKTOP_SESSION"]
+    for key in keys {
+        for part in shell_env(key).split(":") {
+            let desktop = part.trim()
+            if !desktop.is_empty() { let _ = desktops.insert(move desktop) }
+        }
+    }
+    let hidden = launcher_hidden()
+    let ranks = desktop_pin_ranks(pins)
+    let priorities: Map<str, u64> = Map.new()
+    let apps: Vec<AppEntry> = []
+    for priority in 0..dirs.len() {
+        let entries = std.sys.Fs.list(dirs[priority]) ?? []
+        for entry in entries {
+            let id = std.text.strip_suffix(entry.name, ".desktop") ?? continue
+            if id.is_empty() || priorities.contains(id) { continue }
+            // Even an unreadable or hidden override masks the system file.
+            priorities.insert(id.clone(), priority)
+            if hidden.contains(id) && !ranks.contains(id) { continue }
+            let path = std.path.join(dirs[priority], entry.name)
+            let raw = std.sys.Fs.read_text(path) ?? continue
+            if desktop_entry_for(id, path, raw, desktops) is .Some(app) {
+                apps.push(move app)
+            }
+        }
+    }
+    desktop_catalog(move apps, ranks, priorities)
+}
+
+pub fn catalog_matches(cat: Catalog, query: str) -> Vec<u64> {
+    let tokens = desktop_words(std.text.lower(query), false) ?? []
+    let indices: Vec<u64> = []
+    for i in 0..cat.apps.len() {
+        if (tokens.all { token => cat.apps[i].search.contains(token) }) {
+            indices.push(i)
+        }
+    }
+    move indices
+}
+
+// Each argument has its own terminator, including empty arguments and the last one.
+priv fn pack_argv(args: Vec<str>) -> Option<Vec<u8>> {
+    let bytes: Vec<u8> = []
+    for arg in args {
+        if arg.contains("\0") { return .None }
+        bytes.push_str(arg)
+        bytes.push(0)
+    }
+    .Some(move bytes)
+}
+
+pub fn launch_app(app: AppEntry) -> bool needs { OsSys } {
+    if app.argv.is_empty() || app.argv[0].is_empty() { return false }
+    if app.argv.len() > std.i32.MAX.to_u64() - 4 { return false }
+    let dir = app.cwd.clone() ?? ""
+    if dir.contains("\0") { return false }
+    let cwd = std.bytes.of_str(dir)
+    let .Some(argv) = pack_argv(app.argv) else { return false }
+    let argc = app.argv.len().to_i32()
+    let wrappers: Vec<str> = ["/usr/libexec/omarchy-uwsm-app", "uwsm-app"]
+    for wrapper in wrappers {
+        let prefix: Vec<str> = [wrapper.clone(), "-a", app.id.clone(), "--"]
+        let .Some(command) = pack_argv(prefix) else { continue }
+        command.append_copy(argv)
+        if OsSys.spawn_detached(command, argc + 4, cwd) > 0 { return true }
+    }
+    OsSys.spawn_detached(argv, argc, cwd) > 0
+}
+
+priv fn json_replace(data: std.json.Value, key: str, move value: std.json.Value) -> std.json.Value {
+    let obj = std.json.object()
+    if data is .Object { keys, values } {
+        for i in 0..data.len() {
+            if keys[i] == key { continue }
+            obj.push(keys[i].clone(), values[i].clone())
+        }
+    }
+    obj.push(key, value)
+    obj.finish()
+}
+
+priv fn dock_write(path: str, pins: Vec<str>) -> bool needs { std.sys.Fs, OsSys } {
+    let data: std.json.Value = .Null
+    if std.sys.Fs.exists(path) ?? true {
+        let content = std.sys.Fs.read_text(path) ?? return false
+        data = std.json.Value.parse(content) ?? return false
+        if !data.is_object() { return false }
+    }
+    let dock = std.json.Value.parse(std.json.encode(pins)) ?? return false
+    let home = json_replace(data.get("home") ?? std.json.Value.Null, "dock", move dock)
+    let updated = json_replace(data, "home", move home)
+    let dir = std.path.parent(path) ?? return false
+    std.sys.Fs.make_dir_all(dir) ?? return false
+    atomic_write_file(path, std.bytes.of_str(updated.encode()))
+}
+
+pub fn persist_dock_pins(pins: Vec<str>) -> bool needs { std.sys.Env, std.sys.Fs, OsSys } {
+    let dirs = theme_config_dirs(true)
+    for name in ["omarchy-ipad", "omarchy"] {
+        for dir in dirs {
+            let path = "$dir/$name/shell.json"
+            if std.sys.Fs.exists(path) ?? false { return dock_write(path, pins) }
+        }
+    }
+    dock_write("${dirs[0]}/omarchy-ipad/shell.json", pins)
+}
+
+priv struct CatalogJob {
+    priv seq: u64,
+    priv pins: Vec<str>,
+    priv save: bool,
+}
+priv struct CatalogResult {
+    priv seq: u64,
+    priv catalog: Catalog,
+    priv grid: Vec<u64>,
+    priv saved: bool,
+}
+
+priv fn catalog_run(ep: CatalogEndpoints) needs { std.sys.Env, std.sys.Fs, OsSys } {
+    loop {
+        let job = ep.jobs.recv() ?? break
+        while ep.jobs.try_recv() is .Ok(next) {
+            next.save = next.save || job.save
+            job = move next
+        }
+        let saved = !job.save || persist_dock_pins(job.pins)
+        let catalog = scan_catalog(job.pins)
+        let grid = home_grid_apps(catalog)
+        if ep.results.try_send(move CatalogResult { seq: job.seq, grid: move grid, catalog: move catalog, saved }).is_err() { break }
+        OsSys.wake_signal()
+    }
+}
+
+pub linear struct CatalogWorker {
+    priv jobs: std.sync.Channel<CatalogJob>,
+    priv results: std.sync.Channel<CatalogResult>,
+    priv thread: std.sys.Thread<()>,
+}
+
+priv linear struct CatalogEndpoints {
+    priv jobs: std.sync.Receiver<CatalogJob>,
+    priv results: std.sync.Sink<CatalogResult>,
+}
+
+priv fn catalog_release(move ep: CatalogEndpoints) {
+    let CatalogEndpoints { jobs, results } = move ep
+    std.sync.Receiver.release(move jobs)
+    std.sync.Sink.release(move results)
+}
+
+priv fn catalog_thread(move arg: (CatalogEndpoints, std.sys.EnvMap)) needs { std.sys.Fs, OsSys } {
+    let (ends, env) = move arg
+    provide { std.sys.Env.Fixed(move env) } { catalog_run(ends) }
+    catalog_release(move ends)
+}
+
+pub fn catalog_worker_start() -> Option<CatalogWorker> needs { std.sys.Threads, OsSys, std.sys.Env, std.sys.Fs } {
+    let jobs = std.sync.Channel.new<CatalogJob>(0)
+    let results = std.sync.Channel.new<CatalogResult>(0)
+    let receiver = jobs.with_receiver { rx => rx.share() }
+    let ep = CatalogEndpoints { jobs: move receiver, results: results.sink() }
+    let options = std.sys.Thread.Options { name: .Some("catalog") }
+    match std.sys.Thread.spawn((move ep, std.sys.Env.snapshot()), options, { move arg =>
+        catalog_thread(move arg)
+    }) {
+        .Ok(thread) => .Some(CatalogWorker { jobs: move jobs, results: move results, thread: move thread }),
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move err
+            let (ends, _) = move arg
+            catalog_release(move ends)
+            std.sync.Channel.release(move jobs)
+            std.sync.Channel.release(move results)
+            .None
+        },
+    }
+}
+
+pub fn catalog_worker_stop(move worker: CatalogWorker) {
+    let CatalogWorker { jobs, results, thread } = move worker
+    jobs.close()
+    results.close()
+    std.sys.Thread.join(move thread)
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move results)
+}

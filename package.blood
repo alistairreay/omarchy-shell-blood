@@ -1,0 +1,19 @@
+Package {
+    name: "omarchy_shell"
+    entry: "omarchy_shell.main"
+    ffi: Ffi {
+        symbols: ["omarchy_*"]
+        common: Link {
+            c_sources: [
+                "c/wl_shim.c",
+                "c/gles2_shim.c",
+                "c/sys_shim.c",
+                "c/dbus_shim.c",
+                "c/chime_shim.c",
+                "c/pam_shim.c",
+                "c/img_shim.c",
+                "c/icon_shim.c",
+            ]
+        }
+    }
+}

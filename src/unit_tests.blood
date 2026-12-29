@@ -1,0 +1,813 @@
+/// Blood `blood test` suite verifying pure & host-safe omarchy_shell invariants.
+namespace omarchy_shell
+
+test "ipc_routes_parse" {
+    assert parse_ipc_record("shell\x1fping") is .Some(.Reply { text }) && text == "pong"
+    assert parse_ipc_record("shell\x1flistPlugins") is .Some(.Reply { .. })
+    assert parse_ipc_record("shell\x1fhome\x1foverview\x1f123") is .Some(.Home { overview, timestamp_ms }) && overview == "overview" && timestamp_ms == 123
+    assert parse_ipc_record("shell\x1ftoggle\x1fomarchy.audio\x1f{}") is .Some(.ControlPage { module,mode:.Toggle }) && module == "audio"
+    assert parse_ipc_record("omarchy.dock\x1fapps") is .Some(.Panel { kind: .Launcher, mode: .Open })
+    assert parse_ipc_record("lock\x1flock") is .Some(.Lock { locked: true })
+    assert parse_ipc_record("lock\x1funlock") is .Some(.Lock { locked: false })
+    assert parse_ipc_record("lock\x1fstatus") is .Some(.Status)
+    assert parse_ipc_record("notifications\x1fpush\x1fTitle\x1fBody") is .Some(.Push { title, body }) && title == "Title" && body == "Body"
+    assert parse_ipc_record("shell\x1ftoggle\x1funknown") is .None
+}
+
+test "Settings IPC pages, guards and Home/Card launch handoff" {
+    let ok = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, OsSys, WlSys, GlSys } { check_settings_ipc() }
+    assert ok
+}
+
+test "desktop_parse_and_files_dedup" {
+    let raw_strata = "[Desktop Entry]\nType=Application\nName=Files\nExec=/usr/local/bin/strata %U\nKeywords=folder;strata;\n[Desktop Action New]\nExec=other"
+    let raw_folio = "[Desktop Entry]\nType=Application\nName=Files\nExec=folio %U\nKeywords=folio;"
+    let raw_hidden = "[Desktop Entry]\nType=Application\nName=Hidden\nNoDisplay=true\nExec=hidden"
+    let raw_quoted = "[Desktop Entry]\nType=Application\nName=My App\nExec=test \"a b\" %c %i %% $(touch) %u\nIcon=demo"
+    let s = parse_desktop_entry("strata", "/usr/local/share/applications/strata.desktop", raw_strata)
+    let f = parse_desktop_entry("folio", "/usr/share/applications/folio.desktop", raw_folio)
+    let h = parse_desktop_entry("hidden", "/usr/share/applications/hidden.desktop", raw_hidden)
+    let q = parse_desktop_entry("quoted", "/usr/share/applications/quoted.desktop", raw_quoted)
+    assert h is .None
+    assert s is .Some(_) && f is .Some(_) && q is .Some(_)
+    if q is .Some(qa) {
+        assert qa.argv.len() == 7 && qa.argv[0] == "test" && qa.argv[1] == "a b" && qa.argv[2] == "My App" && qa.argv[3] == "--icon" && qa.argv[4] == "demo" && qa.argv[5] == "%" && qa.argv[6] == "$(touch)"
+    }
+    let entries: Vec<AppEntry> = []
+    if f is .Some(fa) { entries.push(move fa) }
+    if s is .Some(sa) { entries.push(move sa) }
+    let cat = build_catalog_from_entries(move entries, ["strata"])
+    assert cat.apps.len() == 1
+    assert cat.apps[0].id == "strata"
+    assert cat.dock.len() == 1 && cat.dock[0] == 0
+}
+
+test "shell_json_and_hw_parsers" {
+    let cfg = parse_shell_config_json("{\"bar\":{\"position\":\"bottom\"},\"home\":{\"dock\":[\"strata\",\"foot\"]}}")
+    assert cfg.bottom
+    assert cfg.dock.len() == 2 && cfg.dock[0] == "strata" && cfg.dock[1] == "foot"
+    let def = parse_shell_config_json("{}")
+    assert !def.bottom && def.dock.len() == 4 && def.dock[0] == "strata"
+    assert parse_wpctl_volume("Volume: 0.67 [MUTED]") == Option.Some((67u8, true))
+    assert parse_nmcli_network("no:Other:40\nyes:Home\\:5G:82") == Option.Some(("Home:5G", 82u8))
+}
+
+test "XDG, home and tablet shell.json precedence in memory" {
+    assert check_config_precedence()
+}
+
+test "Dark and light toggle label and dot geometry at base sizes 12 through 16" {
+    assert check_toggle_layout()
+}
+
+test "evdev_qwerty_and_sgx_shaders" {
+    for code in 0u32..256u32 {
+        let _ = evdev_printable(code, false)
+        let _ = evdev_printable(code, true)
+    }
+    assert evdev_printable(33, false) == Option.Some('f')
+    assert evdev_printable(57, false) == Option.Some(' ')
+    assert evdev_printable(53, true) == Option.Some('?')
+    let results = validate_all_sgx_shaders()
+    assert results.len() == 8
+    for r in results {
+        if r.name == "textured_rgba" {
+            assert r.varying_vec4_count <= 3 && r.est_frag_temps <= 16
+            assert shader_textured_rgba_fs().contains("texture2D") && !sgx_texture_branch(shader_textured_rgba_fs())
+        }
+        assert r.ok && r.varying_vec4_count <= 7 && r.est_frag_temps <= 48
+    }
+}
+
+test "XKB sections, NUL and all 95 ASCII symbols round trip" {
+    assert check_virtual_ascii()
+}
+
+test "Nine special evdev keys and keysyms" {
+    assert check_virtual_special()
+}
+
+test "OSK one-shot, 400 ms Caps Lock and reset" {
+    assert check_osk_shift()
+}
+
+test "Backspace delay, repeat and cancellation" {
+    assert check_osk_repeat()
+}
+
+test "OSK landscape layers and ASCII coverage" {
+    assert check_osk_cells(1024)
+}
+
+test "OSK portrait layers and ASCII coverage" {
+    assert check_osk_cells(768)
+}
+
+test "nmcli escaping, active deduplication and ordering" {
+    assert check_wifi_parse()
+}
+
+test "Wi-Fi disconnects clear cached SSID and signal in memory" {
+    assert check_wifi_stale_disconnect()
+}
+
+test "Wi-Fi prompt, UTF-8 edits, paging and reset" {
+    assert check_wifi_state()
+}
+
+test "Wi-Fi caret stays inside the field through base size 16" {
+    assert check_wifi_caret()
+}
+
+test "BlueZ OSC, duplicate addresses and battery percent forms" {
+    assert check_bt_escapes()
+}
+
+test "Failed Bluetooth power-on clears loading" {
+    assert check_bt_power()
+}
+
+test "BlueZ ANSI, name priority and battery formats" {
+    assert check_bt_parse()
+}
+
+test "Bluetooth icon badges and device ordering" {
+    assert check_bt_sort()
+}
+
+test "Bluetooth deferred refresh and action state" {
+    assert check_bt_pending()
+}
+
+test "Independent fingers, top bar, bottom bar and dock" {
+    assert check_edge_swipes()
+}
+
+test "Flick velocity, stall, direction and OSK grip" {
+    assert check_flicks()
+}
+
+test "Diagonal bar swipes, short flicks, taps and panel dismissal" {
+    assert check_bar_swipe_usability()
+}
+
+test "Lock ownership, direct travel, cancel, flick and threshold" {
+    assert check_lock_swipes()
+}
+
+test "Stalled flick rejection, distance unlock and near-zero spring" {
+    assert check_lock_stall()
+}
+
+test "Lock spring-back on frame callbacks" {
+    assert check_spring()
+}
+
+test "OSK IPC modes and exact status JSON" {
+    assert check_osk_routes()
+}
+
+
+test "Device command errors and ANSI cleanup" {
+    assert check_device_messages()
+}
+
+test "240 Hz spring convergence, easing and rest" {
+    assert check_motion_tracks()
+}
+
+test "Clip segments, painter order, icon shelf, warm fitting and real OSK and lock batches" {
+    let ok = provide { GlSys } { check_wave_renderer() }
+    assert ok
+}
+
+test "Foreign toplevel state, title fallback and app ID priority" {
+    assert check_toplevels()
+    assert check_ipc_routes()
+}
+
+test "Night light and neutral gamma" {
+    let ok = provide { WlSys } { check_gamma() }
+    assert ok
+}
+
+test "Keyboard snapshots, Caps, Shift, Ctrl and Alt" {
+    let input = ShellInput { mods: 2 }
+    assert keyboard_char(input, 30, 0) == .Some(65)
+    assert keyboard_char(input, 2, 0) == .Some(49)
+    input.mods = 3
+    assert keyboard_char(input, 30, 0) == .Some(97)
+    assert keyboard_char(input, 30, 234) == .Some(233)
+    assert keyboard_char(input, 30, 1).is_none()
+    input.mods = 4
+    assert keyboard_char(input, 30, 0).is_none()
+    input.mods = 8
+    assert keyboard_char(input, 30, 0).is_none()
+}
+
+test "Bar minimum, default and maximum height and pull regions" {
+    assert theme_bar_height(theme_default()) == 34
+    assert theme_bar_height(verify_theme("", "[font]\nbase-size=8")) == 32
+    assert theme_bar_height(verify_theme("", "[font]\nbase-size=40")) == 52
+    assert check_bar_zones()
+}
+
+test "Menubar logo grid, signal arcs and conditional indicators" {
+    let ok = provide { GlSys } {
+        let p = verify_painter()
+        let result = check_bar_icons(mut p)
+        painter_destroy(mut p)
+        result
+    }
+    assert ok
+}
+
+test "Background IPC preserves paths, empty final and both theme fields" {
+    assert check_background_routes()
+}
+
+test "Slanted center-out wipe uses OutCubic, pixel centers and 2.5 px feather" {
+    let ok = provide { ImgSys } { check_wipe_math() }
+    assert ok
+}
+
+test "Monotonic and interleaved wipe steps equal full renders with tight damage" {
+    let ok = provide { ImgSys } { check_wipe_strips() }
+    assert ok
+}
+
+test "Independent reusable XRGB wipe slots" {
+    let ok = provide { ImgSys, OsSys } { check_wipe_slots() }
+    assert ok
+}
+
+test "Area filtering and centered in-memory crop" {
+    let ok = provide { ImgSys, OsSys } { check_area_filter() }
+    assert ok
+}
+
+test "Bar and Home rotate both ways with early or late configure" {
+    let ok = provide { GlSys, WlSys } { check_rotation_orders() }
+    assert ok
+}
+
+test "OSD clears the keyboard and commits both margin changes" {
+    let ok = provide { WlSys, GlSys, OsSys } { check_osd_keyboard() }
+    assert ok
+}
+
+test "Rotation blocks stale layer and session lock paints until configure" {
+    let ok = provide { GlSys, WlSys } { check_rotation_guard() }
+    assert ok
+}
+
+test "Menubar themes, overrides, modes and press colours confine color to active battery fills" {
+    let ok = provide { GlSys } {
+        let p = verify_painter()
+        let result = check_bar_monochrome(mut p)
+        painter_destroy(mut p)
+        result
+    }
+    assert ok
+}
+
+test "Desktop actions, icon and WM class" {
+    assert check_desktop_actions()
+}
+
+test "Icon atlas capacity, gutters and stale generations" {
+    assert check_icon_shelf()
+}
+
+test "Home layer, tablet and phone grids and dock limits" {
+    assert check_home_geometry()
+}
+
+test "Home spring, press, flick and wallpaper double taps" {
+    assert check_home_motion()
+}
+
+test "Hold, dock shifts and reorder" {
+    assert check_home_hold()
+}
+
+test "Spotlight ranking, mode actions and recents" {
+    assert check_search()
+}
+
+test "Home single and double press, lock and center dismissal" {
+    assert check_home_press()
+}
+
+test "Overview close and two second empty expiry" {
+    assert check_overview()
+}
+
+test "Window mode flags and atomic dock JSON" {
+    let ok = provide { std.sys.SystemFs, OsSys } { check_mode_files() }
+    assert ok
+}
+
+test "Icon invalidation and requeue for both watches and all theme commands" {
+    let ok = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, GlSys, WlSys, OsSys } { check_icon_reload() }
+    assert ok
+}
+
+test "Folio pins strata unless a separate visible Folio owns the ID" {
+    let ok = provide { GlSys } { check_dock_alias() }
+    assert ok
+}
+
+test "Icon pixels follow the themed SVG despite a stale PNG and same-second rewrites" {
+    let ok = provide { std.sys.SystemFs, OsSys, IconSys, ImgSys } { check_icon_variants(true) }
+    assert ok
+}
+
+test "Real PNG decode, SVG rasterization and PNG cache reuse" {
+    let ok = provide { std.sys.SystemFs, OsSys, IconSys, ImgSys } { check_icon_shim(true) }
+    assert ok
+}
+
+test "Home, Spotlight, dock and overview IPC" {
+    assert check_wave_ipc()
+}
+
+test "Desktop file events, icons.revision and toggle watches" {
+    let ok = provide { std.sys.SystemFs, OsSys } { check_wave_watch() }
+    assert ok
+}
+
+test "Home RGBA, dot geometry, adjacent pages and four draw budget" {
+    let ok = provide { GlSys } { check_home_render() }
+    assert ok
+}
+
+test "Launch curtain, overlay card, shimmer, cancel and fade" {
+    let ok = provide { GlSys } { check_launch_render() }
+    assert ok
+}
+
+test "Exact toplevel identity and activation priority" {
+    assert check_launch_match()
+}
+
+test "Home touch, OSK, focus, frame before launch, done and safety timeout" {
+    let ok = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, WlSys, GlSys, OsSys } { check_home_flow() }
+    assert ok
+}
+
+test "Catalog and RGBA icon worker events, dock persistence and joins" {
+    let ok = provide { std.sys.Threads.Live, std.sys.SystemFs, OsSys, IconSys } { check_wave_workers(true) }
+    assert ok
+}
+
+test "Dock pin, removal, desktop action and cancel flow" {
+    let ok = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, WlSys, GlSys, OsSys } { check_menu_flow() }
+    assert ok
+}
+
+test "Adaptive lock grid and exact tablet and phone dimensions" {
+    assert check_lock_layout()
+}
+
+test "Lock scrim preserves alpha and darkens RGB only in dark mode" {
+    assert check_lock_scrim()
+}
+
+test "Lock wallpaper output, orientation and generation selection" {
+    assert check_lock_wall_cache()
+}
+
+test "Lock wallpaper UV coverage, fallback and four draw budget" {
+    let ok = provide { GlSys } { check_lock_passes() }
+    assert ok
+}
+
+test "PIN slots, stationary failure line, pressed and busy keypad" {
+    let ok = provide { GlSys } { check_pin_feedback() }
+    assert ok
+}
+
+test "Lock variable distance, velocity tangent and spring continuity" {
+    assert check_lock_velocity()
+}
+
+test "Discard successful PAM replies from an earlier lock" {
+    let ok = provide { OsSys } { check_pin_generation() }
+    assert ok
+}
+
+test "Top row, numpad, deletion repeat, Ctrl+U and Escape guards" {
+    let ok = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, GlSys, WlSys, OsSys } { check_lock_keyboard() }
+    assert ok
+}
+
+test "Frame callbacks complete the slide and stop the hint" {
+    let ok = provide { std.sys.SystemFs, GlSys, WlSys, OsSys } { check_lock_frames() }
+    assert ok
+}
+
+test "Touch submit, two failures and keyboard success on eventfd PAM worker" {
+    let ok = provide { std.sys.SystemEnv, std.sys.Threads.Live, std.sys.SystemFs, std.sys.SystemStdio, GlSys, WlSys, OsSys } { check_pin_worker() }
+    assert ok
+}
+
+test "Lock IPC routes, preview handover, wake and JSON states" {
+    let ok = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, GlSys, WlSys, OsSys } { check_lock_ipc() }
+    assert ok
+}
+
+test "Locked startup waits for presentation and session confirmation" {
+    let ok = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, GlSys, WlSys, OsSys } { check_start_cover() }
+    assert ok
+}
+
+test "Linux PAM conversation prompt types and erasure" {
+    let ok = provide { OsSys } { OsSys.pam_verify_conversation() == 1 }
+    assert ok
+}
+
+test "Lock status hides missing battery and confines charging color to the capsule" {
+    let ok = provide { GlSys } { check_lock_status_ink() }
+    assert ok
+}
+
+test "XRGB memfd conversion, dedup and opaque GL replay" {
+    let ok = provide { GlSys } { GlSys.verify_stream() == 1 }
+    assert ok
+}
+
+test "D-Bus 4236-byte ABI and all four payloads" {
+    let ok = provide { DbusSys } { check_bus_layout() }
+    assert ok
+}
+
+test "Private dbus-daemon notification round trip" {
+    let ok = provide { OsSys, DbusSys } { check_bus_live() }
+    assert ok
+}
+
+test "OTP keywords, windows, split digits, product and year exclusions" {
+    assert check_otp()
+}
+
+test "History dedup, replacement, grouping, expiry, DND and eviction" {
+    assert check_notif_store()
+}
+
+test "Peripheral battery exclusion, smoothing and low charge latch" {
+    let ok = provide { std.sys.SystemFs, OsSys } { check_battery() }
+    assert ok
+}
+
+test "Saved profiles and private Wi-Fi file erasure through a duplicate descriptor" {
+    let ok = provide { std.sys.SystemFs, OsSys, ImgSys } { check_wifi_private() }
+    assert ok
+}
+
+test "Persistent brightness child, exact writes and CLI fallback" {
+    let ok = provide { std.sys.SystemFs, OsSys } { check_brightness_pipe() }
+    assert ok
+}
+
+test "All OSD kinds, max normalization and progress easing" {
+    assert check_osd_kinds()
+}
+
+test "Banner entry, exit, fling thresholds and spring return" {
+    assert check_banner_motion()
+}
+
+test "Atlas cards, OTP, reply, clipped stacks, expansion and dismissal" {
+    let ok = provide { GlSys } { check_notification_draw() }
+    assert ok
+}
+
+test "Adaptive columns, rubber band, velocity and spring endpoints" {
+    assert check_center_motion()
+}
+
+test "Overlay teardown, click-through anchors, flash and idle deadlines" {
+    let ok = provide { GlSys, WlSys, OsSys, std.sys.SystemFs } { check_overlay_lifecycle() }
+    assert ok
+}
+
+test "Notification, media, OSD, flash and module dispatch with worker queue assertions" {
+    let ok = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, WlSys, GlSys, OsSys } { check_wave_dispatch() }
+    assert ok
+}
+
+test "Saved network activation precedes authentication retry" {
+    let ok = provide { WlSys, GlSys, OsSys } { check_saved_activation() }
+    assert ok
+}
+
+test "Clock-side touch and pointer maintain the grab until lift, scrim tap closes" {
+    let ok = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, WlSys, GlSys, OsSys } { check_pull_dispatch() }
+    assert ok
+}
+
+test "Stacked banners preserve remaining time and resume critical alerts" {
+    assert check_stacked_timers()
+}
+
+test "Audio port lists, targeted refresh coalescing and night-light persistence" {
+    let ok = provide { std.sys.SystemFs, OsSys } { check_extended_hw() }
+    assert ok
+}
+
+test "Closed brightness stdin triggers safe fallback and child cleanup" {
+    let ok = provide { std.sys.SystemFs, OsSys } { check_stream_broken() }
+    assert ok
+}
+
+test "Control Center card geometry, overpull and spring limits" {
+    assert check_control_geometry()
+}
+
+test "Control Center slides in and reverses without a jump" {
+    assert check_control_slide()
+}
+
+test "Right third grabs, scrim tap, flick and settled host removal" {
+    let ok = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, WlSys, GlSys, OsSys } { check_control_case(.Tracking) }
+    assert ok
+}
+
+test "Eight quick actions, MPRIS queue and 4000 K or 6500 K" {
+    let ok = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, WlSys, GlSys, OsSys } { check_control_case(.Toggles) }
+    assert ok
+}
+
+test "Cancel, Escape, matching confirmation and stale power event rejection" {
+    let ok = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, WlSys, GlSys, OsSys } { check_control_case(.Power) }
+    assert ok
+}
+
+test "Three level bars, microphone, 16 px end zones and battery navigation" {
+    let ok = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, WlSys, GlSys, OsSys } { check_control_case(.Sliders) }
+    assert ok
+}
+
+test "Audio selection, text presets, auto brightness, window modes and profiles" {
+    let ok = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, WlSys, GlSys, OsSys } { check_control_case(.Pages) }
+    assert ok
+}
+
+test "Two-thumb chording, alternate lift order, slide and cancellation" {
+    let ok = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, WlSys, GlSys, OsSys } { check_control_case(.Chords) }
+    assert ok
+}
+
+test "Radial tap cancellation across eight hosts including return to origin" {
+    let ok = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, WlSys, GlSys, OsSys } { check_control_case(.Slop) }
+    assert ok
+}
+
+test "Exclusive fullscreen overlay, OSK zone and layer restoration" {
+    let ok = provide { std.sys.SystemFs, WlSys, GlSys, OsSys } { check_control_layers() }
+    assert ok
+}
+
+test "Inotify keyboard open, close, unlink and XDG settings" {
+    let ok = provide { std.sys.SystemFs, WlSys, GlSys, OsSys } { check_setting_watches() }
+    assert ok
+}
+
+test "1024x768 target audit including confirmation, subpages and keyboard" {
+    let ok = provide { std.sys.SystemFs, WlSys, GlSys, OsSys } { check_hand_targets(1024,768) }
+    assert ok
+}
+
+test "768x1024 target audit including confirmation, subpages and keyboard" {
+    let ok = provide { std.sys.SystemFs, WlSys, GlSys, OsSys } { check_hand_targets(768,1024) }
+    assert ok
+}
+
+test "Five clipped subpages entering and leaving with no intermediate taps" {
+    let ok = provide { std.sys.SystemFs, WlSys, GlSys, OsSys } { check_clipped_pages() }
+    assert ok
+}
+
+test "Two floating key previews, edge clamping and raised caps" {
+    let ok = provide { std.sys.SystemFs, WlSys, GlSys, OsSys } { check_preview_boxes() }
+    assert ok
+}
+
+test "Press and hover geometry across all interactive surfaces" {
+    let ok = provide { std.sys.SystemFs, WlSys, GlSys, OsSys } { check_feedback() }
+    assert ok
+}
+
+test "Complementary slider clips and separate percentage at zero, 54 and 100 percent" {
+    let ok = provide { GlSys } { check_slider_contrast() }
+    assert ok
+}
+
+test "Notification scrim dark floor, higher alpha and light preservation" {
+    assert check_notif_scrim()
+}
+
+test "Phone portrait and landscape Control Center and Wi-Fi entry" {
+    let ok = provide { GlSys } { check_phone_control() }
+    assert ok
+}
+
+test "Narrow OSK target widths, layer coverage and key separation" {
+    assert check_compact_osk()
+}
+
+test "Flat shader routing and opaque lock curtain across slide frames" {
+    let ok = provide { GlSys } { check_fast_paths() }
+    assert ok
+}
+
+test "Square corner shadows use flat interpolated edge fades" {
+    let ok = provide { GlSys } {
+        let p = verify_painter()
+        let sharp = check_sharp_surfaces(mut p)
+        painter_destroy(mut p)
+        sharp
+    }
+    assert ok
+}
+
+test "EGL max buffers overrides inherited session values" {
+    let ok = provide { GlSys } { GlSys.verify_buffers() == 1 }
+    assert ok
+}
+
+test "Viewport scrim uses premultiplied ARGB and honors in-flight buffer ownership" {
+    let ok = provide { WlSys } { WlSys.verify_scrim() == 1 }
+    assert ok
+}
+
+test "Panel priority, geometry and zero rebuilds on 48 unchanged frames" {
+    let ok = provide { GlSys } { check_panel_cache() }
+    assert ok
+}
+
+test "Control and notification remap retain GPU buffers until rotation or lock" {
+    let ok = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, OsSys, GlSys, WlSys } { check_panel_cycle() }
+    assert ok
+}
+
+test "Signed sysfs watts, precedence, saturation and labels" {
+    let ok = provide { std.sys.SystemFs, OsSys } { check_power_values() }
+    assert ok
+}
+
+test "Power polling deadlines, sysfs-only job and isolated redraw" {
+    let ok = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, OsSys, GlSys, WlSys } { check_control_case(.Poll) }
+    assert ok
+}
+
+test "Bounded power supply uevents and charger type filtering" {
+    let ok = provide { DbusSys } { check_power_uevents() }
+    assert ok
+}
+
+test "Charging PCM duration, silent head and tail, peak and stereo integrity" {
+    let ok = provide { OsSys } { check_chime_pcm() }
+    assert ok
+}
+
+test "Instant charger edges, delayed recheck, fallback, silence and debounce" {
+    let ok = provide { std.sys.SystemEnv, std.sys.Threads.Live, std.sys.SystemFs, std.sys.SystemStdio, OsSys, GlSys, WlSys } {
+        OsSys.chime_set_no_audio(1)
+        defer OsSys.chime_set_no_audio(0)
+        defer OsSys.mute_switch_set_override(-1)
+        check_charge_events()
+    }
+    assert ok
+}
+
+test "Today defaults, trimming, deduplication, precedence and explicit disable" {
+    assert check_today_config()
+}
+
+test "Today Gregorian weekdays, leap centuries, month navigation and reset" {
+    assert check_today_calendar()
+}
+
+test "Today app mapping, horizontal paging, vertical drag and wallpaper gating" {
+    assert check_today_motion()
+}
+
+test "Today weather coordinates, URL encoding and unit selection" {
+    assert check_today_units()
+}
+
+test "Today Open-Meteo and wttr conditions, forecast and empty response" {
+    assert check_today_weather()
+}
+
+test "Today atomic weather cache, location key and 15 minute expiry" {
+    let ok = provide { std.sys.SystemEnv,std.sys.SystemFs,OsSys } { check_today_cache() }
+    assert ok
+}
+
+test "Today agent discovery, binding window, local RAM, balances and order" {
+    assert check_today_agents()
+}
+
+test "Today CPU tick deltas, RAM and CMA memory" {
+    assert check_today_telemetry()
+}
+
+test "Today tablet columns and scrollable phone stack" {
+    assert check_today_layout()
+}
+
+test "Today all cards, calendar highlight, dock fade, hits and eight batch budget" {
+    let ok = provide { GlSys,std.sys.SystemStdio } { check_today_render() }
+    assert ok
+}
+
+test "Today offline and empty cards, sharp theme, clipping and glyph-free icons" {
+    let ok = provide { GlSys } { check_today_empty() }
+    assert ok
+}
+
+test "Today app page icon queue, grid rendering, resize, reset and clamping" {
+    let ok = provide { GlSys,WlSys } { check_today_paging() }
+    assert ok
+}
+
+test "Today live config reload, touch, pointer wheel, IPC and Home button" {
+    let ok = provide { std.sys.SystemEnv, std.sys.SystemFs,std.sys.SystemStdio,WlSys,GlSys,OsSys } { check_today_reload() }
+    assert ok
+}
+
+test "Today worker wake, monitor cadence, hidden deadlines and shutdown" {
+    let ok = provide { std.sys.Threads.Live,std.sys.SystemFs,OsSys,GlSys } { check_today_worker() }
+    assert ok
+}
+
+test "Today on-screen agent and weather file notifications, teardown" {
+    let ok = provide { std.sys.SystemFs,OsSys } { check_today_watch() }
+    assert ok
+}
+
+test "Today local civil date ABI and month-specific highlight" {
+    let ok = provide { GlSys,OsSys } { check_today_civil() }
+    assert ok
+}
+
+test "Interactive brightness minimum floor and non-zero sysfs writes" {
+    let ok = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, OsSys, GlSys, WlSys } { check_brightness_floor() }
+    assert ok
+}
+
+test "Wave 3 first frame fonts" {
+    let ok = provide { GlSys } { check_w3_fast_first_frame_fonts() }
+    assert ok
+}
+
+test "Wave 3 first frame bus" {
+    let ok = provide { DbusSys, OsSys } { check_w3_fast_first_frame_bus() }
+    assert ok
+}
+
+test "Wave 3 first frame rotation" {
+    let .Ok(env) = try verify_env("/nonexistent") else {
+        assert false
+        return
+    }
+    let ok = provide { OsSys, ImgSys, GlSys, WlSys, std.sys.Threads.Live, std.sys.SystemFs, std.sys.Env.Fixed(move env) } { check_w3_fast_first_frame_rotation() }
+    assert ok
+}
+
+test "Wave 3 first frame icons" {
+    assert check_w3_fast_first_frame_icons()
+}
+
+test "Today nested scissors, Agents scroll routing and spring rest" {
+    let ok = provide { std.sys.SystemEnv,std.sys.SystemFs,std.sys.SystemStdio,WlSys,GlSys,OsSys } { check_agents_scroll() }
+    assert ok
+}
+
+test "Battery ink, bolt and split geometry through 0–100" {
+    let ok = provide { GlSys } { check_capsule() }
+    assert ok
+}
+
+test "Bar optical sizes, compact targets and divider edges" {
+    let ok = provide { GlSys,std.sys.SystemStdio } { check_bar_metrics() }
+    assert ok
+}
+
+test "Bar preferences, upstream layout, legacy keys and atomic persistence" {
+    let ok = provide { std.sys.SystemFs,std.sys.SystemStdio,OsSys,WlSys,GlSys } { check_bar_persistence() }
+    assert ok
+}
+
+test "Settings pages, navigation, targets and system facts" {
+    let ok = provide { std.sys.SystemFs,GlSys } { check_settings_layout() }
+    assert ok
+}
+
+test "Settings controls, scroll, replay, picker handoff and clean dismissal" {
+    let ok = provide { std.sys.SystemFs,std.sys.SystemStdio,WlSys,GlSys,OsSys } { check_settings_flow() }
+    assert ok
+}

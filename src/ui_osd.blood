@@ -1,0 +1,166 @@
+namespace omarchy_shell
+
+priv fn osd_level(data: std.json.Value) -> Option<u8> {
+    let keys: Vec<str> = ["volume", "brightness", "value", "level", "percent", "progress", "progressText"]
+    for key in keys {
+        let .Some(n) = data.get_view(key) else { continue }
+        let raw: f64 = 0.0
+        let fractional = false
+        if n.as_f64() is .Some(number) {
+            raw = number
+            fractional = n.as_i64().is_none()
+        } else if n.as_str() is .Some(text) {
+            let end = text.len()
+            while end > 0 && text.byte(end - 1) == '%' { end -= 1 }
+            let .Some(number) = (try std.num.parse_f64(text[..end])).ok() else { continue }
+            raw = number
+        } else {
+            continue
+        }
+        if !std.f64.is_finite(raw) { continue }
+        let maximum = data.get("max") ?? std.json.Value.Null
+        if maximum.as_f64() is .Some(max) && max > 0.0 && key != "percent" {
+            raw *= 100.0/max
+        } else if key != "percent" && key != "progressText" && (key == "progress" || fractional) && raw <= 1.0 {
+            raw *= 100.0
+        }
+        return .Some(std.num.clamp(std.f64.round(raw), 0.0, 100.0).to_u8())
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+pub enum OsdKind { Volume, Mute, Brightness, MicMute, CapsLock, RotationLock, WindowMode, Launch, Media, Generic }
+
+pub struct OsdState {
+    pub kind: OsdKind = .Generic,
+    pub label: str = "",
+    pub level: u8 = 0,
+    pub duration: u64 = 1200,
+    pub progress: EaseTrack = EaseTrack {},
+    pub visible: bool = false,
+    pub drawn: bool = false,
+}
+
+priv fn osd_identify(name: str) -> OsdKind {
+    let k = std.text.lower(name)
+    if k.contains("bright") || k.contains("sun") || k.contains("󰃞") { return .Brightness }
+    if k.contains("mic") || k.contains("󰍭") { return .MicMute }
+    if k.contains("caps") { return .CapsLock }
+    if k.contains("rotat") { return .RotationLock }
+    if k.contains("window") || k.contains("float") || k.contains("maximiz") || k == "mode" { return .WindowMode }
+    if k.contains("launch") || k.contains("opening") { return .Launch }
+    if k.contains("media") || k.contains("play") || k.contains("pause") || k.contains("next") || k.contains("prev") { return .Media }
+    if k.contains("mute") || k.contains("󰝟") { return .Mute }
+    if k.contains("volume") || k.contains("speaker") || k.contains("audio") || k.contains("󰕾") { return .Volume }
+    .Generic
+}
+
+priv fn osd_name(kind: OsdKind) -> str {
+    match kind {
+        .Volume => "Volume", .Brightness => "Brightness", .Mute => "Muted", .MicMute => "Microphone muted",
+        .CapsLock => "Caps Lock", .RotationLock => "Rotation lock", .WindowMode => "Window mode",
+        .Launch => "Launching", .Media => "Media", .Generic => "System",
+    }
+}
+
+pub fn osd_parse_payload(payload: str) -> OsdState {
+    let data = std.json.Value.parse(payload) ?? std.json.Value.Null
+    let kind: OsdKind = .Generic
+    let label = ""
+    for key in ["kind","type","icon","name","label","message"] {
+        if data.get_view(key) is .Some(v) && v.as_str() is .Some(text) {
+            if kind == .Generic { kind = osd_identify(text) }
+            if key == "name" || key == "label" || key == "message" { label = text.clone() }
+        }
+    }
+    let muted = data.get("muted") ?? data.get("mute") ?? std.json.Value.Null
+    let level = osd_level(data)
+    if data.get_view("brightness").is_some() { kind = .Brightness }
+    if kind == .Generic && (data.get_view("volume").is_some() || muted.as_bool().is_some()) { kind = .Volume }
+    if kind == .Volume && (muted.as_bool() ?? false) { kind = .Mute }
+    if label.is_empty() && data is .Null { label = payload.clone() }
+    if label.is_empty() { label = osd_name(kind) }
+    let duration = data.get("duration") ?? std.json.Value.Null
+    OsdState { kind, label: move label, level: level ?? 0, visible: true,
+        duration: std.num.max(0i64,duration.as_i64() ?? 1200).to_u64() }
+}
+
+priv fn apply_osd(mut model: Model, payload: str, now: u64 = 0) {
+    let state = osd_parse_payload(payload)
+    let kind = state.kind
+    if kind == .Brightness { model.hw.brightness = state.level }
+    if kind is .Volume | .Mute {
+        if kind == .Volume || osd_level(std.json.Value.parse(payload) ?? std.json.Value.Null).is_some() { model.hw.volume = state.level }
+        model.hw.muted = kind == .Mute
+    }
+    if kind is .Volume | .Brightness {
+        let from = if model.display_osd.kind == kind { model.display_osd.progress.value } else { 0.0 }
+        state.progress = EaseTrack { from, value: from, to: state.level.to_f32(), active: true, duration_ms: 140, start_ms: now }
+        model.osd = "${osd_name(kind)}  ${state.level}%"
+    } else { model.osd = state.label.clone() }
+    model.display_osd = move state
+}
+
+priv fn osd_icon(mut p: Painter, k: OsdKind, x: f32, y: f32, rgb: u32) {
+    match k {
+        .Brightness => {
+            painter_rect(mut p,rect(x-6.0,y-6.0,12.0,12.0),6.0,rgb)
+            for v in [(1.0f32,0.0f32),(0.0,1.0),(0.707,0.707),(0.707,-0.707)] {
+                for f in [-1.0f32,1.0f32] {
+                    painter_line(mut p,x+v.0*f*9.0,y+v.1*f*9.0,x+v.0*f*13.0,y+v.1*f*13.0,2.0,rgb)
+                }
+            }
+        },
+        .Volume | .Mute => {
+            painter_rect(mut p,rect(x-12.0,y-5.0,8.0,10.0),1.0,rgb)
+            painter_triangle(mut p,x-11.0,y,x,y-11.0,x,y+11.0,rgb)
+            if k == .Volume {
+                for i in 1..=3u32 {
+                    let d = i.to_f32()*4.0
+                    painter_line(mut p,x+d,y-d*0.7,x+d,y+d*0.7,2.0,rgb)
+                }
+            } else {
+                painter_line(mut p,x+4.0,y-5.0,x+13.0,y+5.0,2.0,rgb)
+                painter_line(mut p,x+4.0,y+5.0,x+13.0,y-5.0,2.0,rgb)
+            }
+        },
+        .MicMute => {
+            painter_rect(mut p,rect(x-4.0,y-13.0,8.0,15.0),4.0,rgb)
+            painter_line(mut p,x-7.0,y+5.0,x+7.0,y+5.0,2.0,rgb)
+            painter_line(mut p,x,y+5.0,x,y+12.0,2.0,rgb)
+            painter_line(mut p,x-12.0,y-11.0,x+12.0,y+11.0,2.0,rgb)
+        },
+        .Media => painter_triangle(mut p,x-8.0,y-12.0,x+11.0,y,x-8.0,y+12.0,rgb),
+        .CapsLock | .Launch => {
+            painter_triangle(mut p,x,y-12.0,x-12.0,y+1.0,x+12.0,y+1.0,rgb)
+            painter_rect(mut p,rect(x-5.0,y,10.0,7.0),1.0,rgb)
+            if k == .CapsLock { painter_rect(mut p,rect(x-6.0,y+9.0,12.0,2.0),0.0,rgb) }
+        },
+        .RotationLock | .WindowMode => {
+            painter_border_rgba(mut p,rect(x-10.0,y-7.0,20.0,17.0),3.0,0,0.0,rgb,1.0,2.0)
+            if k == .RotationLock { painter_border_rgba(mut p,rect(x-6.0,y-13.0,12.0,9.0),4.0,0,0.0,rgb,1.0,2.0) }
+            else { painter_line(mut p,x-9.0,y-2.0,x+9.0,y-2.0,2.0,rgb) }
+        },
+        .Generic => {
+            painter_border_rgba(mut p,rect(x-12.0,y-12.0,24.0,24.0),12.0,0,0.0,rgb,1.0,2.0)
+            painter_rect(mut p,rect(x-1.5,y-2.0,3.0,9.0),1.5,rgb)
+            painter_rect(mut p,rect(x-1.5,y-7.0,3.0,3.0),1.5,rgb)
+        },
+    }
+}
+
+priv fn ui_osd_draw(mut p: Painter, m: Model) needs { GlSys } {
+    let state: view OsdState = m.display_osd
+    let t: view Theme = m.theme
+    let g = ground_panel(.Control,t)
+    let edge = t.popups.border
+    let mid = p.h*0.5
+    painter_border_rgba(mut p,rect(2.0,2.0,p.w-4.0,p.h-4.0),20.0,g.base,0.97,edge.rgb,edge.alpha,2.0)
+    osd_icon(mut p,state.kind,32.0,mid,g.text)
+    if state.kind is .Brightness | .Volume {
+        painter_rect_rgba(mut p,rect(62.0,mid-3.0,142.0,6.0),3.0,g.text,0.45)
+        painter_rect(mut p,rect(62.0,mid-3.0,1.42*state.progress.value,6.0),3.0,t.palette.accent)
+        painter_center(mut p,rect(214.0,0.0,70.0,p.h),"${state.level}%",17.0,g.text)
+    } else { painter_draw_text(mut p,rect(58.0,0.0,p.w-76.0,p.h),state.label,17.0,g.text,false,true) }
+}

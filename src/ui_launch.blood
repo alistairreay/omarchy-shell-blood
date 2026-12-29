@@ -1,0 +1,180 @@
+namespace omarchy_shell
+
+priv const LAUNCH_DISMISS_HOME_MS: u64 = 75
+priv const LAUNCH_DISMISS_CARD_MS: u64 = 85
+priv const LAUNCH_SHIMMER_MS: u64 = 320
+
+pub struct LaunchState {
+    priv zoom: Spring = SPRING_LAUNCH,
+    priv last_frame: u64 = 0,
+    priv phase: u64 = 0,
+    pub active: bool = false,
+    pub card: bool = false,
+    pub base_toplevel_count: u64 = 0,
+    pub base_active_toplevel: u64 = 0,
+    pub origin_x: f32 = 0.0, pub origin_y: f32 = 0.0, pub origin_size: f32 = 0.0,
+    pub app_index: u64 = 0,
+    pub app_id: str = "",
+    pub app_name: str = "",
+    pub started_ms: u64 = 0,
+    pub deferred_spawn_at: u64 = 0,
+    pub committed: bool = false,
+    priv pending: Option<AppEntry> = .None,
+    pub dismiss_at: Option<u64> = .None,
+    priv elapsed: u64 = 0,
+    priv alpha: f32 = 1.0,
+}
+
+priv fn launch_start(t: ToplevelTracker, app: AppEntry, index: u64, origin: Rect, now: u64) -> LaunchState {
+    LaunchState { active: true, card: toplevel_has_visible_window(t),
+        base_toplevel_count: toplevel_count(t), base_active_toplevel: toplevel_active_handle(t),
+        origin_x: origin.x, origin_y: origin.y, origin_size: origin.w,
+        app_index: index, app_id: app.id.clone(), app_name: app.name.clone(),
+        zoom: spring_start(SPRING_LAUNCH,0.0,1.0,0.0), last_frame: now,
+        started_ms: now, deferred_spawn_at: now, pending: .Some(app.clone()) }
+}
+
+priv fn launch_changed(state: LaunchState, t: ToplevelTracker) -> bool {
+    state.active && (toplevel_count(t) > state.base_toplevel_count || toplevel_active_handle(t) != state.base_active_toplevel)
+}
+
+pub fn launch_begin_dismiss(mut state: LaunchState, now: u64) {
+    if !state.active || state.dismiss_at.is_some() { return }
+    state.pending = .None
+    state.deferred_spawn_at = 0
+    state.dismiss_at = .Some(now)
+}
+
+priv fn launch_dismiss_duration(s: LaunchState) -> u64 {
+    if s.card { LAUNCH_DISMISS_CARD_MS } else { LAUNCH_DISMISS_HOME_MS }
+}
+
+// Ease out only the last sliver of travel. The physical spring rests later.
+priv fn launch_fraction(s: LaunchState) -> f32 {
+    let t = std.num.clamp(s.zoom.pos,0.0,1.0)
+    let tail = ease_eval(.InOutCubic,(t-0.90)/0.08)
+    t + (1.0-t)*tail
+}
+
+priv fn launch_opaque(s: LaunchState) -> bool {
+    s.active && !s.card && s.dismiss_at.is_none() && launch_fraction(s) >= 1.0
+}
+
+priv fn launch_tick(mut state: LaunchState, now: u64) -> bool {
+    if !state.active || now < state.last_frame { return false }
+    let moving = launch_fraction(state) < 1.0
+    state.elapsed = now - state.started_ms
+    // Carry fractional steps across callbacks. A single late frame and many
+    // short frames integrate exactly the same sequence of 240 Hz steps.
+    let remaining = now - state.last_frame
+    state.last_frame = now
+    while remaining > 0 && state.zoom.active {
+        let ms = std.num.min(remaining,100u64)
+        remaining -= ms
+        state.phase += ms*240
+        while state.phase >= 1000 {
+            state.phase -= 1000
+            let _ = spring_tick(mut state.zoom,1.0f32/240.0)
+        }
+    }
+    if state.dismiss_at is .Some(at) && now >= at {
+        let duration = launch_dismiss_duration(state)
+        state.alpha = 1.0 - ease_eval(.OutCubic,(now-at).to_f32()/duration.to_f32())
+        return true
+    }
+    moving || state.elapsed >= LAUNCH_SHIMMER_MS
+}
+
+priv fn launch_surface(state: LaunchState) -> SurfaceKind {
+    if state.card { .LaunchCard } else { .Home }
+}
+
+priv fn launch_progress(mut p: Painter, m: Model, y: f32, mut hits: Vec<Hit>) needs { GlSys } {
+    let ms = m.launch.elapsed
+    if ms < LAUNCH_SHIMMER_MS { return }
+    if m.launch.dismiss_at is .Some(at) && at < m.launch.started_ms + LAUNCH_SHIMMER_MS { return }
+    let age = ms - LAUNCH_SHIMMER_MS
+    let t = (age%900).to_f32()/900.0
+    let phase = 1.0 - std.f32.abs(2.0*t-1.0)
+    let offset = phase*phase*(3.0 - 2.0*phase)
+    let left = p.w*0.5 - 70.0
+    let opacity = p.opacity
+    p.opacity = opacity * std.f32.max(1.0f32/255.0,ease_eval(.OutCubic,age.to_f32()/120.0))
+    painter_rect(mut p,rect(left,y,140.0,4.0),2.0,m.theme.palette.muted)
+    painter_rect(mut p,rect(left + 81.2*offset,y,58.8,4.0),2.0,m.theme.palette.accent)
+    if ms >= 1500 && m.launch.dismiss_at.is_none() {
+        p.opacity = opacity * std.f32.max(1.0f32/255.0,ease_eval(.OutCubic,(ms-1500).to_f32()/120.0))
+        let button = rect(p.w*0.5 - 54.0,y+16.0,108.0,44.0)
+        let bg = theme_elevated_rgb(m.theme)
+        painter_rect(mut p,button,20.0,bg)
+        painter_center(mut p,button,"Cancel",15.0,theme_ink_on(m.theme,bg))
+        ui_hit(mut hits,button,.LaunchCancel)
+    }
+    p.opacity = opacity
+}
+
+priv fn launch_size(s: LaunchState) -> f32 {
+    if s.origin_size > 0.0 { s.origin_size } else { 56.0 }
+}
+
+priv fn launch_card_scale(s: LaunchState) -> f32 {
+    (0.86 + 0.14*launch_fraction(s)) * (1.0 + 0.06*(1.0-s.alpha))
+}
+
+priv fn launch_content(mut p: Painter, m: Model, top: f32, mut hits: Vec<Hit>) needs { GlSys } {
+    let s: view LaunchState = m.launch
+    let t = launch_fraction(s)
+    let start = launch_size(s)
+    let scale = launch_card_scale(s)
+    let size = if s.card { 64.0*scale } else { start + (92.0-start)*t }
+    let cx = p.w*0.5
+    let cy = top + (p.h-top)*0.5 - 42.0
+    let ox = s.origin_x + start*0.5
+    let oy = s.origin_y + start*0.5
+    let x = if s.card { cx } else { ox + (cx-ox)*t }
+    let y = if s.card { p.h*0.5 - 51.0*scale } else { oy + (cy-oy)*t }
+    if s.app_index < m.catalog.apps.len() && m.catalog.apps[s.app_index].id == s.app_id {
+        ui_app_icon(mut p,m,s.app_index,x,y,size)
+    }
+    let label_a = std.num.clamp((t-0.35)/0.45,0.0,1.0)
+    if label_a > 0.0 {
+        let opacity = p.opacity
+        p.opacity *= label_a
+        let font: f32 = if s.card { 18.0 } else { 25.0 }
+        let width = if s.card { p.w-48.0 } else { (p.w-24.0)*t }
+        let label = rect(x-width*0.5,y + size*0.5 + 4.0,width,34.0)
+        painter_center(mut p,label,s.app_name,font,m.theme.palette.foreground)
+        p.opacity = opacity
+    }
+    launch_progress(mut p,m,y+size*0.5+46.0,mut hits)
+}
+
+pub fn ui_launch_draw_fullscreen(mut p: Painter, m: Model, mut hits: Vec<Hit>) needs { GlSys } {
+    hits.clear()
+    let top = theme_bar_height(m.theme).to_f32()
+    let s: view LaunchState = m.launch
+    let t = launch_fraction(s)
+    let size = launch_size(s)
+    let r = rect(s.origin_x*(1.0-t),top + (s.origin_y-top)*(1.0-t),
+        size*(1.0-t) + p.w*t, size*(1.0-t) + (p.h-top)*t)
+    painter_push_clip(mut p,rect(0.0,top,p.w,p.h-top))
+    let opacity = p.opacity
+    p.opacity *= s.alpha
+    painter_rect_rgba(mut p,r,size*0.28*(1.0-t),m.theme.palette.background,ease_eval(.OutCubic,t*1.45))
+    launch_content(mut p,m,top,mut hits)
+    p.opacity = opacity
+    painter_pop_clip(mut p)
+}
+
+pub fn ui_launch_draw_card(mut p: Painter, m: Model, mut hits: Vec<Hit>) needs { GlSys } {
+    if !m.launch.active { return }
+    let opacity = p.opacity
+    let scale = launch_card_scale(m.launch)
+    // Leave room for the zoom through without allocating a larger layer.
+    let w = (p.w-2.0)*scale/1.06
+    let h = (p.h-2.0)*scale/1.06
+    p.opacity *= m.launch.alpha * ease_eval(.OutCubic,launch_fraction(m.launch)*1.45)
+    ui_card(mut p,m.theme,rect((p.w-w)*0.5,(p.h-h)*0.5,w,h),22.0*scale,m.theme.palette.background)
+    launch_content(mut p,m,0.0,mut hits)
+    p.opacity = opacity
+}

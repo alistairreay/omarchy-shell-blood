@@ -1,0 +1,434 @@
+namespace omarchy_shell
+
+pub fn shader_rect_opaque_vs() -> str {
+    """
+    #version 100
+    precision highp float;
+    attribute vec2 a_pos;
+    attribute vec4 a_fill;
+    uniform vec4 u_proj;
+    uniform vec2 u_offset;
+    uniform float u_scale;
+    uniform float u_alpha;
+    varying mediump vec4 v_fill;
+    void main() {
+        vec2 pos = a_pos * u_scale + u_offset;
+        gl_Position = vec4(pos.x / u_proj.z * 2.0 - 1.0, 1.0 - pos.y / u_proj.w * 2.0, 0.0, 1.0);
+        v_fill = a_fill * u_alpha;
+    }
+    """
+}
+
+pub fn shader_rect_opaque_fs() -> str {
+    """
+    #version 100
+    precision mediump float;
+    varying mediump vec4 v_fill;
+    void main() {
+        gl_FragColor = v_fill;
+    }
+    """
+}
+
+pub fn shader_rect_rounded_vs() -> str {
+    """
+    #version 100
+    precision highp float;
+    attribute vec2 a_pos;
+    attribute vec4 a_local_half;
+    attribute vec4 a_fill;
+    attribute vec4 a_border;
+    attribute vec4 a_params;
+    uniform vec4 u_proj;
+    uniform vec2 u_offset;
+    uniform float u_scale;
+    uniform float u_alpha;
+    varying vec4 v_local_half;
+    varying mediump vec4 v_fill;
+    varying vec4 v_border;
+    varying vec4 v_params;
+    void main() {
+        vec2 pos = a_pos * u_scale + u_offset;
+        gl_Position = vec4(pos.x / u_proj.z * 2.0 - 1.0, 1.0 - pos.y / u_proj.w * 2.0, 0.0, 1.0);
+        v_local_half = a_local_half * u_scale;
+        v_fill = a_fill * u_alpha;
+        v_border = a_border * u_alpha;
+        v_params = vec4(a_params.x * u_scale, a_params.yzw);
+    }
+    """
+}
+
+// The L4 contour meets each straight edge at zero curvature. Use the
+// Euclidean norm only for circles and capsules. Guard both square roots
+// before masking zero on SGX, where sqrt may lower to x * rsqrt(x).
+priv const CORNER_SDF: str = """
+float cornerDistance(vec2 q, vec2 hs, float r) {
+    r = min(r, min(hs.x, hs.y));
+    q = abs(q) - hs + vec2(r);
+    float s = max(r, 1.0);
+    vec2 u = max(q, vec2(0.0)) / s;
+    u = u * u;
+    float u4 = dot(u, u);
+    float u2s = u.x + u.y;
+    u.x = s * sqrt(sqrt(max(u4, 1e-16))) * step(1e-16, u4);
+    u.y = s * sqrt(max(u2s, 1e-16)) * step(1e-16, u2s);
+    float is_pill = step(0.5, r) * step(min(hs.x, hs.y) - 0.5, r);
+    float corner = mix(u.x, u.y, is_pill);
+    return min(max(q.x, q.y), 0.0) + corner - r;
+}
+"""
+
+pub fn shader_rect_rounded_fs() -> str {
+    """
+    #version 100
+    precision highp float;
+    varying vec4 v_local_half;
+    varying mediump vec4 v_fill;
+    varying vec4 v_border;
+    varying vec4 v_params;
+    $CORNER_SDF
+    void main() {
+        float d = cornerDistance(v_local_half.xy, v_local_half.zw, v_params.x);
+        float inv2s = 0.5 / max(v_params.z, 0.5);
+        float cov = clamp(0.5 - d * inv2s, 0.0, 1.0);
+        float bw = v_params.y;
+        float inner_cov = clamp(0.5 - (d + bw) * inv2s, 0.0, 1.0);
+        float ring = max(cov - inner_cov, 0.0) * step(0.01, bw);
+        vec4 col = v_border * ring + v_fill * (cov - ring * v_border.a);
+        gl_FragColor = col;
+    }
+    """
+}
+
+pub fn shader_rounded_fill_vs() -> str {
+    """
+    #version 100
+    precision highp float;
+    attribute vec2 a_pos;
+    attribute vec4 a_local_half;
+    attribute vec4 a_fill;
+    attribute vec4 a_params;
+    uniform vec4 u_proj;
+    uniform vec2 u_offset;
+    uniform float u_scale;
+    uniform float u_alpha;
+    varying vec4 v_local_half;
+    varying mediump vec4 v_fill;
+    varying vec4 v_params;
+    void main() {
+        vec2 pos = a_pos * u_scale + u_offset;
+        gl_Position = vec4(pos.x / u_proj.z * 2.0 - 1.0, 1.0 - pos.y / u_proj.w * 2.0, 0.0, 1.0);
+        v_local_half = a_local_half * u_scale;
+        v_fill = a_fill * u_alpha;
+        v_params = vec4(a_params.x * u_scale, a_params.yzw);
+    }
+    """
+}
+
+pub fn shader_rounded_fill_fs() -> str {
+    """
+    #version 100
+    precision highp float;
+    varying vec4 v_local_half;
+    varying mediump vec4 v_fill;
+    varying vec4 v_params;
+    $CORNER_SDF
+    void main() {
+        float d = cornerDistance(v_local_half.xy, v_local_half.zw, v_params.x);
+        float inv2s = 0.5 / max(v_params.z, 0.5);
+        float cov = clamp(0.5 - d * inv2s, 0.0, 1.0);
+        gl_FragColor = v_fill * cov;
+    }
+    """
+}
+
+pub fn shader_glyph_plain_vs() -> str {
+    """
+    #version 100
+    precision highp float;
+    attribute vec2 a_pos;
+    attribute vec2 a_uv;
+    attribute vec4 a_fill;
+    uniform vec4 u_proj;
+    uniform vec2 u_offset;
+    uniform float u_scale;
+    uniform float u_alpha;
+    varying highp vec2 v_uv;
+    varying mediump vec4 v_fill;
+    void main() {
+        vec2 pos = a_pos * u_scale + u_offset;
+        gl_Position = vec4(pos.x / u_proj.z * 2.0 - 1.0, 1.0 - pos.y / u_proj.w * 2.0, 0.0, 1.0);
+        v_uv = a_uv;
+        v_fill = a_fill * u_alpha;
+    }
+    """
+}
+
+pub fn shader_glyph_plain_fs() -> str {
+    """
+    #version 100
+    precision mediump float;
+    uniform sampler2D u_atlas;
+    varying highp vec2 v_uv;
+    varying mediump vec4 v_fill;
+    void main() {
+        float cov = texture2D(u_atlas, v_uv).r;
+        gl_FragColor = v_fill * cov;
+    }
+    """
+}
+
+// The shim supplies the top and bottom colors at opposite edges.
+pub fn shader_gradient_linear_vs() -> str { shader_rect_opaque_vs() }
+pub fn shader_gradient_linear_fs() -> str { shader_rect_opaque_fs() }
+
+pub fn shader_textured_rgba_vs() -> str {
+    """
+    #version 100
+    precision highp float;
+    attribute vec2 a_pos;
+    attribute vec4 a_local_half;
+    attribute vec4 a_uv_params;
+    attribute vec4 a_fill;
+    uniform vec4 u_proj;
+    uniform vec2 u_offset;
+    uniform float u_scale;
+    uniform float u_alpha;
+    varying vec4 v_box;
+    varying vec4 v_uv_params;
+    varying mediump vec4 v_fill;
+    void main() {
+        vec2 pos = a_pos * u_scale + u_offset;
+        gl_Position = vec4(pos.x / u_proj.z * 2.0 - 1.0, 1.0 - pos.y / u_proj.w * 2.0, 0.0, 1.0);
+        v_box = a_local_half * u_scale;
+        v_uv_params = vec4(a_uv_params.xy, a_uv_params.z * u_scale, a_uv_params.w);
+        v_fill = a_fill * u_alpha;
+    }
+    """
+}
+
+pub fn shader_textured_rgba_fs() -> str {
+    """
+    #version 100
+    precision highp float;
+    uniform sampler2D u_atlas;
+    varying vec4 v_box;
+    varying vec4 v_uv_params;
+    varying mediump vec4 v_fill;
+    $CORNER_SDF
+    void main() {
+        float cov = cornerDistance(v_box.xy, v_box.zw, v_uv_params.z);
+        cov = clamp(0.5 - cov * 0.5 / max(v_uv_params.w, 0.5), 0.0, 1.0);
+        vec4 texel = texture2D(u_atlas, v_uv_params.xy);
+        gl_FragColor = vec4(texel.rgb, 1.0) * v_fill * (texel.a * cov);
+    }
+    """
+}
+
+pub fn shader_wall_vs() -> str {
+    """
+    #version 100
+    precision highp float;
+    attribute vec2 a_pos;
+    attribute vec2 a_uv;
+    attribute vec3 a_mul;
+    attribute vec3 a_add;
+    uniform vec4 u_proj;
+    uniform vec2 u_offset;
+    uniform float u_scale;
+    varying highp vec2 v_uv;
+    varying mediump vec3 v_mul;
+    varying mediump vec3 v_add;
+    void main() {
+        vec2 pos = a_pos * u_scale + u_offset;
+        gl_Position = vec4(pos.x / u_proj.z * 2.0 - 1.0, 1.0 - pos.y / u_proj.w * 2.0, 0.0, 1.0);
+        v_uv = a_uv;
+        v_mul = a_mul;
+        v_add = a_add;
+    }
+    """
+}
+
+pub fn shader_wall_fs() -> str {
+    """
+    #version 100
+    precision mediump float;
+    uniform sampler2D u_atlas;
+    varying highp vec2 v_uv;
+    varying mediump vec3 v_mul;
+    varying mediump vec3 v_add;
+    void main() {
+        gl_FragColor = vec4(texture2D(u_atlas, v_uv).rgb * v_mul + v_add, 1.0);
+    }
+    """
+}
+
+pub fn shader_tex_flat_vs() -> str { shader_glyph_plain_vs() }
+
+pub fn shader_tex_flat_fs() -> str {
+    """
+    #version 100
+    precision mediump float;
+    uniform sampler2D u_atlas;
+    varying highp vec2 v_uv;
+    varying mediump vec4 v_fill;
+    void main() {
+        vec4 t = texture2D(u_atlas, v_uv);
+        gl_FragColor = vec4(t.rgb, 1.0) * v_fill * t.a;
+    }
+    """
+}
+
+pub struct ShaderCheckResult {
+    pub ok: bool,
+    pub name: str,
+    pub varying_vec4_count: u32,
+    pub est_frag_temps: u32,
+    pub error: str,
+}
+
+priv fn sgx_source_error(src: str, fragment: bool) -> str {
+    if !src.starts_with("#version 100\n") && !src.starts_with("#version 100\r\n") {
+        return "expected #version 100 on the first line"
+    }
+    if !src.contains("precision highp float;") && !(fragment && src.contains("precision mediump float;")) {
+        return "missing highp float precision"
+    }
+    for token in ["#version 300", "uint ", "uvec", "texelFetch", "texture(", " & ", " | ", " ^ ", "<<", ">>"] {
+        if src.contains(token) { return "forbidden GLSL token $token" }
+    }
+    ""
+}
+
+// Count comma-separated names, ignoring commas inside constructors.
+// A nonliteral array bound cannot be certified against either budget.
+priv fn sgx_declaration_count(stmt: str) -> u32 {
+    let count: u32 = 1
+    let depth: u32 = 0
+    let i: u64 = 0
+    while i < stmt.len() {
+        let ch = stmt.byte(i)
+        i += 1
+        if ch == '(' { depth += 1 }
+        if ch == ')' && depth > 0 { depth -= 1 }
+        if depth > 0 { continue }
+        if ch == ',' { count += 1 }
+        if ch == '[' {
+            let n: u32 = 0
+            while i < stmt.len() && stmt.byte(i) != ']' {
+                let c = stmt.byte(i)
+                i += 1
+                if c == ' ' || c == '\t' { continue }
+                if c < '0' || c > '9' { return 49 }
+                n = n * 10 + (c - '0').to_u32()
+                if n > 48 { return 49 }
+            }
+            if n == 0 || i == stmt.len() { return 49 }
+            count += n - 1
+        }
+    }
+    count
+}
+
+// No packing credit for short vectors, even on a shared declaration.
+priv fn sgx_varying_slots(src: str) -> u32 {
+    let slots: u32 = 0
+    for stmt in src.split(";") {
+        if !stmt.contains("varying") { continue }
+        for word in stmt.split_whitespace() {
+            if word == "varying" {
+                slots += sgx_declaration_count(stmt)
+                break
+            }
+        }
+    }
+    slots
+}
+
+// Source-level pressure estimate for the straight-line fragment bodies.
+// Charge every local component for the whole body, plus output scratch
+// and two extra scalars per sample. Actual allocation depends on the driver.
+priv fn sgx_frag_temps(fs: str) -> u32 {
+    let temps: u32 = 2
+    for stmt in fs.replace("{", ";").split(";") {
+        if stmt.contains("texture2D") { temps += 2 }
+        for word in stmt.split_whitespace() {
+            if word == "const" || word == "highp" || word == "mediump" || word == "lowp" { continue }
+            let components: u32 = match word {
+                "vec4" => 4,
+                "vec3" => 3,
+                "vec2" => 2,
+                "float" | "int" => 1,
+                _ => 0,
+            }
+            if components != 0 { temps += components * sgx_declaration_count(stmt) }
+            break
+        }
+    }
+    temps
+}
+
+priv fn sgx_texture_branch(fs: str) -> bool {
+    if !fs.contains("texture2D") { return false }
+    for prefix in fs.split("(") {
+        if prefix.trim().ends_with("if") { return true }
+    }
+    false
+}
+
+pub fn validate_sgx_shader(name: str, vs: str, fs: str) -> ShaderCheckResult {
+    let slots = std.num.max(sgx_varying_slots(vs), sgx_varying_slots(fs))
+    let temps = sgx_frag_temps(fs)
+    let error = sgx_source_error(vs,false)
+    if error.is_empty() { error = sgx_source_error(fs,true) }
+    if error.is_empty() {
+        if sgx_texture_branch(fs) {
+            error = "texture2D requires a branchless fragment shader"
+        } else if (name == "textured_rgba" || name == "tex_flat" || name == "wall") && (slots > 3 || temps > 16) {
+            error = "icon shader exceeds SGX budget"
+        } else if slots > 7 {
+            error = "varying budget exceeded ($slots > 7)"
+        } else if temps > 48 {
+            error = "fragment temporary budget exceeded ($temps > 48)"
+        }
+    }
+    ShaderCheckResult {
+        ok: error.is_empty(),
+        name: name.clone(),
+        varying_vec4_count: slots,
+        est_frag_temps: temps,
+        error,
+    }
+}
+
+pub fn validate_all_sgx_shaders() -> Vec<ShaderCheckResult> {
+    [
+        validate_sgx_shader("rect_opaque", shader_rect_opaque_vs(), shader_rect_opaque_fs()),
+        validate_sgx_shader("rect_rounded", shader_rect_rounded_vs(), shader_rect_rounded_fs()),
+        validate_sgx_shader("glyph_plain", shader_glyph_plain_vs(), shader_glyph_plain_fs()),
+        validate_sgx_shader("gradient_linear", shader_gradient_linear_vs(), shader_gradient_linear_fs()),
+        validate_sgx_shader("wall", shader_wall_vs(), shader_wall_fs()),
+        validate_sgx_shader("tex_flat", shader_tex_flat_vs(), shader_tex_flat_fs()),
+        validate_sgx_shader("rounded_fill", shader_rounded_fill_vs(), shader_rounded_fill_fs()),
+        validate_sgx_shader("textured_rgba", shader_textured_rgba_vs(), shader_textured_rgba_fs()),
+    ]
+}
+
+pub fn register_gl_shaders() needs { GlSys } {
+    let opaque_vs = std.bytes.of_str(shader_rect_opaque_vs())
+    let opaque_fs = std.bytes.of_str(shader_rect_opaque_fs())
+    let rounded_vs = std.bytes.of_str(shader_rect_rounded_vs())
+    let rounded_fs = std.bytes.of_str(shader_rect_rounded_fs())
+    let glyph_vs = std.bytes.of_str(shader_glyph_plain_vs())
+    let glyph_fs = std.bytes.of_str(shader_glyph_plain_fs())
+    let grad_vs = std.bytes.of_str(shader_gradient_linear_vs())
+    let grad_fs = std.bytes.of_str(shader_gradient_linear_fs())
+    GlSys.set_shaders(
+        opaque_vs, opaque_fs, rounded_vs, rounded_fs,
+        glyph_vs, glyph_fs, grad_vs, grad_fs,
+    )
+    GlSys.set_variant(1, std.bytes.of_str(shader_wall_vs()), std.bytes.of_str(shader_wall_fs()))
+    GlSys.set_variant(2, std.bytes.of_str(shader_tex_flat_vs()), std.bytes.of_str(shader_tex_flat_fs()))
+    GlSys.set_variant(3, std.bytes.of_str(shader_rounded_fill_vs()), std.bytes.of_str(shader_rounded_fill_fs()))
+    GlSys.set_variant(0, std.bytes.of_str(shader_textured_rgba_vs()), std.bytes.of_str(shader_textured_rgba_fs()))
+}

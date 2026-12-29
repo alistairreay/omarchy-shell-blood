@@ -1,0 +1,3399 @@
+namespace omarchy_shell
+
+// Handles are zero until bound. Host and sync tags share a monotonically
+// increasing sequence so late callbacks cannot target a replacement surface.
+@derive(Copy)
+priv struct OutputInfo {
+    priv name: u32,
+    priv proxy: u64,
+    priv scale: i32 = 2,
+    priv width: u32 = 2048,
+    priv height: u32 = 1536,
+    priv transform: i32 = 0,
+    priv has_done: bool = true,
+    priv pending_scale: Option<i32> = .None,
+    priv pending_mode: Option<(u32, u32)> = .None,
+    priv pending_transform: Option<i32> = .None,
+}
+
+priv fn output_logical(o: OutputInfo) -> (u32, u32) {
+    let scale = o.scale.to_u32()
+    let w = o.width / scale
+    let h = o.height / scale
+    if (o.transform & 1) != 0 { (h, w) } else { (w, h) }
+}
+
+@derive(Copy)
+priv enum SurfaceRole {
+    Layer { proxy: u64 },
+    SessionLock { proxy: u64 },
+}
+
+priv fn empty_toast_size() -> (u32,u32) { (0,0) }
+
+priv fn empty_opaque_rect() -> (i32, i32) { (0, 0) }
+
+// The scrim has its own role and input tag, but shares the panel lifetime
+// and frame clock. A zero handle selects the full-surface fallback.
+@derive(Copy)
+priv struct PanelScrim {
+    priv id: u64 = 0,
+    priv surface: u64 = 0,
+    priv layer: u64 = 0,
+    priv handle: u64 = 0,
+    priv width: u32 = 0,
+    priv height: u32 = 0,
+    priv blocked: bool = false,
+}
+
+priv struct Host {
+    priv snapshot: Vec<PanelSnapshot> = [],
+    priv builds: u64 = 0,
+    priv scrim: PanelScrim = PanelScrim {},
+    priv power_menu: bool = false,
+    priv reply_level: u32 = 0,
+    priv reply_kb: u32 = WL_KB_NONE,
+    priv id: u64,
+    priv output: u32,
+    priv kind: SurfaceKind,
+    priv surface: u64,
+    priv role: SurfaceRole,
+    priv configured: Option<(u32, u32)> = .None,
+    priv awaiting_configure: bool = false,
+    priv renderer: SurfaceRenderer,
+    priv opaque_rect: (i32, i32) = empty_opaque_rect(),
+    priv lock_damage: Option<LockDamage> = .None,
+    priv hits: Vec<Hit> = [],
+    priv anim: HostAnim = HostAnim {},
+    priv dirty: bool = false,
+    priv waiting: bool = false,
+    priv presented: bool = false,
+}
+
+@derive(Copy)
+priv struct Press {
+    priv start_x: f32 = 0.0,
+    priv start_y: f32 = 0.0,
+    priv vx: f32 = 0.0,
+    priv vy: f32 = 0.0,
+    priv stamp: u64 = 0,
+    priv card: u64 = 0,
+    priv drag: NoteDrag = .Idle,
+    priv origin: f32 = 0.0,
+    priv cancelled: bool = false,
+    priv chord: bool = false,
+    priv modifiers: u32 = 0,
+    priv backspace_sent: bool = false,
+    priv finger: Option<i32>,
+    priv host: u64,
+    priv kind: SurfaceKind,
+    priv hit: Option<Hit>,
+    priv x: f32,
+    priv y: f32,
+}
+
+priv struct ShellInput {
+    priv cursor: Option<(u64, f32, f32)> = .None,
+    priv contacts: Vec<Press> = [],
+    priv motions: Vec<WlEvent> = [],
+    priv focus: u64 = 0,
+    priv shift: u8 = 0,
+    priv mods: u32 = 0,
+    priv repeat_rate: u32 = 0,
+    priv repeat_delay: u64 = 0,
+    priv repeat_key: u32 = 0,
+    priv repeat_xkb: bool = false,
+    priv repeat_at: Option<u64> = .None,
+}
+
+priv struct Shell {
+    priv opts: Options,
+    priv bottom: bool,
+    priv require_pin: bool,
+    priv pins: Vec<str>,
+    priv catalog_seq: u64 = 0,
+    priv catalog_dirty: bool = false,
+    priv save_pins: bool = false,
+    priv saving_seq: u64 = 0,
+    priv today: TodaySchedule = TodaySchedule {},
+    priv home_press: HomePressState = HomePressState {},
+    priv overview: OverviewState = OverviewState {},
+    priv toggles_dir: str = "",
+    priv background: str = "",
+    priv persisted_background: str = "",
+    priv change: WallpaperChange = WallpaperChange {},
+    priv display: u64,
+    priv registry: u64,
+    priv compositor: u64 = 0,
+    priv layers: u64 = 0,
+    priv shm: u64 = 0,
+    priv viewporter: u64 = 0,
+    priv viewporter_name: u32 = 0,
+    priv shm_name: u32 = 0,
+    priv warm: Vec<Host> = [],
+    priv wallpapers: Vec<WallpaperLayer> = [],
+    priv manager: u64 = 0,
+    priv inhibitor_manager: u64 = 0,
+    priv inhibitor: u64 = 0,
+    priv outputs: Vec<OutputInfo> = [],
+    priv seat_name: u32 = 0,
+    priv seat: u64 = 0,
+    priv pointer: u64 = 0,
+    priv touch: u64 = 0,
+    priv keyboard: u64 = 0,
+    priv input: ShellInput,
+    priv gestures: GestureTracker = gesture_tracker_new(),
+    priv toplevels: ToplevelTracker = ToplevelTracker {},
+    priv top_mgr: u64 = 0,
+    priv top_name: u32 = 0,
+    priv gamma_mgr: u64 = 0,
+    priv gamma_name: u32 = 0,
+    priv vk_manager: u64 = 0,
+    priv vk_manager_name: u32 = 0,
+    priv vk: VirtualKeyboard = vkbd_new(),
+    priv osk_auto_opened: bool = false,
+    priv commands: Vec<Vec<str>> = [],
+    priv requests: Vec<DeviceRequest> = [],
+    priv pending_wifi: Option<Vec<WifiNetwork>> = .None,
+    priv hosts: Vec<Host> = [],
+    priv serial: u64 = 0,
+    // locked gates input on either cover. Only a real lock owns a session.
+    priv locked: bool = false,
+    priv preview: bool = false,
+    priv session: u64 = 0,
+    priv secure: bool = false,
+    priv unlock_pending: bool = false,
+    priv unlock_sync: u64 = 0,
+    priv initialized: bool = false,
+    priv ready: bool = false,
+    priv lock_ready: bool = false,
+    priv failure: str = "",
+    priv quit: bool = false,
+    priv shutdown_deadline: u64 = 0,
+    priv model: Model,
+    priv painter: Painter,
+    priv power_poll_at: u64 = 0,
+    priv power_seen: bool = false,
+    priv last_chime_ms: u64 = 0,
+    priv power_followup_at: u64 = 0,
+    priv osd_until: u64 = 0,
+    priv smoother: BatterySmoother = BatterySmoother {},
+    priv toast_size: (u32,u32) = empty_toast_size(),
+    priv note_id: u64 = 0,
+    priv refresh_hardware: bool = false,
+}
+
+priv fn shell_has(s: Shell, kind: SurfaceKind) -> bool {
+    for h in s.hosts {
+        if h.kind == kind { return true }
+    }
+    false
+}
+
+priv fn shell_panel(s: Shell) -> Option<SurfaceKind> {
+    for h in s.hosts {
+        if surface_kind_is_panel(h.kind) { return .Some(h.kind) }
+    }
+    .None
+}
+
+priv fn shell_dirty(mut s: Shell, kind: SurfaceKind) {
+    for h in mut s.hosts {
+        if h.kind == kind { h.dirty = true }
+    }
+}
+
+priv fn drop_inhibitor(mut s: Shell) needs { WlSys } {
+    if s.inhibitor != 0 {
+        WlSys.inhibitor_destroy(s.inhibitor)
+        s.inhibitor = 0
+        s.model.awake = false
+    }
+}
+
+// Release EGL resources while the wl_surface is still alive. The role must
+// then be destroyed before its wl_surface, even on hot unplug or failure.
+priv fn remove_host(mut s: Shell, index: u64) needs { WlSys, GlSys } {
+    let .Some(h) = s.hosts.try_remove(index) else { return }
+    if h.kind == .Bar { drop_inhibitor(mut s) }
+    release_input(mut s,h.id)
+    release_input(mut s,h.scrim.id)
+    destroy_host(mut h)
+}
+
+priv fn release_input(mut s: Shell, id: u64) {
+    if id == 0 { return }
+    for contact in s.input.contacts {
+        if contact.host == id {
+            let _ = gesture_up(mut s.gestures, contact.finger ?? POINTER_GESTURE_FINGER, 0)
+        }
+    }
+    s.input.contacts.retain { p => p.host != id }
+    if s.input.cursor is .Some(c) && c.0 == id { s.input.cursor = .None }
+    if s.input.focus == id {
+        s.input.focus = 0
+        s.input.shift = 0
+        s.input.mods = 0
+        s.input.repeat_at = .None
+    }
+}
+
+priv fn destroy_scrim(c: PanelScrim) needs { WlSys } {
+    if c.handle != 0 { WlSys.scrim_destroy(c.handle) }
+    if c.layer != 0 { WlSys.layer_destroy(c.layer) }
+    if c.surface != 0 { WlSys.destroy_surface(c.surface) }
+}
+
+priv fn destroy_host(mut h: Host) needs { WlSys, GlSys } {
+    surface_renderer_release(mut h.renderer)
+    match h.role {
+        .Layer(proxy) => WlSys.layer_destroy(proxy),
+        .SessionLock(proxy) => WlSys.lock_surface_destroy(proxy),
+    }
+    WlSys.destroy_surface(h.surface)
+    destroy_scrim(h.scrim)
+}
+
+priv fn remove_kind(mut s: Shell, kind: SurfaceKind) needs { WlSys, GlSys } {
+    let i = s.hosts.len()
+    while i > 0 {
+        i -= 1
+        if s.hosts[i].kind == kind { remove_host(mut s, i) }
+    }
+}
+
+priv fn layer_spec(kind: SurfaceKind, bottom: bool, height: u32) -> (u32, str, u32, i32) {
+    let edge = if bottom { WL_ANCHOR_BOTTOM } else { WL_ANCHOR_TOP }
+    let corner = WL_ANCHOR_TOP | WL_ANCHOR_RIGHT
+    match kind {
+        .Bar => (WL_LAYER_TOP, "omarchy-bar", edge | WL_ANCHOR_LEFT | WL_ANCHOR_RIGHT, height.to_i32()),
+        .Home => (WL_LAYER_BOTTOM, "omarchy-home", WL_ANCHOR_ALL, -1),
+        .LaunchCard => (WL_LAYER_OVERLAY, "omarchy-launch-card", 0, -1),
+        .Dock => (WL_LAYER_BOTTOM, "omarchy-dock", WL_ANCHOR_BOTTOM, 0),
+        .Lock => (WL_LAYER_OVERLAY, "omarchy-lock", WL_ANCHOR_ALL, -1),
+        .Settings => (WL_LAYER_OVERLAY, "omarchy-settings", WL_ANCHOR_ALL, -1),
+        .Control => (WL_LAYER_OVERLAY, "omarchy-control-center", WL_ANCHOR_ALL, -1),
+        .Notif => (WL_LAYER_OVERLAY, "omarchy-notification-center", WL_ANCHOR_ALL, -1),
+        .Toast => (WL_LAYER_OVERLAY, "omarchy-toast", corner, -1),
+        .Osd => (WL_LAYER_OVERLAY, "omarchy-osd", WL_ANCHOR_BOTTOM, -1),
+        .Flash => (WL_LAYER_OVERLAY, "omarchy-flash", WL_ANCHOR_ALL, -1),
+        .Osk => (WL_LAYER_OVERLAY, "omarchy-osk", WL_ANCHOR_BOTTOM | WL_ANCHOR_LEFT | WL_ANCHOR_RIGHT, OSK_HEIGHT.to_i32()),
+        .Launcher => (WL_LAYER_OVERLAY, "omarchy-launcher", 0, -1),
+    }
+}
+
+priv fn panel_dimensions(kind: SurfaceKind, model: Model) -> (u32,u32,u32) {
+    let w = model.home.w.to_u32()
+    let h = model.home.h.to_u32()
+    let phone = std.num.min(w,h) < 600
+    if kind == .Settings {
+        let bar = theme_bar_height(model.theme)
+        let available = std.num.max(h,bar+1)-bar
+        if phone { return (w,available,WL_ANCHOR_BOTTOM | WL_ANCHOR_LEFT | WL_ANCHOR_RIGHT) }
+        return (std.num.min(w-32,760),std.num.min(available-32,580),0)
+    }
+    if kind == .Notif {
+        let cap: u32 = if w > h { 900 } else { 580 }
+        return (if phone { w } else { std.num.min(w,cap) },h,WL_ANCHOR_TOP | WL_ANCHOR_BOTTOM)
+    }
+    if phone { return (w,h,WL_ANCHOR_TOP | WL_ANCHOR_LEFT | WL_ANCHOR_RIGHT) }
+    if model.power_menu { return (std.num.min(w,332),std.num.min(h,340),0) }
+    (388,std.num.min(h,theme_bar_height(model.theme)+592),WL_ANCHOR_TOP | WL_ANCHOR_RIGHT)
+}
+
+priv fn configure_scrim(c: PanelScrim, level: u32) needs { WlSys } {
+    if c.layer == 0 { return }
+    WlSys.layer_set_layer(c.layer,level)
+    WlSys.layer_configure_props(c.layer,0,0,WL_ANCHOR_ALL,-1,0,0,0,0,WL_KB_NONE)
+    WlSys.surface_commit(c.surface)
+}
+
+priv fn create_scrim(mut s: Shell, output: u64) -> PanelScrim needs { WlSys } {
+    if s.viewporter == 0 || s.shm == 0 { return PanelScrim {} }
+    let surface = WlSys.create_surface(s.compositor)
+    if surface == 0 { return PanelScrim {} }
+    s.serial += 1
+    let handle = WlSys.scrim_create(s.viewporter,surface,s.shm,s.serial)
+    if handle == 0 {
+        WlSys.destroy_surface(surface)
+        return PanelScrim {}
+    }
+    let level = reply_layer(s.model)
+    let layer = WlSys.get_layer_surface(s.layers,surface,output,level,std.bytes.of_str("omarchy-panel-scrim"),s.serial)
+    let c = PanelScrim { id:s.serial,surface,layer,handle }
+    if layer == 0 {
+        destroy_scrim(c)
+        return PanelScrim {}
+    }
+    configure_scrim(c,level)
+    c
+}
+
+priv fn discard_warm(mut warm: Vec<Host>) needs { WlSys, GlSys } {
+    for h in mut warm { destroy_host(mut h) }
+    warm.clear()
+}
+
+priv fn park_panel(mut s: Shell, kind: SurfaceKind) needs { WlSys, GlSys } {
+    for i in 0..s.hosts.len() {
+        if s.hosts[i].kind != kind { continue }
+        let .Some(h) = s.hosts.try_remove(i) else { return }
+        release_input(mut s,h.id)
+        release_input(mut s,h.scrim.id)
+        if !s.quit && !s.locked && h.presented && h.renderer.gl_win != 0 && h.role is .Layer(proxy) {
+            h.hits.clear()
+            // Do not retain credentials or inline replies across an unmap.
+            if !h.snapshot.is_empty() && (!h.snapshot[0].wifi.password.is_empty() || !h.snapshot[0].reply.is_empty()) {
+                h.snapshot.clear()
+            }
+            h.configured = .None
+            h.waiting = false
+            h.awaiting_configure = false
+            h.presented = false
+            h.dirty = false
+            WlSys.layer_unmap(proxy,h.surface)
+            if h.scrim.handle != 0 {
+                WlSys.layer_unmap(h.scrim.layer,h.scrim.surface)
+                WlSys.scrim_reset(h.scrim.handle)
+                h.scrim.width = 0
+                h.scrim.height = 0
+                h.scrim.blocked = false
+            }
+            GlSys.unbind_window(h.renderer.gl_win)
+            s.warm.push(move h)
+        } else { destroy_host(mut h) }
+        return
+    }
+}
+
+priv fn open_panel_host(mut s: Shell, kind: SurfaceKind) needs { WlSys, GlSys } {
+    let output = s.outputs[0]
+    home_prepare_layout(mut s.model,mut s.input,.None,output)
+    for i in 0..s.warm.len() {
+        if s.warm[i].kind != kind { continue }
+        let .Some(h) = s.warm.try_remove(i) else { break }
+        let compact = h.scrim.handle != 0
+        let (w,height,_) = panel_dimensions(kind,s.model)
+        let scale = output.scale.to_u32()
+        if h.output == output.name && compact == (s.shm != 0 && s.viewporter != 0)
+            && (!compact || (h.renderer.phys_w == w*scale && h.renderer.phys_h == height*scale))
+            && h.power_menu == s.model.power_menu && h.role is .Layer(proxy) {
+            h.reply_level = reply_layer(s.model)
+            configure_scrim(h.scrim,h.reply_level)
+            configure_layer(proxy,h.surface,kind,s.bottom,s.model,true,compact)
+            s.hosts.push(move h)
+            return
+        }
+        destroy_host(mut h)
+        break
+    }
+    create_host(mut s,kind,0)
+}
+
+priv fn create_layer(s: Shell, kind: SurfaceKind, surface: u64, output: u64, compact: bool) -> u64 needs { WlSys } {
+    let (level, name, _, _) = layer_spec(kind, s.bottom, theme_bar_height(s.model.theme))
+    if kind is .Control | .Settings | .Notif | .Toast { level = reply_layer(s.model) }
+    let layer_proxy = WlSys.get_layer_surface(s.layers, surface, output, level, std.bytes.of_str(name), s.serial)
+    if layer_proxy == 0 { return 0 }
+    configure_layer(layer_proxy, surface, kind, s.bottom, s.model,true,compact)
+    layer_proxy
+}
+
+priv fn launcher_margin(visible: bool, bar_height: u32) -> (u32, i32) {
+    if visible { (WL_ANCHOR_TOP, bar_height.to_i32() + 8) } else { (0, 0) }
+}
+
+priv fn sync_launcher_position(s: Shell) needs { WlSys } {
+    for h in s.hosts {
+        if h.kind == .Launcher && h.role is .Layer(proxy) {
+            configure_layer(proxy, h.surface, h.kind, s.bottom, s.model)
+        }
+    }
+}
+
+priv fn layer_keyboard(kind: SurfaceKind, model: Model, on_demand: bool) -> u32 {
+    match kind {
+        .Control | .Settings | .Lock | .Launcher | .Notif => WL_KB_EXCLUSIVE,
+        .Home if home_keyboard(model.home) => WL_KB_EXCLUSIVE,
+        .Toast if model.notes.reply_id != 0 => WL_KB_EXCLUSIVE,
+        _ => WL_KB_NONE,
+    }
+}
+
+priv fn overlay_passthrough(kind: SurfaceKind) -> bool { kind is .Osd | .Flash }
+
+pub fn osd_bottom_margin(osk_visible: bool) -> i32 {
+    if osk_visible { OSK_HEIGHT.to_i32() + 16 } else { 67 }
+}
+
+priv fn sync_osd_position(s: Shell) needs { WlSys } {
+    for h in s.hosts {
+        if h.kind == .Osd && h.role is .Layer(proxy) && proxy != 0 {
+            WlSys.layer_set_margin(proxy, 0, 0, osd_bottom_margin(s.model.osk.visible), 0)
+            WlSys.surface_commit(h.surface)
+        }
+    }
+}
+
+priv fn configure_layer(layer_proxy: u64, surface: u64, kind: SurfaceKind, at_bottom: bool, model: Model, commit: bool = true, compact: bool = false) needs { WlSys } {
+    let height = theme_bar_height(model.theme)
+    let (_, _, anchor, zone) = layer_spec(kind, at_bottom, height)
+    let (w, h) = surface_kind_size_for(kind, model.catalog.dock.len(), model.theme)
+    if compact {
+        let dims = panel_dimensions(kind,model)
+        w = dims.0
+        h = dims.1
+        anchor = dims.2
+    }
+    if kind is .Control | .Settings | .Notif | .Toast { WlSys.layer_set_layer(layer_proxy,reply_layer(model)) }
+    if kind == .Toast {
+        let size = toast_size(model,model.home.w.to_u32())
+        w = size.0
+        h = size.1
+    }
+    let kb = layer_keyboard(kind,model,false)
+    let top: i32 = if kind == .Toast { height.to_i32() + 8 } else { 0 }
+    if kind == .Launcher {
+        let position = launcher_margin(model.osk.visible, height)
+        anchor = position.0
+        top = position.1
+    }
+    let right: i32 = if kind == .Toast { if model.home.w < 480.0 { 8 } else { 12 } } else { 0 }
+    let bottom: i32 = if kind == .Osd { osd_bottom_margin(model.osk.visible) } else if kind == .Dock { 10 } else { 0 }
+    WlSys.layer_configure_props(layer_proxy, w, h, anchor, zone, top, right, bottom, 0, kb)
+    if commit { WlSys.surface_commit(surface) }
+}
+
+priv fn create_host(mut s: Shell, kind: SurfaceKind, index: u64) needs { WlSys } {
+    if !s.failure.is_empty() { return }
+    let output = s.outputs[index]
+    let scrim = if kind is .Control | .Settings | .Notif { create_scrim(mut s,output.proxy) } else { PanelScrim {} }
+    let surface = WlSys.create_surface(s.compositor)
+    if surface == 0 {
+        destroy_scrim(scrim)
+        s.failure = "Could not create wl_surface"
+        return
+    }
+    if overlay_passthrough(kind) { WlSys.surface_set_empty_input_rect(s.compositor,surface) }
+    s.serial += 1
+    // A session lock surface cannot receive even an empty initial commit.
+    let session_role = kind == .Lock && s.session != 0
+    let proxy = if session_role {
+        WlSys.session_lock_get_surface(s.session, surface, output.proxy, s.serial)
+    } else {
+        create_layer(s, kind, surface, output.proxy,scrim.handle != 0)
+    }
+    if proxy == 0 {
+        WlSys.destroy_surface(surface)
+        destroy_scrim(scrim)
+        s.failure = "Could not assign Wayland surface role"
+        return
+    }
+    let role: SurfaceRole = if session_role { .SessionLock(proxy) } else { .Layer(proxy) }
+    s.hosts.push(move Host {
+        scrim, power_menu: s.model.power_menu, reply_level: reply_layer(s.model),
+        reply_kb: layer_keyboard(kind,s.model,false),
+        id: s.serial, output: output.name, kind, surface, role, renderer: surface_renderer_new(),
+    })
+}
+
+priv fn shell_desktop(mut s: Shell) needs { WlSys } {
+    if s.locked || s.outputs.is_empty() || s.quit { return }
+    if !shell_has(s, .Bar) { create_host(mut s, .Bar, 0) }
+    if !shell_has(s, .Home) { create_host(mut s, .Home, 0) }
+}
+
+priv fn osk_open(mut s: Shell) needs { WlSys, OsSys } {
+    if s.locked || s.quit || s.outputs.is_empty() || s.model.osk.visible { return }
+    if !shell_has(s, .Osk) {
+        create_host(mut s, .Osk, 0)
+        if !shell_has(s, .Osk) { return }
+    }
+    s.model.osk.visible = true
+    sync_launcher_position(s)
+    sync_osd_position(s)
+    reply_layers(mut s)
+    shell_dirty(mut s,.Control)
+    shell_dirty(mut s,.Notif)
+    if s.model.home.search_open { shell_dirty(mut s,.Home) }
+    let _ = vkbd_prepare(mut s.vk, s.vk_manager, s.seat)
+    shell_dirty(mut s, .Bar)
+}
+
+priv fn osk_close(mut s: Shell) needs { WlSys, GlSys } {
+    if !s.model.osk.visible { return }
+    remove_kind(mut s, .Osk)
+    s.model.osk = osk_state_default()
+    s.osk_auto_opened = false
+    sync_launcher_position(s)
+    sync_osd_position(s)
+    reply_layers(mut s)
+    shell_dirty(mut s,.Control)
+    shell_dirty(mut s,.Notif)
+    if s.model.home.search_open { shell_dirty(mut s,.Home) }
+    shell_dirty(mut s, .Bar)
+}
+
+priv fn osk_open_auto(mut s: Shell) needs { WlSys, OsSys } {
+    if !s.model.osk.visible {
+        osk_open(mut s)
+        s.osk_auto_opened = s.model.osk.visible
+    }
+}
+
+// A held key must not follow focus into a different field or application.
+priv fn osk_release_contacts(mut s: Shell) {
+    if !s.model.osk.visible { return }
+    for c in s.input.contacts {
+        if c.kind == .Osk {
+            let _ = gesture_up(mut s.gestures, c.finger ?? POINTER_GESTURE_FINGER, 0)
+        }
+    }
+    s.input.contacts.retain { c => c.kind != .Osk }
+    s.model.osk.held = 0
+    osk_release_backspace(mut s.model.osk)
+    shell_dirty(mut s, .Osk)
+}
+
+priv fn osk_close_auto(mut s: Shell) needs { WlSys, GlSys } {
+    if s.osk_auto_opened { osk_close(mut s) }
+    else { osk_release_contacts(mut s) }
+}
+
+priv fn osk_mode(mut s: Shell, mode: IpcMode) needs { WlSys, GlSys, OsSys } {
+    if mode == .Close || (mode == .Toggle && s.model.osk.visible) {
+        osk_close(mut s)
+    } else {
+        osk_open(mut s)
+        s.osk_auto_opened = false
+    }
+}
+
+priv fn osk_status_json(osk: OskState) -> str {
+    "{\"visible\":${osk.visible},\"layer\":\"${osk_layer_as_str(osk.layer)}\"}"
+}
+
+priv fn password_focused(s: Shell) -> bool {
+    s.model.control_view == .Wifi && s.model.wifi_modal.password_focused() && shell_has(s, .Control)
+}
+
+priv fn cancel_password(mut s: Shell) needs { WlSys, GlSys } {
+    if s.model.wifi_modal.password_focused() {
+        s.model.wifi_modal.cancel_password()
+        osk_close_auto(mut s)
+    }
+}
+
+priv fn stop_bt_scan(mut s: Shell) {
+    if s.model.bt_modal.scanning {
+        s.model.bt_modal.scanning = false
+        s.requests.push(move DeviceRequest.BtScan(false))
+    }
+}
+
+priv fn close_panel(mut s: Shell) needs { std.sys.Fs, OsSys, WlSys, GlSys } {
+    let .Some(kind) = shell_panel(s) else { return }
+    if kind == .Notif {
+        reply_finish(mut s)
+        s.model.notes.center.close_by = 0
+    }
+    s.power_poll_at = 0
+    if kind == .Settings { s.model.settings.reveal = EaseTrack { value:1.0 } }
+    // Settings has the largest compact panel. Retire its EGL swapchain on
+    // close so its buffers cannot stay resident behind an unmapped role.
+    if kind is .Control | .Notif { park_panel(mut s,kind) } else { remove_kind(mut s,kind) }
+    stop_bt_scan(mut s)
+    s.model.control_view = .Main
+    s.model.control_module = ""
+    s.model.power_menu = false
+    s.model.control = ControlState {}
+    s.model.wifi_modal.reset_on_close()
+    s.model.bt_modal.reset_on_close()
+    osk_close_auto(mut s)
+    let _ = WlSys.flush(s.display)
+    write_center_notes(s.opts, false, false)
+    s.model.search = ""
+    s.model.page = 0
+}
+
+priv fn panel_mode(mut s: Shell, kind: SurfaceKind, mode: IpcMode, power_menu: bool = false)
+    needs { std.sys.Fs, OsSys, WlSys, GlSys } {
+    if s.locked || s.quit || s.outputs.is_empty() || !surface_kind_is_panel(kind) { return }
+    if kind == .Launcher { return shell_search(mut s,mode) }
+    if mode != .Close && home_keyboard(s.model.home) { shell_home_close(mut s) }
+    if kind == .Control && mode == .Open && shell_has(s,kind) && s.model.power_menu != power_menu {
+        close_panel(mut s)
+    }
+    if shell_has(s, kind) {
+        if mode != .Open {
+            if kind == .Settings { close_panel(mut s) } else if kind == .Notif { center_close(mut s) } else { control_close(mut s) }
+        } else if kind == .Control && s.model.control.reveal.target == 0.0 {
+            control_snap(mut s.model.control,true,0.0,OsSys.monotonic_ms())
+            shell_dirty(mut s,.Control)
+        } else if kind == .Notif && s.model.notes.center.reveal.target == 0.0 {
+            center_snap(mut s.model.notes.center,true,0.0,OsSys.monotonic_ms())
+            shell_dirty(mut s,.Notif)
+        }
+        return
+    }
+    if mode == .Close { return }
+    close_panel(mut s)
+    if kind == .Notif {
+        s.model.notes.center = NotifCenter {}
+        s.model.notes.center.reveal.pos = 0.0
+        center_snap(mut s.model.notes.center,true,0.0,OsSys.monotonic_ms())
+        reply_finish(mut s)
+        s.model.notes.toast = 0
+        for n in mut s.model.notes.items {
+            n.read = true
+            n.banner = false
+        }
+        s.model.notes.items.retain { n => !n.transient }
+        notif_regroup(mut s.model.notes)
+        s.model.unread = false
+        shell_dirty(mut s, .Bar)
+    }
+    if kind == .Control {
+        s.model.control = ControlState {}
+        s.model.control.reveal.pos = 0.0
+        control_snap(mut s.model.control,true,0.0,OsSys.monotonic_ms())
+    }
+    s.model.power_menu = power_menu
+    open_panel_host(mut s,kind)
+    let _ = WlSys.flush(s.display)
+    if kind == .Control { s.refresh_hardware = true }
+    if s.failure.is_empty() {
+        write_center_notes(s.opts, kind == .Control, kind == .Notif)
+    }
+}
+
+priv fn shell_lock(mut s: Shell) needs { std.sys.Fs, std.sys.Stdio, OsSys, WlSys, GlSys } {
+    shell_cover(mut s,false)
+}
+
+priv fn shell_woke(mut s: Shell) needs { OsSys } {
+    if !s.locked { return }
+    gesture_reset(mut s.gestures)
+    s.input.contacts.clear()
+    s.input.motions.clear()
+    s.input.repeat_at = .None
+    lock_drag_reset(mut s.model.lock_drag)
+    if !s.model.require_pin { lock_hint(mut s.model.lock_drag,OsSys.monotonic_ms()) }
+    let (clock,date) = read_clock()
+    s.model.clock = move clock
+    s.model.lock_date = lock_date_label(date)
+    s.model.date = move date
+    s.refresh_hardware = true
+    shell_dirty(mut s,.Lock)
+}
+
+priv fn shell_cover(mut s: Shell, preview: bool) needs { std.sys.Fs, std.sys.Stdio, OsSys, WlSys, GlSys } {
+    if s.quit { return }
+    if preview && s.locked { return }
+    s.unlock_pending = false
+    if s.locked && !s.preview { return }
+    if s.preview { remove_kind(mut s,.Lock) }
+    reply_finish(mut s)
+    for kind in [SurfaceKind.Toast,.Osd,.Flash] { remove_kind(mut s,kind) }
+    s.model.notes.toast = 0
+    for n in mut s.model.notes.items { n.banner = false }
+    s.model.notes.items.retain { n => !n.transient }
+    notif_regroup(mut s.model.notes)
+    s.model.display_osd.visible = false
+    s.osd_until = 0
+    s.model.flash.active = false
+    s.preview = preview
+    s.model.require_pin = s.require_pin
+    pin_reset(mut s.model.pin)
+    s.home_press = HomePressState {}
+    s.overview = OverviewState {}
+    shell_home_close(mut s)
+    shell_cancel_launch(mut s,OsSys.monotonic_ms())
+    close_panel(mut s)
+    discard_warm(mut s.warm)
+    osk_close(mut s)
+    s.input = ShellInput { repeat_rate: s.input.repeat_rate, repeat_delay: s.input.repeat_delay }
+    s.locked = true
+    shell_woke(mut s)
+    s.lock_ready = false
+    if !preview && s.manager != 0 { s.session = WlSys.session_lock(s.manager) }
+    if !preview && s.session == 0 && !s.opts.self_test {
+        std.sys.Stdio.eprintln("Session lock unavailable, using an unsecured overlay")
+    }
+    for i in 0..s.outputs.len() { create_host(mut s, .Lock, i) }
+}
+
+priv fn shell_unlock(mut s: Shell) needs { WlSys, GlSys, OsSys } {
+    if !s.locked { return }
+    pin_reset(mut s.model.pin)
+    gesture_reset(mut s.gestures)
+    lock_drag_reset(mut s.model.lock_drag)
+    shell_dirty(mut s, .Lock)
+    if s.session != 0 && !s.secure {
+        // The compositor may already have locked. Its response determines
+        // which of the two destruction requests is legal.
+        s.unlock_pending = true
+        return
+    }
+    remove_kind(mut s, .Lock)
+    if s.session != 0 {
+        WlSys.session_lock_unlock_and_destroy(s.session)
+        s.session = 0
+        s.serial += 1
+        s.unlock_sync = s.serial
+        if WlSys.display_sync(s.display, WL_CB_UNLOCKED, s.serial) == 0 {
+            s.failure = "Could not request unlock roundtrip"
+        }
+    }
+    gesture_forget_surface(mut s.gestures, true)
+    s.locked = false
+    s.preview = false
+    s.secure = false
+    s.unlock_pending = false
+    if s.display != 0 { let _ = WlSys.flush(s.display) }
+    painter_release_lock_masks(mut s.painter)
+    shell_desktop(mut s)
+    shell_dirty(mut s, .Bar)
+}
+
+priv fn session_event(mut s: Shell, ev: WlEvent) needs { std.sys.Stdio, WlSys, GlSys, OsSys } {
+    if s.session == 0 || ev.handle != s.session { return }
+    if ev.kind == WL_EV_LOCK_LOCKED {
+        s.secure = true
+        if s.unlock_pending { shell_unlock(mut s) }
+    } else if s.secure {
+        shell_unlock(mut s)
+    } else {
+        remove_kind(mut s, .Lock)
+        WlSys.session_lock_destroy(s.session)
+        s.session = 0
+        if s.unlock_pending {
+            shell_unlock(mut s)
+        } else {
+            std.sys.Stdio.eprintln("Session lock declined, using an unsecured overlay")
+            for i in 0..s.outputs.len() { create_host(mut s, .Lock, i) }
+        }
+    }
+}
+
+priv fn shell_shutdown(mut s: Shell, now: u64) -> bool needs { std.sys.Fs, OsSys, WlSys, GlSys } {
+    if s.shutdown_deadline == 0 {
+        s.shutdown_deadline = now + 2000
+        close_panel(mut s)
+        osk_close(mut s)
+        shell_unlock(mut s)
+    }
+    (!s.locked && s.unlock_sync == 0) || now >= s.shutdown_deadline
+}
+
+priv fn output_for(outputs: Vec<OutputInfo>, name: u32) -> Option<OutputInfo> {
+    for output in outputs {
+        if output.name == name { return .Some(output) }
+    }
+    .None
+}
+
+priv fn pressed_hit(input: ShellInput, id: u64) -> Option<Hit> {
+    for contact in input.contacts {
+        if contact.host == id && !contact.cancelled && contact.drag == .Idle && contact.hit is .Some(hit) && (contact.kind != .Lock || rect_contains(hit.bounds,contact.x,contact.y)) { return .Some(hit) }
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct LockDamage {
+    priv sky: u32,
+    priv ground: u32,
+    priv rev: u64,
+    priv scrim: Swatch,
+    priv bounds: Rect,
+}
+
+// Moving wallpaper changes every scanline. Only restrict compositor damage
+// when both the old and new backdrops are stationary and identical.
+priv fn lock_frame_damage(mut host: Host, p: Painter, t: Theme) {
+    host.renderer.damage.clear()
+    if p.items.len() < 2 || p.gradient_quads.len() + p.wall_quads.len() != 1 || p.items[0].bounds.h != p.h*p.scale {
+        host.lock_damage = .None
+        return
+    }
+    let (sky, ground) = theme_lock_gradient(t)
+    let w = (p.w * p.scale).to_u32()
+    let h = (p.h * p.scale).to_u32()
+    let scrim = lock_scrim_swatch(t)
+    let bounds = p.items[1].bounds
+    for i in 2u64..p.items.len() {
+        bounds = rect_union(bounds, p.items[i].bounds)
+    }
+    if host.lock_damage is .Some(prev) && prev.sky == sky && prev.ground == ground
+        && prev.rev == p.wall_revision && prev.scrim == scrim
+        && host.renderer.phys_w == w && host.renderer.phys_h == h && host.renderer.gl_win != 0 {
+        let area = rect_inset(rect_union(prev.bounds, bounds), -1.0)
+        let (x, y, dw, dh) = painter_clip_to_gl(area, w, h, 1.0)
+        if dw > 0 && dh > 0 { host.renderer.damage.push(DamageRect { x, y, w: dw, h: dh }) }
+    }
+    host.lock_damage = .Some(LockDamage { sky, ground, rev: p.wall_revision, scrim, bounds })
+}
+
+priv fn hovered_hit(input: ShellInput, h: Host) -> Option<Hit> {
+    let cursor = input.cursor?
+    if cursor.0 != h.id || (input.contacts.any { p => p.finger.is_none() }) { return .None }
+    top_hit(h.hits,cursor.1,cursor.2)
+}
+
+priv fn osk_pressed(input: ShellInput, id: u64) -> Vec<Hit> {
+    let keys: Vec<Hit> = []
+    for p in input.contacts {
+        if p.host == id && p.kind == .Osk && p.hit is .Some(k) { keys.push(k) }
+    }
+    move keys
+}
+
+priv fn shell_cursor(mut s: Shell, cursor: Option<(u64,f32,f32)>) {
+    let pulling = panel_moving(s.model)
+    for h in mut s.hosts {
+        if h.kind == .Bar && pulling && cursor is .Some(next) && next.0 == h.id { continue }
+        if (s.input.cursor is .Some(c) && c.0 == h.id) || (cursor is .Some(next) && next.0 == h.id) { h.dirty = true }
+    }
+    s.input.cursor = cursor
+}
+
+// Compare borrowed content against an owned snapshot. Capture is the only
+// path that copies strings, notification lists, or device lists. Reveal and
+// velocity are intentionally absent: they affect only uniforms and clips.
+@derive(Copy, Eq)
+priv struct PanelKey {
+    priv settings_revision: u64, priv settings_scroll: f32,
+    priv battery_percentage: bool,
+    priv hw_plugged: bool, priv hw_status_tag: u8, priv hw_battery: Option<u8>, priv hw_power_mw: u32,
+    priv kind: SurfaceKind, priv width: u32, priv height: u32, priv scale: i32,
+    priv separate_scrim: bool, priv output_w: f32, priv output_h: f32,
+    priv glyph_gen: u64, priv glyph_rev: u64, priv glyph_height: u32,
+    priv icon_gen: u64, priv icon_rev: u64, priv shaders: u64, priv catalog: u64,
+    priv feedback: Feedback, priv page: u64, priv control_view: ControlView,
+    priv confirm: u8, priv power_menu: bool, priv shift: f32,
+    priv osk: bool, priv awake: bool, priv dnd: bool, priv window_mode: WindowMode,
+    priv scroll: f32, priv reply_id: u64, priv stack: bool,
+}
+
+priv struct PanelSnapshot {
+    priv key: PanelKey,
+    priv theme: Theme, priv hw: Hardware, priv media: MediaState,
+    priv wifi: WifiModalState, priv bt: BtModalState,
+    priv module: str, priv page: str,
+    priv clock: str, priv date: str, priv stamp: u64, priv reply: str,
+    priv items: Vec<NotifItem>, priv groups: Vec<NotifGroup>,
+    priv hits: Vec<Hit>,
+}
+
+priv fn panel_key(host: Host, m: Model, p: Painter, w: u32, h: u32, scale: i32, feedback: Feedback) -> PanelKey needs { GlSys } {
+    PanelKey {
+        settings_revision:m.settings.revision, settings_scroll:m.settings.scroll_y,
+        battery_percentage:m.battery_percentage,
+        hw_plugged:m.hw.plugged, hw_battery:m.hw.battery, hw_power_mw:m.hw.power_mw,
+        hw_status_tag:match m.hw.status {
+            "Charging" => 1, "Discharging" => 2, "Full" => 3, "Not charging" => 4, _ => 0,
+        },
+        kind:host.kind, width:w, height:h, scale, separate_scrim:host.scrim.handle != 0,
+        output_w:m.home.w, output_h:m.home.h,
+        glyph_gen:text_atlas_gen(p.text), glyph_rev:text_atlas_rev(p.text), glyph_height:text_atlas_height(p.text),
+        icon_gen:m.icons.generation, icon_rev:m.icons.revision, shaders:GlSys.shader_generation(), catalog:m.catalog_revision,
+        feedback, page:m.page, control_view:m.control_view, confirm:m.control.confirm,
+        power_menu:m.power_menu, shift:m.control.subpage_track.value, osk:m.osk.visible,
+        awake:m.awake, dnd:m.dnd, window_mode:m.window_mode,
+        scroll:m.notes.center.scroll, reply_id:m.notes.reply_id, stack:m.notes.stack,
+    }
+}
+
+priv fn panel_matches(snapshot: PanelSnapshot, key: PanelKey, m: Model) -> bool {
+    if snapshot.key != key || snapshot.hw != m.hw || snapshot.theme != m.theme
+        || snapshot.media != m.media || snapshot.wifi != m.wifi_modal || snapshot.bt != m.bt_modal
+        || snapshot.module != m.control_module || snapshot.page != m.control.page { return false }
+    if key.kind is .Control | .Settings { return true }
+    if snapshot.clock != m.clock || snapshot.date != m.date || snapshot.reply != m.notes.reply
+        || snapshot.items != m.notes.items || snapshot.groups != m.notes.groups { return false }
+    for n in m.notes.items {
+        let then = (std.num.max(n.created_ms,snapshot.stamp)-n.created_ms)/60000
+        let now = (std.num.max(n.created_ms,m.notes.now)-n.created_ms)/60000
+        if then != now && (then < 60 || now < 60) { return false }
+    }
+    true
+}
+
+priv fn panel_cacheable(kind: SurfaceKind, m: Model) -> bool {
+    if m.control.subpage_track.active { return false }
+    if kind is .Control | .Settings { return true }
+    // A cancelled swipe can keep its card id after the spring returns to zero.
+    let swipe: view CardSwipe = m.notes.center.swipe
+    kind == .Notif && !swipe_moving(swipe) && (swipe.id == 0 || swipe.x.pos == 0.0)
+        && !(m.notes.groups.any { g => g.expand_track.active })
+}
+
+priv fn panel_interactive(kind: SurfaceKind, m: Model) -> bool {
+    if kind == .Settings { return !m.settings.reveal.active }
+    if kind == .Control {
+        return !m.control.pulling && m.control.reveal.pos >= 0.999 && m.control.reveal.target == 1.0
+    }
+    !m.notes.center.pulling && m.notes.center.reveal.pos >= 0.999 && m.notes.center.reveal.target == 1.0
+}
+
+priv fn panel_pose(kind: SurfaceKind, m: Model, w: f32, h: f32) -> PanelPose {
+    if kind == .Settings {
+        let alpha = m.settings.reveal.value
+        return PanelPose { dy:(1.0-alpha)*12.0,alpha,clip:rect(0.0,0.0,w,h) }
+    }
+    if kind == .Notif {
+        let dy = (m.notes.center.reveal.pos-1.0)*h
+        return PanelPose { dy,clip:rect(0.0,dy,w,h) }
+    }
+    let live = control_layout(m,w,h)
+    let base = control_layout_at(m,w,h,1.0,true)
+    PanelPose { dx:live.card.x-base.card.x*live.grow, dy:live.card.y-base.card.y*live.grow,
+        scale:live.grow, alpha:std.num.clamp(m.control.reveal.pos*4.0,0.0,1.0),
+        clip:rect_inset(live.card,-18.0) }
+}
+
+priv fn panel_capture(mut host: Host, mut p: Painter, m: Model, w: u32, h: u32,
+    scale: i32, feedback: Feedback) -> bool needs { GlSys } {
+    let key = panel_key(host,m,p,w,h,scale,feedback)
+    let capture = host.snapshot.is_empty() || !panel_matches(host.snapshot[0],key,m)
+    if capture {
+        painter_begin(mut p,w,h,scale)
+        p.separate_scrim = true
+        p.canonical = true
+        ui_paint(host.kind,mut p,m,feedback.pressed,mut host.hits,feedback.hovered)
+        host.builds += 1
+        // Shaping the first frame may itself grow or reset the atlas.
+        key = panel_key(host,m,p,w,h,scale,feedback)
+        let notes = host.kind == .Notif
+        host.snapshot.clear()
+        host.snapshot.push(move PanelSnapshot {
+            key,theme:m.theme.clone(),hw:m.hw.clone(),media:m.media.clone(),
+            wifi:m.wifi_modal.clone(),bt:m.bt_modal.clone(),module:m.control_module.clone(),page:m.control.page.clone(),
+            clock:m.clock.clone(),date:m.date.clone(),stamp:m.notes.now,reply:m.notes.reply.clone(),
+            items:if notes { m.notes.items.clone() } else { [] },
+            groups:if notes { m.notes.groups.clone() } else { [] }, hits:host.hits.clone(),
+        })
+    }
+    if !panel_interactive(host.kind,m) { host.hits.clear() }
+    else if host.hits.is_empty() { host.hits = host.snapshot[0].hits.clone() }
+    capture
+}
+
+priv fn draw_panel_scrim(mut c: PanelScrim, kind: SurfaceKind, m: Model) -> bool needs { WlSys } {
+    if c.width == 0 || c.height == 0 { return false }
+    let sw = if kind == .Notif { notif_scrim_swatch(m.theme) } else { m.theme.menu.scrim }
+    let dim = if kind == .Settings { m.settings.reveal.value } else if kind == .Notif { notif_dim(m.notes.center.reveal.pos) }
+        else { std.num.clamp(m.control.reveal.pos,0.0,1.0) }
+    c.blocked = WlSys.scrim_present(c.handle,c.surface,c.width.to_i32(),c.height.to_i32(),sw.rgb,sw.alpha*dim) == 0
+    !c.blocked
+}
+
+priv fn draw_host(
+    mut host: Host, output: OutputInfo, display: u64, compositor: u64, software: bool,
+    mut painter: Painter, model: Model, input: ShellInput, walls: Vec<WallpaperLayer>,
+) -> bool needs { WlSys, GlSys } {
+    if host.awaiting_configure { return true }
+    let .Some(size) = host.configured else { return true }
+    let (w, h) = size
+    if w == 0 || h == 0 {
+        if host.role is .SessionLock(_) { return true }
+        let (want_w, want_h) = surface_kind_size_for(host.kind, model.catalog.dock.len(), model.theme)
+        let (full_w, full_h) = output_logical(output)
+        if w == 0 { w = if want_w != 0 { want_w } else { full_w } }
+        if h == 0 { h = if want_h != 0 { want_h } else { full_h } }
+    }
+    if w == 0 || h == 0 { return true }
+    let compact = host.scrim.handle != 0
+    if compact && !draw_panel_scrim(mut host.scrim,host.kind,model) { return true }
+    WlSys.surface_set_buffer_scale(host.surface, output.scale)
+    let hover = hovered_hit(input,host)
+    let pressed = pressed_hit(input,host.id)
+    if compact && panel_cacheable(host.kind,model) {
+        let pw = w * output.scale.to_u32()
+        let ph = h * output.scale.to_u32()
+        if !surface_prepare(mut host.renderer,display,host.surface,pw,ph,true,software,false) { return false }
+        let capture = panel_capture(mut host,mut painter,model,w,h,output.scale,Feedback { pressed,hovered:hover })
+        let pose = panel_pose(host.kind,model,w.to_f32(),h.to_f32())
+        WlSys.surface_frame(host.surface,host.id)
+        if !surface_panel(mut host.renderer,mut painter,model.icons,pose,output.scale,capture) { return false }
+        host.presented = true
+        host.dirty = false
+        host.waiting = true
+        return true
+    }
+    host.snapshot.clear()
+    painter_begin(mut painter, w, h, output.scale)
+    painter.separate_scrim = compact
+    if host.kind == .Lock {
+        let pw = w * output.scale.to_u32()
+        let ph = h * output.scale.to_u32()
+        if !surface_prepare(mut host.renderer,display,host.surface,pw,ph,false,software,true) { return false }
+        let wall = wallpaper_for_lock(walls,host.output,pw,ph,output.scale)
+        let win = host.renderer.gl_win
+        painter.wallpaper = wall.fd >= 0 && GlSys.upload_wallpaper_xrgb_fd(win,wall.fd,pw,ph,wall.rev) == 1
+        if painter.wallpaper { painter.wall_revision = wall.rev }
+    }
+    let keys: Vec<Hit> = if host.kind == .Osk { osk_pressed(input,host.id) } else { [] }
+    ui_paint(host.kind,mut painter,model,pressed,mut host.hits,hover,keys)
+    if (host.kind is .Control | .Settings | .Notif) && !panel_interactive(host.kind,model) { host.hits.clear() }
+    let transparent = if host.kind == .Bar { theme_bar_transparent(model.theme) } else { !(host.kind is .Lock | .Osk) }
+    let (rgb, alpha): (u32, f32) = match host.kind {
+        .Bar => theme_bar_clear_rgba(model.theme),
+        .Lock => (model.theme.palette.background, 1.0),
+        .Osk => (theme_osk_background(model.theme), 1.0),
+        _ => (0, 0.0),
+    }
+    let area = if transparent { (0i32, 0i32) } else { (w.to_i32(), h.to_i32()) }
+    if host.opaque_rect != area {
+        let (ow, oh) = area
+        WlSys.surface_set_opaque_rect(compositor, host.surface, ow, oh)
+        host.opaque_rect = area
+    }
+    if host.kind == .Lock { lock_frame_damage(mut host, painter, model.theme) }
+    WlSys.surface_frame(host.surface, host.id)
+    if !surface_renderer_present_clear(mut host.renderer, display, host.surface, mut painter, transparent, rgb, alpha, software, host.kind == .Osk || host.kind == .Lock, model.icons) {
+        return false
+    }
+    host.presented = true
+    host.dirty = false
+    host.waiting = true
+    true
+}
+
+priv fn shell_presented(s: Shell) -> bool {
+    if !s.initialized || s.quit || s.outputs.is_empty() { return false }
+    if s.locked {
+        if s.session != 0 && !s.secure { return false }
+        let shown: u64 = 0
+        for h in s.hosts {
+            if h.kind == .Lock && h.presented { shown += 1 }
+        }
+        return shown == s.outputs.len()
+    }
+    let bar = false
+    let home = false
+    for h in s.hosts {
+        if h.kind == .Bar && h.presented { bar = true }
+        if h.kind == .Home && h.presented { home = true }
+    }
+    bar && home
+}
+
+priv fn home_prepare_layout(mut model: Model, mut input: ShellInput, configured: Option<(u32,u32)>, output: OutputInfo) {
+    let (w,height) = configured ?? (0,0)
+    let (fw,fh) = output_logical(output)
+    if w == 0 { w = fw }
+    if height == 0 { height = fh }
+    if w.to_f32() != model.home.w || height.to_f32() != model.home.h {
+        model.home.w = w.to_f32()
+        model.home.h = height.to_f32()
+        home_cancel_input(mut model.home,mut model.today)
+        input.contacts.retain { c => c.kind != .Home }
+        if model.home.has_today { today_bounds(mut model) }
+    }
+    let pages = home_pages(model,home_layout(model))
+    if model.home.page >= pages {
+        model.home.page = pages - 1
+        home_cancel_input(mut model.home,mut model.today)
+    }
+}
+
+priv fn draw_priority(kind: SurfaceKind) -> u32 {
+    match kind {
+        .Lock | .Control | .Settings | .Notif => 0,
+        .Osk | .Toast | .Osd | .Flash | .LaunchCard | .Launcher => 1,
+        .Bar | .Home | .Dock => 2,
+    }
+}
+
+priv fn panel_moving(m: Model) -> bool {
+    m.control.pulling || m.control.reveal.active || m.control.subpage_track.active
+        || m.notes.center.pulling || m.notes.center.reveal.active
+}
+
+priv fn shell_draw(mut s: Shell) -> bool needs { std.sys.Env, std.sys.Fs, OsSys, WlSys, GlSys } {
+    // Leave the display free for the initial configure, even if the bar was
+    // pressed before the compositor dispatched the first panel events.
+    let defer_desktop = panel_moving(s.model) && (s.hosts.any { h =>
+        (h.kind is .Control | .Notif) && !h.presented
+    })
+    for priority in 0u32..3u32 {
+        if priority == 2 && defer_desktop { break }
+        for h in mut s.hosts {
+            if draw_priority(h.kind) != priority || !h.dirty || h.waiting || h.awaiting_configure || (s.locked && h.kind != .Lock) { continue }
+            let .Some(output) = output_for(s.outputs, h.output) else { continue }
+            if h.kind == .Home {
+                home_prepare_layout(mut s.model, mut s.input, h.configured, output)
+            }
+            // Include configure latency in a programmatic open. Touch pulls
+            // already have their current pose and must stay under the finger.
+            if !h.presented && h.configured.is_some()
+                && ((h.kind == .Control && s.model.control.reveal.active)
+                  || (h.kind == .Notif && s.model.notes.center.reveal.active)) {
+                let _ = overlay_frame(mut s.model,h.kind,OsSys.monotonic_ms())
+            }
+            if h.kind == .Settings {
+                settings_bounds(mut s.model)
+                if !h.presented && h.configured.is_some() {
+                    let _ = overlay_frame(mut s.model,.Settings,OsSys.monotonic_ms())
+                }
+            }
+            if !draw_host(mut h, output, s.display, s.compositor, s.opts.software, mut s.painter, s.model, s.input, s.wallpapers) {
+                return false
+            }
+            if priority < 2 && h.waiting {
+                if WlSys.flush(s.display) < 0 { return false }
+                if (h.kind is .Control | .Notif) && panel_moving(s.model) { defer_desktop = true }
+            }
+            if h.kind == .Osd && h.presented { s.model.display_osd.drawn = true }
+            if s.model.launch.active && h.kind == launch_surface(s.model.launch) && h.waiting {
+                s.model.launch.committed = true
+            }
+        }
+    }
+    if s.locked && !s.preview && !s.lock_ready && shell_presented(s) {
+        write_ready_markers(s.opts, !s.ready)
+        s.lock_ready = true
+        s.ready = true
+    } else if !s.locked && !s.ready && shell_presented(s) {
+        write_ready_markers(s.opts, true)
+        s.ready = true
+    }
+    true
+}
+
+// Use the same monotonic clock as the release event. wl_callback timestamps
+// can wrap and need not have the same epoch as CLOCK_MONOTONIC.
+priv fn shell_frame(mut s: Shell, tag: u64, now: u64, stamp: Option<u32> = .None) needs { OsSys, WlSys, GlSys } {
+    let unlock = false
+    let unread = s.model.unread
+    let toast = s.model.notes.toast
+    for h in mut s.hosts {
+        if h.id != tag || !h.waiting { continue }
+        h.waiting = false
+        if overlay_frame(mut s.model,h.kind,now) { h.dirty = true }
+        if h.kind == .Home && home_tick(mut s.model.home,mut s.model.today,now) { h.dirty = true }
+        if s.model.launch.active && h.kind == launch_surface(s.model.launch) {
+            if launch_tick(mut s.model.launch,now) { h.dirty = true }
+        }
+        if anim_tick(mut h.anim, now) { h.dirty = true }
+        if h.kind == .Lock && s.locked && !s.model.require_pin {
+            let sliding = s.model.lock_drag.slide.active
+            let moving = sliding || s.model.lock_drag.spring.active || s.model.lock_drag.hint.active
+            if moving {
+                let at = if stamp is .Some(ms) { lock_frame_time(mut s.model.lock_drag,now,ms) } else { now }
+                let active = lock_drag_tick(mut s.model.lock_drag,at)
+                h.dirty = true
+                unlock = sliding && !active && s.model.lock_drag.offset == s.model.lock_drag.slide.to
+            }
+        }
+        break
+    }
+    if unread != s.model.unread || toast != s.model.notes.toast { notif_dirty(mut s) }
+    if unlock { shell_unlock(mut s) }
+}
+
+priv fn shell_start_views(mut s: Shell) needs { std.sys.Fs, std.sys.Stdio, OsSys, WlSys, GlSys } {
+    if options_start_locked(s.opts,s.require_pin) { shell_lock(mut s) } else { shell_desktop(mut s) }
+}
+
+priv fn shell_callback(mut s: Shell, ev: WlEvent)
+    needs { std.sys.Fs, std.sys.Stdio, OsSys, WlSys, GlSys } {
+    if ev.i0 == WL_CB_GLOBALS && !s.initialized && !s.quit {
+        if s.compositor == 0 || s.layers == 0 || s.outputs.is_empty() {
+            s.failure = "Need wl_compositor v3+, zwlr_layer_shell_v1 and an output"
+            return
+        }
+        s.initialized = true
+        wallpaper_layers(mut s)
+        shell_start_views(mut s)
+        if keyboard_visible(s.opts.runtime) { osk_open_auto(mut s) }
+    } else if ev.i0 == WL_CB_FRAME {
+        shell_frame(mut s, ev.tag, OsSys.monotonic_ms(),.Some(ev.u0))
+    } else if ev.i0 == WL_CB_UNLOCKED && s.unlock_sync == ev.tag {
+        s.unlock_sync = 0
+    }
+}
+
+priv fn nightlight_temperature(on: bool) -> u32 { if on { 4000 } else { 6500 } }
+
+priv fn nightlight_apply(s: Shell, on: bool) needs { WlSys } {
+    if s.gamma_mgr == 0 { return }
+    for o in s.outputs { let _ = WlSys.gamma_set_temp(s.gamma_mgr,o.proxy,nightlight_temperature(on)) }
+}
+
+priv fn bind_shell_global(mut s: Shell, ev: WlEvent) needs { WlSys } {
+    let iface = ev.u0
+    let name = ev.u1
+    let version = ev.u2
+    if iface == WL_IFACE_COMPOSITOR && version >= 3 && s.compositor == 0 {
+        s.compositor = WlSys.bind_global(s.registry, name, iface, std.num.min(version, 4))
+    } else if iface == WL_IFACE_LAYER_SHELL && s.layers == 0 {
+        s.layers = WlSys.bind_global(s.registry, name, iface, std.num.min(version, 4))
+    } else if iface == WL_IFACE_VIEWPORTER && s.viewporter == 0 {
+        s.viewporter = WlSys.bind_global(s.registry,name,iface,1)
+        s.viewporter_name = name
+    } else if iface == WL_IFACE_SHM && s.shm == 0 {
+        s.shm_name = name
+        s.shm = WlSys.bind_global(s.registry, name, iface, 1)
+        if s.initialized && !s.quit { wallpaper_layers(mut s) }
+    } else if iface == WL_IFACE_SESSION_LOCK_MGR && s.manager == 0 {
+        s.manager = WlSys.bind_global(s.registry, name, iface, 1)
+    } else if iface == WL_IFACE_IDLE_INHIBIT_MGR && s.inhibitor_manager == 0 {
+        s.inhibitor_manager = WlSys.bind_global(s.registry, name, iface, 1)
+    } else if iface == WL_IFACE_FOREIGN_TOPLEVEL_MGR && s.top_mgr == 0 {
+        s.top_name = name
+        s.top_mgr = WlSys.bind_global(s.registry, name, iface, std.num.min(version, 3))
+    } else if iface == WL_IFACE_GAMMA_CONTROL_MGR && s.gamma_mgr == 0 {
+        s.gamma_name = name
+        s.gamma_mgr = WlSys.bind_global(s.registry, name, iface, 1)
+        if s.model.hw.night_light { nightlight_apply(s,true) }
+    } else if iface == WL_IFACE_VIRTUAL_KBD_MGR && s.vk_manager == 0 {
+        s.vk_manager_name = name
+        s.vk_manager = WlSys.bind_global(s.registry, name, iface, 1)
+    } else if iface == WL_IFACE_SEAT && s.seat == 0 {
+        s.seat_name = name
+        s.seat = WlSys.bind_global(s.registry, name, iface, std.num.min(version, 7))
+    } else if iface == WL_IFACE_OUTPUT {
+        let proxy = WlSys.bind_global(s.registry, name, iface, std.num.min(version, 4))
+        if proxy == 0 {
+            s.failure = "Could not bind wl_output"
+            return
+        }
+        let index = s.outputs.len()
+        s.outputs.push(OutputInfo { name, proxy, has_done: version >= 2 })
+        if s.model.hw.night_light && s.gamma_mgr != 0 { let _ = WlSys.gamma_set_temp(s.gamma_mgr,proxy,4000) }
+        if s.initialized && !s.quit { wallpaper_layers(mut s) }
+        if s.initialized && s.locked {
+            create_host(mut s, .Lock, index)
+        } else if s.initialized {
+            shell_desktop(mut s)
+        }
+    }
+}
+
+priv fn remove_global(mut s: Shell, name: u32) needs { std.sys.Fs, OsSys, WlSys, GlSys } {
+    discard_warm(mut s.warm)
+    if (s.viewporter != 0 && name == s.viewporter_name) || (s.shm != 0 && name == s.shm_name) {
+        close_panel(mut s)
+        discard_warm(mut s.warm)
+        if name == s.viewporter_name {
+            WlSys.viewporter_destroy(s.viewporter)
+            s.viewporter = 0
+        } else { s.shm = 0 }
+        return
+    }
+    if s.top_mgr != 0 && name == s.top_name {
+        toplevel_release(mut s.toplevels)
+        shell_running(mut s)
+        s.top_mgr = 0
+        return
+    }
+    if s.gamma_mgr != 0 && name == s.gamma_name {
+        for o in s.outputs { let _ = WlSys.gamma_set_temp(s.gamma_mgr, o.proxy, 0) }
+        s.gamma_mgr = 0
+        return
+    }
+    if s.vk_manager != 0 && name == s.vk_manager_name {
+        vkbd_destroy(mut s.vk)
+        s.vk_manager = 0
+        return
+    }
+    if s.seat != 0 && name == s.seat_name {
+        vkbd_destroy(mut s.vk)
+        shell_devices(mut s, 0)
+        WlSys.seat_release(s.seat)
+        s.seat = 0
+        return
+    }
+    for i in 0..s.outputs.len() {
+        if s.outputs[i].name != name { continue }
+        if i == 0 {
+            close_panel(mut s)
+            discard_warm(mut s.warm)
+            shell_home_close(mut s)
+            shell_cancel_launch(mut s,OsSys.monotonic_ms())
+            osk_close(mut s)
+            gesture_reset(mut s.gestures)
+            lock_drag_reset(mut s.model.lock_drag)
+            drop_inhibitor(mut s)
+            s.input = ShellInput { repeat_rate: s.input.repeat_rate, repeat_delay: s.input.repeat_delay }
+        }
+        let j = s.hosts.len()
+        while j > 0 {
+            j -= 1
+            if s.hosts[j].output == name { remove_host(mut s, j) }
+        }
+        let .Some(output) = s.outputs.try_remove(i) else { return }
+        WlSys.output_release(output.proxy)
+        if s.initialized && !s.locked { shell_desktop(mut s) }
+        return
+    }
+}
+
+priv fn layer_closed(mut s: Shell, tag: u64) needs { std.sys.Fs, OsSys, WlSys, GlSys } {
+    if (s.warm.any { h => h.id == tag || h.scrim.id == tag }) {
+        discard_warm(mut s.warm)
+        return
+    }
+    for i in 0..s.hosts.len() {
+        if s.hosts[i].id != tag && s.hosts[i].scrim.id != tag { continue }
+        let kind = s.hosts[i].kind
+        if surface_kind_is_panel(kind) {
+            s.hosts[i].presented = false
+            close_panel(mut s)
+        } else if kind == .Osk {
+            osk_close(mut s)
+        } else {
+            remove_host(mut s, i)
+            if kind == .Lock && !shell_has(s,.Lock) && s.preview { shell_unlock(mut s) }
+        }
+        return
+    }
+}
+
+priv fn host_needs_output_configure(kind: SurfaceKind) -> bool {
+    kind is .Bar | .Osk | .Lock | .Home | .Flash | .Notif | .Control | .Settings
+}
+
+priv fn host_size_matches_output(kind: SurfaceKind, size: (u32, u32), out_w: u32, out_h: u32) -> bool {
+    match kind {
+        .Bar | .Osk => size.0 == out_w,
+        .Lock | .Home | .Flash | .Notif | .Control | .Settings => size == (out_w, out_h),
+        _ => true,
+    }
+}
+
+priv fn output_event(mut s: Shell, ev: WlEvent) needs { WlSys, GlSys } {
+    let primary = if s.outputs.is_empty() { 0u32 } else { s.outputs[0].name }
+    for output in mut s.outputs {
+        if output.proxy != ev.handle || output.name != ev.tag { continue }
+        if ev.kind == WL_EV_OUTPUT_SCALE {
+            output.pending_scale = .Some(std.num.max(ev.i0, 1))
+        } else if ev.kind == WL_EV_OUTPUT_MODE {
+            output.pending_mode = .Some((std.num.max(ev.u0, 1), std.num.max(ev.u1, 1)))
+        } else if ev.kind == WL_EV_OUTPUT_TRANSFORM {
+            output.pending_transform = .Some(ev.i0)
+        }
+        if output.has_done && ev.kind != WL_EV_OUTPUT_DONE { return }
+        let before = (output.scale, output.width, output.height, output.transform)
+        if std.mem.take(mut output.pending_scale) is .Some(scale) { output.scale = scale }
+        if std.mem.take(mut output.pending_mode) is .Some(size) {
+            output.width = size.0
+            output.height = size.1
+        }
+        if std.mem.take(mut output.pending_transform) is .Some(transform) { output.transform = transform }
+        if before == (output.scale, output.width, output.height, output.transform) { return }
+        discard_warm(mut s.warm)
+        let swapped = ((before.3 ^ output.transform) & 1) != 0
+        if swapped && s.locked {
+            s.input.contacts.clear()
+            s.input.motions.clear()
+            gesture_reset(mut s.gestures)
+            lock_drag_reset(mut s.model.lock_drag)
+        }
+        for wall in mut s.wallpapers {
+            if wall.output == output.name && wall.width > 0 {
+                wallpaper_resize(mut wall, output, 0, 0)
+                wall.dirty = true
+            }
+        }
+        let (out_w, out_h) = output_logical(output)
+        if output.name == primary { home_prepare_layout(mut s.model,mut s.input,.None,output) }
+        for h in mut s.hosts {
+            if h.output != output.name { continue }
+            h.lock_damage = .None
+            // The layer configure and wl_output.done may arrive in either order.
+            if h.scrim.handle != 0 {
+                let (w,height,_) = panel_dimensions(h.kind,s.model)
+                h.awaiting_configure = h.configured != .Some((w,height))
+                h.waiting = false
+                h.hits.clear()
+                if h.role is .Layer(proxy) {
+                    configure_layer(proxy,h.surface,h.kind,s.bottom,s.model,true,true)
+                }
+            } else if swapped && host_needs_output_configure(h.kind) {
+                if h.configured is .Some(size) && host_size_matches_output(h.kind, size, out_w, out_h) {
+                    h.awaiting_configure = false
+                    h.waiting = false
+                } else {
+                    h.awaiting_configure = true
+                    if h.role is .Layer(proxy) && proxy != 0 {
+                        configure_layer(proxy, h.surface, h.kind, s.bottom, s.model, true)
+                    }
+                }
+            }
+            h.dirty = !h.awaiting_configure
+        }
+        return
+    }
+}
+
+priv fn shell_dnd(mut s: Shell) {
+    s.model.dnd = !s.model.dnd
+    shell_dirty(mut s,.Lock)
+    shell_dirty(mut s, .Bar)
+    shell_dirty(mut s, .Control)
+    shell_dirty(mut s, .Notif)
+}
+
+priv fn toggle_awake(mut s: Shell, mut worker: HwWorker) needs { WlSys } {
+    if s.inhibitor != 0 {
+        drop_inhibitor(mut s)
+    } else {
+        if !s.model.awake && s.inhibitor_manager != 0 {
+            for h in s.hosts {
+                if h.kind == .Bar {
+                    s.inhibitor = WlSys.create_inhibitor(s.inhibitor_manager, h.surface)
+                    break
+                }
+            }
+        }
+        s.model.awake = !s.model.awake
+        if s.inhibitor == 0 {
+            hw_worker_update(mut worker, move HwChange.Inhibit(s.model.awake))
+        }
+    }
+    shell_dirty(mut s, .Bar)
+    shell_dirty(mut s, .Control)
+}
+
+priv fn list_networks(mut s: Shell, rescan: bool) {
+    if s.model.hw.wifi && !s.model.wifi_modal.scanning {
+        s.model.wifi_modal.scanning = true
+        s.requests.push(move DeviceRequest.WifiList(rescan))
+    }
+    shell_dirty(mut s, .Control)
+}
+
+priv fn connect_wifi(mut s: Shell, move ssid: str, move password: Option<str>) {
+    s.model.wifi_modal.busy_ssid = .Some(ssid.clone())
+    s.model.wifi_modal.error = .None
+    s.requests.push(move DeviceRequest.WifiConnect { ssid: move ssid, password: move password })
+    shell_dirty(mut s, .Control)
+}
+
+priv fn select_network(mut s: Shell, index: u64) needs { WlSys, GlSys, OsSys } {
+    if s.model.control_view != .Wifi || !shell_has(s, .Control)
+        || s.model.wifi_modal.busy_ssid.is_some() || !s.model.hw.wifi { return }
+    let .Some(net) = s.model.wifi_modal.networks.get_cloned(index) else { return }
+    if wifi_net_is_secured(net) {
+        if s.model.wifi_modal.prompt_ssid is .Some(ssid) && ssid == net.ssid {
+            return osk_open_auto(mut s)
+        }
+        if s.model.wifi_modal.saved_ssids.contains(net.ssid) {
+            cancel_password(mut s)
+            s.model.wifi_modal.busy_ssid = .Some(net.ssid.clone())
+            s.model.wifi_modal.error = .None
+            s.requests.push(move DeviceRequest.WifiSaved(net.ssid.clone()))
+            return shell_dirty(mut s,.Control)
+        }
+        osk_release_contacts(mut s)
+        s.model.wifi_modal.begin_password(net.ssid)
+        osk_open_auto(mut s)
+        shell_dirty(mut s, .Control)
+    } else {
+        cancel_password(mut s)
+        connect_wifi(mut s, net.ssid.clone(), move .None)
+    }
+}
+
+priv fn toggle_device(mut s: Shell, index: u64) {
+    if s.model.bt_modal.busy_mac.is_some() || !s.model.hw.bluetooth { return }
+    let .Some(d) = s.model.bt_modal.devices.get_cloned(index) else { return }
+    s.model.bt_modal.busy_mac = .Some(d.mac.clone())
+    s.model.bt_modal.error = .None
+    if d.connected {
+        s.requests.push(move DeviceRequest.BtDisconnect(d.mac.clone()))
+    } else {
+        stop_bt_scan(mut s)
+        s.requests.push(move DeviceRequest.BtConnect { mac: d.mac.clone(), paired: d.paired && d.trusted })
+    }
+    shell_dirty(mut s, .Control)
+}
+
+priv fn osk_special_code(key: OskKey) -> Option<u32> {
+    match key {
+        .Ctrl => .Some(KEY_LEFTCTRL), .Alt => .Some(KEY_LEFTALT), .Home => .Some(KEY_HOME),
+        .End => .Some(KEY_END), .Delete => .Some(KEY_DELETE),
+        .Backspace => .Some(KEY_BACKSPACE), .Enter => .Some(KEY_ENTER), .Space => .Some(KEY_SPACE),
+        .Tab => .Some(KEY_TAB), .Esc => .Some(KEY_ESC), .ArrowLeft => .Some(KEY_LEFT),
+        .ArrowRight => .Some(KEY_RIGHT), .ArrowUp => .Some(KEY_UP), .ArrowDown => .Some(KEY_DOWN),
+        _ => .None,
+    }
+}
+
+priv fn osk_key(mut s: Shell, mut worker: HwWorker, original: OskKey, held: u32 = 0)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, OsSys, WlSys, GlSys } {
+    if s.locked || !s.model.osk.visible { return }
+    let key = original
+    match key {
+        .Hide => return osk_close(mut s),
+        .Ctrl | .Alt => {
+            s.model.osk.sticky = s.model.osk.sticky ^ osk_modifier(key)
+            return shell_dirty(mut s,.Osk)
+        },
+        .Shift => {
+            osk_tap_shift(mut s.model.osk, OsSys.monotonic_ms())
+            return shell_dirty(mut s, .Osk)
+        },
+        .Layer(layer) => {
+            osk_set_layer(mut s.model.osk, layer)
+            return shell_dirty(mut s, .Osk)
+        },
+        _ => (),
+    }
+    if key == .Esc && shell_has(s,.Settings) { return close_panel(mut s) }
+    if key == .Esc && shell_has(s,.Control) && !password_focused(s) {
+        if s.model.control.confirm != 0 { return shell_action(mut s,mut worker,.CancelPower) }
+        return control_close(mut s)
+    }
+    let mods = held | osk_mods(s.model.osk)
+    if key is .Char(c) && c >= 97 && c <= 122 && (mods & MOD_SHIFT) != 0 { key = .Char(c-32) }
+    let launcher = shell_has(s, .Launcher) || s.model.home.search_open
+    let password = password_focused(s)
+    let replying = s.model.notes.reply_id != 0
+    if launcher || password || replying {
+        let typed: u32 = match key {
+            .Char(ch) => ch,
+            .Space => 32,
+            .Backspace => 0,
+            .Enter => {
+                if replying { return reply_send(mut s) }
+                if password {
+                    shell_action(mut s, mut worker, .WifiSubmitPassword)
+                } else if s.model.home.search_open {
+                    shell_search_enter(mut s,mut worker)
+                } else {
+                    let results = catalog_matches(s.model.catalog, s.model.search)
+                    if results.get_cloned(s.model.page * APPS_PER_PAGE) is .Some(index) {
+                        shell_action(mut s, mut worker, .Launch(index))
+                    }
+                }
+                return
+            },
+            .Esc => {
+                if replying { return reply_finish(mut s) }
+                if password { shell_action(mut s, mut worker, .WifiCancelPassword) }
+                else if s.model.home.search_open { shell_home_close(mut s) }
+                else { close_panel(mut s) }
+                return
+            },
+            _ => return,
+        }
+        if replying {
+            reply_type(mut s,typed)
+        } else if password {
+            if typed == 0 { s.model.wifi_modal.pop_password_char() }
+            else { s.model.wifi_modal.push_password_char(typed) }
+            shell_dirty(mut s, .Control)
+        } else {
+            if typed == 0 { pop_last_char(mut s.model.search) }
+            else if s.model.search.len() < 64 { std.text.push_scalar(mut s.model.search, typed) }
+            s.model.page = 0
+            shell_dirty(mut s, .Launcher)
+            if s.model.home.search_open { shell_dirty(mut s,.Home) }
+        }
+        if typed != 0 && osk_consume_oneshot(mut s.model.osk) { shell_dirty(mut s, .Osk) }
+        return
+    }
+    if key is .Char(ch) {
+        let _ = vkbd_emit_char(mut s.vk,ch,s.vk_manager,s.seat,mods)
+        if osk_consume_oneshot(mut s.model.osk) { shell_dirty(mut s, .Osk) }
+    } else if osk_special_code(key) is .Some(code) {
+        let _ = vkbd_emit_special(mut s.vk,code,s.vk_manager,s.seat,mods)
+        if osk_consume_oneshot(mut s.model.osk) { shell_dirty(mut s,.Osk) }
+    }
+    let _ = WlSys.flush(s.display)
+}
+
+priv fn settings_select(mut s: Shell, page: SettingsPage, list: bool) {
+    s.model.settings.page = page
+    s.model.settings.narrow_list = list
+    s.model.settings.scroll_y = 0.0
+    s.model.settings.revision += 1
+    settings_bounds(mut s.model)
+    s.power_poll_at = 0
+    for contact in mut s.input.contacts { if contact.kind == .Settings { contact.cancelled = true; contact.hit = .None } }
+    for h in mut s.hosts {
+        if h.kind == .Settings { h.hits.clear(); h.dirty = true }
+    }
+}
+
+priv fn shell_settings(mut s: Shell, mode: IpcMode, path: str)
+    needs { std.sys.Env, std.sys.Fs, OsSys, WlSys, GlSys } {
+    if s.locked || s.quit || s.outputs.is_empty() { return }
+    let was_open = shell_has(s,.Settings)
+    panel_mode(mut s,.Settings,mode)
+    if !shell_has(s,.Settings) { return }
+    let now = OsSys.monotonic_ms()
+    if !was_open { s.model.settings.reveal = home_ease(0.0,1.0,now,140) }
+    if s.model.launch.active && s.model.launch.app_id == "org.omarchy.settings" {
+        launch_begin_dismiss(mut s.model.launch,now)
+        shell_dirty(mut s,launch_surface(s.model.launch))
+    }
+    let page = settings_page(path,s.model.settings.page)
+    let list = path.trim().is_empty() && (!was_open || s.model.settings.narrow_list)
+    settings_refresh(mut s.model.settings)
+    settings_select(mut s,page,list)
+    s.refresh_hardware = true
+}
+
+priv fn shell_percentage(mut s: Shell) needs { std.sys.Env, std.sys.Fs, OsSys } {
+    s.model.battery_percentage = !s.model.battery_percentage
+    let _ = persist_battery_percentage(s.model.battery_percentage)
+    for kind in [SurfaceKind.Bar,.Lock,.Control,.Settings] { shell_dirty(mut s,kind) }
+}
+
+priv fn shell_set_bar(mut s: Shell, mode: BarBackgroundMode) needs { std.sys.Env, std.sys.Fs, OsSys, WlSys, GlSys } {
+    let before = shell_layout(s)
+    s.model.theme.bar_background_mode = mode
+    let _ = persist_bar_background(mode)
+    shell_restyle(mut s,before,true)
+    shell_dirty(mut s,.Settings)
+}
+
+priv fn shell_action(mut s: Shell, mut worker: HwWorker, action: UiAction)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, OsSys, WlSys, GlSys } {
+    if s.quit { return }
+    if s.locked {
+        if !s.model.require_pin || s.model.pin.busy || s.unlock_pending { return }
+        match action {
+            .LockPinDigit(digit) => pin_digit(mut s.model.pin,digit),
+            .LockPinBackspace => pin_backspace(mut s.model.pin),
+            _ => return,
+        }
+        shell_dirty(mut s,.Lock)
+        return
+    }
+    match action {
+        .SettingsSection(page) => settings_select(mut s,page,false),
+        .SettingsBack => { let page = s.model.settings.page; settings_select(mut s,page,true) },
+        .SettingsNextBg => shell_home_double_tap(mut s),
+        .SettingsOpenWifi | .SettingsOpenBt => {
+            close_panel(mut s)
+            control_route(mut s,if action == .SettingsOpenWifi { "network" } else { "bluetooth" },.Open)
+        },
+        .SettingsTheme(index) => {
+            let slug = s.model.settings.themes.get_cloned(index) ?? return
+            s.model.settings.current_theme = slug.clone()
+            s.model.settings.revision += 1
+            shell_spawn(mut s,move ["omarchy-theme-set",move slug])
+            shell_dirty(mut s,.Settings)
+        },
+        .SetBarBackground(mode) => shell_set_bar(mut s,mode),
+        .ToggleBatteryPercentage => shell_percentage(mut s),
+        .Close => if shell_has(s,.Notif) { center_close(mut s) } else if shell_has(s,.Control) { control_close(mut s) } else { close_panel(mut s) },
+        .Toggle(.Settings) => shell_settings(mut s,.Toggle,""),
+        .Toggle(kind) => panel_mode(mut s, kind, .Toggle),
+        .Lock => shell_lock(mut s),
+        .LockPinDigit(_) | .LockPinBackspace => (),
+        .Launch(index) => shell_launch(mut s,index,.None),
+        .DesktopAction { index, action: i } => shell_launch(mut s,index,.Some(i)),
+        .LaunchCancel => shell_cancel_launch(mut s,OsSys.monotonic_ms()),
+        .TodayCalPrev | .TodayCalNext | .TodayCalReset | .TodayRefresh => {
+            if !on_today(s.model.home) { return }
+            if action == .TodayRefresh { s.today.refresh = true }
+            else { today_calendar_action(mut s.model.today,action); today_bounds(mut s.model) }
+            shell_dirty(mut s,.Home)
+        },
+        .CloseHomeOverlay => shell_home_close(mut s),
+        .ClearSearch => { s.model.search = ""; shell_dirty(mut s,.Home) },
+        .Pin(index) => shell_toggle_pin(mut s,index),
+        .MenuPage(delta) => {
+            let page = s.model.home.menu_page.to_i64() + delta.to_i64()
+            s.model.home.menu_page = std.num.max(0i64,page).to_u64()
+            shell_dirty(mut s,.Home)
+        },
+        .SetMode(mode) => {
+            shell_home_close(mut s)
+            s.model.window_mode = window_mode_set_in(mode,s.toggles_dir,!s.opts.self_test)
+            shell_dirty(mut s,.Control)
+        },
+        .System(command) => {
+            shell_home_close(mut s)
+            match command {
+                .Lock => shell_lock(mut s),
+                .Overview => {
+                    if shell_has(s,.Control) { control_close(mut s) }
+                    shell_home_effect(mut s,.LabwcOverview)
+                },
+                .Control => panel_mode(mut s,.Control,.Open),
+                .Notifications => panel_mode(mut s,.Notif,.Open),
+                .Keyboard => osk_mode(mut s,.Open),
+                .Wallpaper => shell_home_double_tap(mut s),
+                .BarStyle => { let next = bar_bg_cycle(s.model.theme.bar_background_mode); shell_set_bar(mut s,next) },
+            }
+        },
+        .Power(code) => {
+            if !shell_has(s,.Control) || code == 0 || code > POWER_LOGOUT { return }
+            s.model.control.confirm = code
+            control_clear_hits(mut s)
+        },
+        .CancelPower => {
+            s.model.control.confirm = 0
+            control_clear_hits(mut s)
+        },
+        .ConfirmPower(code) => {
+            if !shell_has(s,.Control) || s.model.control.confirm != code || s.model.control.reveal.target != 1.0 { return }
+            let command = match code {
+                POWER_SUSPEND => "suspend", POWER_REBOOT => "reboot",
+                POWER_POWEROFF => "poweroff", POWER_LOGOUT => "logout", _ => return,
+            }
+            control_close(mut s)
+            hw_worker_update(mut worker,move HwChange.Power(move command))
+        },
+        .PowerMenuRoot => shell_search(mut s,.Open),
+        .Keyboard => {
+            control_close(mut s)
+            osk_mode(mut s,.Toggle)
+        },
+        .MicMute | .RotationLock | .NightLight | .Media | .CycleProfile | .Profile(_) | .AutoBrightness
+        | .TextSize(_) | .SetSink(_) | .SetSource(_) => control_change(mut s,mut worker,action),
+        .OpenAudio => control_route(mut s,"audio",.Open),
+        .OpenMonitor => control_route(mut s,"monitor",.Open),
+        .OpenPower => control_route(mut s,"power",.Open),
+        .Dnd => shell_dnd(mut s),
+        .Awake => toggle_awake(mut s, mut worker),
+        .Wifi | .Bluetooth | .Mute => {
+            if action == .Wifi {
+                s.model.hw.wifi = !s.model.hw.wifi
+                s.model.hw.ssid = ""
+                s.model.hw.signal = 0
+                hw_worker_update(mut worker, move HwChange.Wifi(s.model.hw.wifi))
+                if !s.model.hw.wifi {
+                    cancel_password(mut s)
+                    s.model.wifi_modal.networks.clear()
+                } else if s.model.control_view == .Wifi { list_networks(mut s, true) }
+            } else if action == .Bluetooth {
+                let on = !s.model.hw.bluetooth
+                s.model.hw.bluetooth = on
+                stop_bt_scan(mut s)
+                s.model.bt_modal.power = .Some(on)
+                s.model.bt_modal.loading = on
+                s.model.bt_modal.error = .None
+                s.requests.push(move DeviceRequest.BtPower(on))
+            } else {
+                s.model.hw.muted = !s.model.hw.muted
+                hw_worker_update(mut worker, move HwChange.Mute)
+            }
+            shell_dirty(mut s, .Bar)
+            shell_dirty(mut s, .Control)
+            shell_dirty(mut s,.Settings)
+        },
+        .Dismiss(id) => {
+            if s.model.notes.reply_id == id { reply_finish(mut s) }
+            if s.model.notes.toast == id { toast_dismiss(mut s.model.notes,OsSys.monotonic_ms()) }
+            else { notif_remove(mut s.model,id,DBUS_NOTIF_CLOSED_DISMISSED) }
+            notif_dirty(mut s)
+        },
+        .Card(id) => notif_action(mut s,id,"default"),
+        .Expand(id) => {
+            let app = notif_app(s.model.notes,id)
+            notif_expand(mut s.model.notes,app,OsSys.monotonic_ms())
+            shell_dirty(mut s,.Notif)
+        },
+        .CopyCode(id) => {
+            for n in s.model.notes.items {
+                if n.id == id && n.otp_code is .Some(code) {
+                    hw_worker_update(mut worker,move HwChange.CopyClipboard(code.clone()))
+                }
+            }
+        },
+        .NotifyAction { id,index } => {
+            let key = ""
+            for n in s.model.notes.items {
+                if n.id == id && index < n.actions.len() { key = n.actions[index].key.clone() }
+            }
+            if !key.is_empty() { notif_action(mut s,id,key) }
+        },
+        .ReplyFocus(id) => reply_focus(mut s,id),
+        .ReplySend(id) => if s.model.notes.reply_id == id { reply_send(mut s) },
+        .Clear => notif_clear(mut s),
+        .Page(delta) => {
+            if shell_panel(s) is .Some(kind) {
+                model_turn_page(mut s.model, kind, delta)
+                shell_dirty(mut s, kind)
+            }
+        },
+        .Brightness | .Volume | .MicVolume => {},
+        .ToggleOsk => osk_mode(mut s, .Toggle),
+        .FocusSearch => {
+            if s.model.home.search_open {
+                s.model.home.search_field_focused = true
+                osk_open_auto(mut s)
+                shell_dirty(mut s,.Home)
+            } else if shell_has(s, .Launcher) { osk_open_auto(mut s) }
+        },
+        .WifiFocusPassword => {
+            if password_focused(s) { osk_open_auto(mut s) }
+        },
+        .OskKey(key) => osk_key(mut s, mut worker, key),
+        .ControlBack => {
+            stop_bt_scan(mut s)
+            cancel_password(mut s)
+            s.model.control_view = .Main
+            control_slide(mut s.model,"",OsSys.monotonic_ms())
+            control_clear_hits(mut s)
+            shell_dirty(mut s, .Control)
+        },
+        .OpenWifiModal => {
+            control_slide(mut s.model,"network",OsSys.monotonic_ms())
+            control_clear_hits(mut s)
+            s.model.control_view = .Wifi
+            s.model.wifi_modal.error = .None
+            list_networks(mut s, false)
+        },
+        .WifiRescan => {
+            s.model.wifi_modal.error = .None
+            list_networks(mut s, true)
+        },
+        .WifiSelect(index) => select_network(mut s, index),
+        .WifiDisconnect(index) => {
+            if s.model.control_view != .Wifi || !s.model.hw.wifi || s.model.wifi_modal.busy_ssid.is_some() { return }
+            let .Some(net) = s.model.wifi_modal.networks.get_cloned(index) else { return }
+            cancel_password(mut s)
+            s.model.wifi_modal.busy_ssid = .Some(net.ssid.clone())
+            s.model.wifi_modal.error = .None
+            s.requests.push(move DeviceRequest.WifiDisconnect(net.ssid.clone()))
+            shell_dirty(mut s, .Control)
+        },
+        .WifiToggleShowPassword => {
+            if !password_focused(s) { return }
+            s.model.wifi_modal.toggle_show_password()
+            shell_dirty(mut s, .Control)
+        },
+        .WifiSubmitPassword => {
+            if !password_focused(s) || s.model.wifi_modal.busy_ssid.is_some() { return }
+            if s.model.wifi_modal.take_password() is .Some((ssid, password)) {
+                osk_close_auto(mut s)
+                connect_wifi(mut s, move ssid, move Option.Some(move password))
+            }
+        },
+        .WifiCancelPassword => {
+            cancel_password(mut s)
+            shell_dirty(mut s, .Control)
+        },
+        .OpenBtModal => {
+            control_slide(mut s.model,"bluetooth",OsSys.monotonic_ms())
+            control_clear_hits(mut s)
+            cancel_password(mut s)
+            s.model.control_view = .Bluetooth
+            s.model.bt_modal.loading = s.model.hw.bluetooth
+            s.model.bt_modal.error = .None
+            if s.model.hw.bluetooth { s.requests.push(move DeviceRequest.BtRefresh) }
+            shell_dirty(mut s, .Control)
+        },
+        .BtToggleScan => {
+            s.model.bt_modal.error = .None
+            if s.model.bt_modal.scanning {
+                stop_bt_scan(mut s)
+            } else if s.model.hw.bluetooth {
+                s.model.bt_modal.scanning = true
+                s.requests.push(move DeviceRequest.BtScan(true))
+            }
+            shell_dirty(mut s, .Control)
+        },
+        .BtToggleDevice(index) => toggle_device(mut s, index),
+    }
+}
+
+priv fn power_poll_active(s: Shell) -> bool {
+    !s.locked && !s.quit && (shell_has(s,.Control) || (shell_has(s,.Settings) && s.model.settings.page == .Power
+        && !settings_list(s.model,settings_card(s.model,s.model.home.w,s.model.home.h))) || (today_active(s)
+        && (s.model.today.ids.contains("omarchy.power") || s.model.today.ids.contains("omarchy.monitor"))))
+}
+
+priv fn power_poll_soon(mut s: Shell, now: u64) {
+    if power_poll_active(s) && (s.power_poll_at == 0 || s.power_poll_at > now+400) {
+        s.power_poll_at = now+400
+    }
+}
+
+priv fn power_poll_tick(mut s: Shell, mut worker: HwWorker, now: u64) {
+    if s.quit { s.power_followup_at = 0 }
+    let followup = s.power_followup_at != 0 && now >= s.power_followup_at
+    if followup { s.power_followup_at = 0 }
+    let active = power_poll_active(s)
+    let poll = active && now >= s.power_poll_at
+    if !active { s.power_poll_at = 0 }
+    else if poll { s.power_poll_at = now+1500 }
+    if poll || followup { hw_worker_update(mut worker,move HwChange.PowerSample) }
+}
+
+priv fn shell_slider(mut s: Shell, mut worker: HwWorker, hit: Hit, x: f32) needs { OsSys } {
+    if s.locked || s.quit || hit.bounds.w <= 0.0 { return }
+    if !(hit.action is .Brightness | .Volume | .MicVolume) { return }
+    let ratio = std.num.clamp((x-hit.bounds.x-16.0)/std.f32.max(1.0,hit.bounds.w-32.0),0.0,1.0)
+    let value = std.f32.round(ratio * 100.0).to_u8()
+    if hit.action == .Brightness {
+        let bright = clamp_brightness(value)
+        if s.model.hw.brightness == bright { return }
+        s.model.hw.brightness = bright
+        hw_worker_update(mut worker, move HwChange.Brightness(s.model.hw.brightness))
+        power_poll_soon(mut s,OsSys.monotonic_ms())
+    } else if hit.action == .MicVolume && s.model.hw.mic_volume != value {
+        s.model.hw.mic_volume = value
+        hw_worker_update(mut worker,move HwChange.MicVolume(value))
+    } else if hit.action == .Volume && s.model.hw.volume != value {
+        s.model.hw.volume = value
+        hw_worker_update(mut worker, move HwChange.Volume(value))
+        shell_dirty(mut s, .Bar)
+    } else {
+        return
+    }
+    shell_dirty(mut s, .Control)
+    shell_dirty(mut s,.Settings)
+}
+
+priv fn shell_gesture_surface_at(s: Shell, id: u64, x: f32, y: f32) -> GestureSurface {
+    for h in s.hosts {
+        if h.id != id { continue }
+        let (w, height) = h.configured ?? (0, 0)
+        if output_for(s.outputs, h.output) is .Some(o) {
+            let (full_w, full_h) = output_logical(o)
+            if w == 0 { w = full_w }
+            if height == 0 { height = full_h }
+        }
+        return match h.kind {
+            .Bar => if !s.bottom { .Other } else { .Bar { width: w.to_f32(), bottom: s.bottom } },
+            .Dock => .Dock,
+            .Lock => if s.model.require_pin || s.model.lock_drag.slide.active { .Other } else { .Lock(height.to_f32()) },
+            .Osk => .Osk,
+            .Control => .Other,
+            _ => .Other,
+        }
+    }
+    .Other
+}
+
+priv fn shell_swipe(mut s: Shell, outcome: GestureOutcome) needs { std.sys.Fs, OsSys, WlSys, GlSys } {
+    match outcome {
+        .None => (),
+        .OpenNotif => panel_mode(mut s, .Notif, .Open),
+        .OpenControl => panel_mode(mut s, .Control, .Open),
+        .OpenLauncher => panel_mode(mut s, .Launcher, .Open),
+        .ClosePanel => close_panel(mut s),
+        .CloseOsk => osk_close(mut s),
+        .LockDrag { offset, progress, ready } => {
+            if !s.locked || s.model.require_pin { return }
+            lock_drag_update(mut s.model.lock_drag, offset, progress, ready)
+            shell_dirty(mut s, .Lock)
+        },
+        .LockUnlock { height,vel_y } => {
+            if !s.locked || s.model.require_pin { return }
+            lock_slide(mut s.model.lock_drag,height,vel_y,OsSys.monotonic_ms())
+            shell_dirty(mut s,.Lock)
+        },
+        .LockSpringBack(_) | .LockCancel => {
+            if !s.locked || s.model.require_pin { return }
+            let v = if outcome is .LockSpringBack(vel_y) { vel_y } else { 0.0f32 }
+            lock_drag_start_spring_back(mut s.model.lock_drag, OsSys.monotonic_ms(),v)
+            shell_dirty(mut s, .Lock)
+        },
+    }
+}
+
+// Snapshot modifiers per contact so either thumb can lift first.
+priv fn osk_contacts(mut s: Shell) {
+    let mods = 0u32
+    let typing = false
+    for p in s.input.contacts {
+        if p.kind == .Osk && p.hit is .Some(hit) && hit.action is .OskKey(key) {
+            mods = mods | osk_modifier(key)
+            if osk_modifier(key) == 0 { typing = true }
+        }
+    }
+    s.model.osk.held = mods
+    for p in mut s.input.contacts {
+        if p.kind != .Osk { continue }
+        if p.hit is .Some(hit) && hit.action is .OskKey(key) {
+            if osk_modifier(key) == 0 {
+                p.modifiers = p.modifiers | mods
+                // A second contact can arrive before the shifted layout is presented.
+                if key is .Char(ch) && ((ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122)) {
+                    let lower = ch | 32
+                    let upper = ((p.modifiers | osk_mods(s.model.osk)) & MOD_SHIFT) != 0
+                    p.hit = .Some(Hit { bounds: hit.bounds, action: .OskKey(.Char(if upper { lower-32 } else { lower })) })
+                }
+            }
+            else if typing { p.chord = true }
+        }
+    }
+}
+
+priv fn settle_backspace(mut s: Shell) {
+    for c in s.input.contacts {
+        if c.hit is .Some(hit) && hit.action == .OskKey(.Backspace) && rect_contains(hit.bounds, c.x, c.y) { return }
+    }
+    osk_release_backspace(mut s.model.osk)
+}
+
+priv fn cancel_contacts(mut s: Shell, touch: bool) needs { OsSys } {
+    for p in s.input.contacts {
+        if p.finger.is_some() != touch { continue }
+        if p.drag == .Control { control_snap(mut s.model.control,p.kind != .Bar,0.0,OsSys.monotonic_ms()) }
+        if p.drag == .Pull { center_snap(mut s.model.notes.center,p.kind != .Bar,0.0,OsSys.monotonic_ms()) }
+        if p.drag == .Swipe {
+            s.model.notes.center.swipe = CardSwipe {}
+            s.model.notes.swipe = CardSwipe {}
+        }
+    }
+    notif_dirty(mut s)
+    if touch { s.input.motions.clear() }
+    let outcome = if touch { gesture_cancel_touches(mut s.gestures) }
+        else { gesture_cancel_finger(mut s.gestures, POINTER_GESTURE_FINGER) }
+    if s.locked && s.model.require_pin { shell_dirty(mut s,.Lock) }
+    if outcome is .LockCancel {
+        lock_drag_start_spring_back(mut s.model.lock_drag, OsSys.monotonic_ms())
+        shell_dirty(mut s, .Lock)
+    }
+    if (s.input.contacts.any { c => c.kind == .Home && c.finger.is_some() == touch }) {
+        home_cancel_input(mut s.model.home,mut s.model.today)
+        shell_dirty(mut s,.Home)
+    }
+    s.input.contacts.retain { p => p.finger.is_some() != touch }
+    osk_contacts(mut s)
+    shell_dirty(mut s,.Control)
+    settle_backspace(mut s)
+    flush_picker_lists(mut s)
+    shell_dirty(mut s, .Bar)
+    shell_dirty(mut s, .Dock)
+    shell_dirty(mut s, .Launcher)
+    shell_dirty(mut s, .Osk)
+}
+
+priv fn shell_devices(mut s: Shell, caps: u32) needs { WlSys, OsSys } {
+    if s.seat == 0 { return }
+    if (caps & WL_SEAT_CAP_POINTER) != 0 {
+        if s.pointer == 0 { s.pointer = WlSys.seat_get_pointer(s.seat) }
+    } else if s.pointer != 0 {
+        WlSys.pointer_release(s.pointer)
+        s.pointer = 0
+        s.input.cursor = .None
+        cancel_contacts(mut s, false)
+    }
+    if (caps & WL_SEAT_CAP_TOUCH) != 0 {
+        if s.touch == 0 { s.touch = WlSys.seat_get_touch(s.seat) }
+    } else if s.touch != 0 {
+        WlSys.touch_release(s.touch)
+        s.touch = 0
+        cancel_contacts(mut s, true)
+    }
+    if (caps & WL_SEAT_CAP_KEYBOARD) != 0 {
+        if s.keyboard == 0 { s.keyboard = WlSys.seat_get_keyboard(s.seat) }
+    } else if s.keyboard != 0 {
+        WlSys.keyboard_release(s.keyboard)
+        s.keyboard = 0
+        s.input.repeat_rate = 0
+        s.input.focus = 0
+        s.input.shift = 0
+        s.input.mods = 0
+        s.input.repeat_at = .None
+    }
+}
+
+priv fn surface_id(s: Shell, surface: u64) -> u64 {
+    for h in s.hosts {
+        if h.surface == surface && (h.kind == .Lock) == s.locked { return h.id }
+        if !s.locked && h.scrim.handle != 0 && h.scrim.surface == surface { return h.scrim.id }
+    }
+    0
+}
+
+// The last painted matching target wins, including on overlapping controls.
+priv fn top_hit(hits: Vec<Hit>, x: f32, y: f32) -> Option<Hit> {
+    let i = hits.len()
+    while i > 0 {
+        i -= 1
+        if rect_contains(hits[i].bounds, x, y) { return .Some(hits[i]) }
+    }
+    .None
+}
+
+priv fn shell_press(mut s: Shell, mut worker: HwWorker, host: u64, finger: Option<i32>, x: f32, y: f32, stamp: u64 = 0)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, OsSys, WlSys, GlSys } {
+    for i in 0..s.hosts.len() {
+        let outside = s.hosts[i].scrim.handle != 0 && s.hosts[i].scrim.id == host
+        if s.hosts[i].id != host && !outside { continue }
+        let kind = s.hosts[i].kind
+        if (kind == .Lock) != s.locked { return }
+        let hit = top_hit(s.hosts[i].hits, x, y)
+        if outside {
+            hit = .Some(Hit { bounds: rect(0.0,0.0,s.model.home.w,s.model.home.h), action:.Close })
+        } else if kind == .Settings {
+            let area = control_canvas(s.hosts[i],s.model)
+            if !rect_contains(settings_card(s.model,area.w,area.h),x,y) { hit = .Some(Hit { bounds:area,action:.Close }) }
+        } else if kind == .Control {
+            let area = control_canvas(s.hosts[i],s.model)
+            let card = control_layout(s.model,area.w,area.h).card
+            if !rect_contains(card,x,y) { hit = .Some(Hit { bounds:area,action:.Close }) }
+        }
+        if kind == .Home {
+            if (s.input.contacts.any { c => c.kind == .Home }) { return }
+            if !s.model.launch.active && !home_keyboard(s.model.home) {
+                if on_today(s.model.home) {
+                    agents_stop(mut s.model.today)
+                    s.model.home.vertical.active = false
+                    s.model.home.scroll_y = std.num.clamp(s.model.home.scroll_y,0.0,s.model.home.max_scroll)
+                }
+                home_down(mut s.model.home,hit,x,y,OsSys.monotonic_ms())
+                shell_dirty(mut s,.Home)
+            }
+        }
+        s.input.contacts.retain { p => p.finger != finger }
+        let card = 0u64
+        if !outside && (kind is .Notif | .Toast) {
+            for area in s.hosts[i].hits {
+                if area.action is .Card(id) && rect_contains(area.bounds,x,y) { card = id }
+            }
+        }
+        let backspace_sent = hit is .Some(b) && b.action == .OskKey(.Backspace)
+        let origin = if kind == .Settings { s.model.settings.scroll_y } else { 0.0f32 }
+        s.input.contacts.push(Press { finger, host, kind, origin, hit, x, y, stamp, start_x: x, start_y: y,card,backspace_sent })
+        if kind == .Osk { osk_contacts(mut s) }
+        if hit is .Some(target) { shell_slider(mut s, mut worker, target, x) }
+        shell_dirty(mut s,kind)
+        settle_backspace(mut s)
+        if hit is .Some(target) && target.action == .OskKey(.Backspace) {
+            osk_key(mut s, mut worker, .Backspace)
+            osk_hold_backspace(mut s.model.osk, OsSys.monotonic_ms())
+        }
+        return
+    }
+}
+
+priv fn settings_scroll(mut s: Shell, id: u64, x: f32, y: f32, offset: f32) {
+    for h in mut s.hosts {
+        if h.id != id || h.kind != .Settings { continue }
+        let area = control_canvas(h,s.model)
+        if !rect_contains(settings_pane(settings_card(s.model,area.w,area.h)),x,y) { return }
+        let next = std.num.clamp(offset,0.0,s.model.settings.max_scroll)
+        if next == s.model.settings.scroll_y { return }
+        s.model.settings.scroll_y = next
+        h.hits.clear()
+        h.dirty = true
+    }
+}
+
+priv fn shell_motion(mut s: Shell, mut worker: HwWorker, finger: Option<i32>, x: f32, y: f32, stamp: u64 = 0) needs { WlSys, OsSys, GlSys, std.sys.Fs } {
+    let hit: Option<Hit> = .None
+    let home = false
+    for i in 0..s.input.contacts.len() {
+        let p = s.input.contacts[i]
+        if p.finger != finger { continue }
+        let dx = x-p.start_x
+        let dy = y-p.start_y
+        if p.kind == .Osk {
+            for h in s.hosts {
+                if h.id == p.host {
+                    p.hit = top_hit(h.hits,x,y)
+                    if p.hit is .Some(k) && k.action != .OskKey(.Backspace) { p.backspace_sent = false }
+                }
+            }
+            shell_dirty(mut s,.Osk)
+        } else if !p.cancelled && dx*dx+dy*dy > TAP_SLOP*TAP_SLOP {
+            p.cancelled = true
+            if p.kind != .Bar || p.hit.is_some() { shell_dirty(mut s,p.kind) }
+        }
+        if p.kind == .Settings && std.f32.abs(dy) > 6.0
+            && !(p.hit is .Some(k) && (k.action is .Brightness | .Volume | .MicVolume | .Close)) {
+            p.cancelled = true
+            settings_scroll(mut s,p.host,p.start_x,p.start_y,p.origin-dy)
+        }
+        note_motion(mut s,mut p,x,y,stamp)
+        p.x = x
+        p.y = y
+        hit = p.hit
+        home = p.kind == .Home
+        for contact in mut s.input.contacts {
+            if contact.finger == finger { contact = p }
+        }
+        if p.kind == .Osk { osk_contacts(mut s) }
+        break
+    }
+    if s.locked && hit.is_some() { shell_dirty(mut s,.Lock) }
+    if home && s.model.home.gesture != .Idle { shell_home_move(mut s,x,y,OsSys.monotonic_ms()) }
+    if hit is .Some(target) { shell_slider(mut s, mut worker, target, x) }
+    settle_backspace(mut s)
+}
+
+priv fn shell_release(mut s: Shell, mut worker: HwWorker, finger: Option<i32>, consumed: bool, stamp: u64 = 0)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, OsSys, WlSys, GlSys } {
+    for i in 0..s.input.contacts.len() {
+        if s.input.contacts[i].finger != finger { continue }
+        let .Some(p) = s.input.contacts.try_remove(i) else { return }
+        settle_backspace(mut s)
+        if p.kind != .Bar || p.drag == .Idle { shell_dirty(mut s,p.kind) }
+        if p.kind == .Osk {
+            osk_contacts(mut s)
+            if !consumed && p.hit is .Some(k) && k.action is .OskKey(key) {
+                if osk_modifier(key) != 0 && p.chord { return }
+                if key != .Backspace || !p.backspace_sent { osk_key(mut s,mut worker,key,p.modifiers) }
+            }
+            return
+        }
+        if p.kind == .Home && shell_home_up(mut s,p,OsSys.monotonic_ms()) { return }
+        if note_lift(mut s,p,stamp) || consumed || p.cancelled {
+            flush_picker_lists(mut s)
+            return
+        }
+        if p.kind == .Bar && p.hit.is_none() && shell_panel(s).is_some() {
+            close_panel(mut s)
+        } else if p.hit is .Some(hit) && hit.action != .OskKey(.Backspace) && rect_contains(hit.bounds, p.x, p.y) {
+            shell_action(mut s, mut worker, hit.action)
+        }
+        flush_picker_lists(mut s)
+        return
+    }
+}
+
+priv fn evdev_row(offset: u32, shift: bool, normal: str, upper: str) -> Option<u8> {
+    if shift { .Some(upper.byte(offset.to_u64())) } else { .Some(normal.byte(offset.to_u64())) }
+}
+
+pub fn evdev_printable(key: u32, shift: bool) -> Option<u8> {
+    if key >= 2 && key <= 13 {
+        evdev_row(key - 2, shift, "1234567890-=", "!@#$%^&*()_+")
+    } else if key >= 16 && key <= 27 {
+        evdev_row(key - 16, shift, "qwertyuiop[]", "QWERTYUIOP{}")
+    } else if key >= 30 && key <= 41 {
+        evdev_row(key - 30, shift, "asdfghjkl\x3b'\x60", "ASDFGHJKL:\"~")
+    } else if key >= 43 && key <= 53 {
+        evdev_row(key - 43, shift, "\\zxcvbnm,./", "|ZXCVBNM<>?")
+    } else if key == 57 {
+        .Some(' ')
+    } else {
+        .None
+    }
+}
+
+priv fn keyboard_char(input: ShellInput, key: u32, translated: u64) -> Option<u32> {
+    if (input.mods & 12) != 0 { return .None }
+    // A nonzero tag represents the XKB snapshot (codepoint + 1). A dead
+    // key in an active layout must never produce a US fallback character.
+    if translated == 1 { return .None }
+    if translated > 1 { return .Some((translated - 1).to_u32()) }
+    let plain = evdev_printable(key, false) ?? return .None
+    let caps = (input.mods & 2) != 0 && plain >= 'a' && plain <= 'z'
+    let shifted = (input.mods & 1) != 0 || input.shift != 0
+    let ch = evdev_printable(key, shifted != caps) ?? return .None
+    .Some(ch.to_u32())
+}
+
+priv fn keyboard_event(mut s: Shell, mut worker: HwWorker, ev: WlEvent, now: u64)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, OsSys, WlSys, GlSys } {
+    let key = ev.u0
+    let down = ev.u1 == 1 || (ev.u1 == 2 && (key == KEY_BACKSPACE || key == 111))
+    if key == s.input.repeat_key { s.input.repeat_at = .None }
+    if down && ev.i0 == 0 && s.input.repeat_rate > 0 && s.input.focus != 0 {
+        for h in s.hosts {
+            if h.id != s.input.focus { continue }
+            let field = h.kind == .Launcher || (h.kind == .Home && s.model.home.search_open) || (h.kind == .Control && password_focused(s))
+            if (s.locked && h.kind == .Lock && s.model.require_pin && (key == KEY_BACKSPACE || key == 111))
+                || (field && (key == KEY_BACKSPACE || keyboard_char(s.input, key, ev.tag).is_some()))
+                || (surface_kind_is_panel(h.kind) && (key == 104 || key == 109)) {
+                s.input.repeat_at = .Some(now + s.input.repeat_delay)
+                s.input.repeat_key = key
+                s.input.repeat_xkb = ev.tag != 0
+            }
+        }
+    }
+    shell_key(mut s, mut worker, key, down, ev.tag)
+}
+
+priv fn keyboard_repeat(mut s: Shell, mut worker: HwWorker, now: u64)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, OsSys, WlSys, GlSys } {
+    let .Some(at) = s.input.repeat_at else { return }
+    if now < at { return }
+    if (s.locked && s.input.repeat_key != KEY_BACKSPACE && s.input.repeat_key != 111) || s.input.focus == 0 || s.input.repeat_rate == 0 {
+        s.input.repeat_at = .None
+        return
+    }
+    let key = s.input.repeat_key
+    let tag = if s.input.repeat_xkb { WlSys.kb_key_utf32(key).to_u64() + 1 } else { 0u64 }
+    let step = std.num.max(1u64, 1000u64 / s.input.repeat_rate.to_u64())
+    s.input.repeat_at = .Some(now + step)
+    shell_key(mut s, mut worker, key, true, tag)
+}
+
+priv fn shell_key(mut s: Shell, mut worker: HwWorker, key: u32, down: bool, translated: u64)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, OsSys, WlSys, GlSys } {
+    if key == 42 || key == 54 {
+        let bit: u8 = if key == 42 { 1 } else { 2 }
+        if down { s.input.shift |= bit } else { s.input.shift &= ~bit }
+        return
+    }
+    if !down { return }
+    if !s.locked && key == 57 && (s.input.mods & 16) != 0 { return shell_search(mut s,.Toggle) }
+    if !s.locked && key == KEY_ESC && shell_has(s,.Settings) { return close_panel(mut s) }
+    if !s.locked && key == KEY_ESC && s.model.launch.active { return shell_cancel_launch(mut s,OsSys.monotonic_ms()) }
+    if s.input.focus == 0 { return }
+    for i in 0..s.hosts.len() {
+        if s.hosts[i].id != s.input.focus { continue }
+        let kind = s.hosts[i].kind
+        if s.locked {
+            if kind != .Lock || s.unlock_pending { return }
+            if s.model.require_pin {
+                pin_key(mut s.model.pin,key,(s.input.mods & 4) != 0)
+                shell_dirty(mut s,.Lock)
+            } else if key == KEY_ENTER || key == 57 || key == 96 {
+                let size = s.hosts[i].configured ?? (0,0)
+                lock_slide(mut s.model.lock_drag,size.1.to_f32(),0.0,OsSys.monotonic_ms())
+                shell_dirty(mut s,.Lock)
+            }
+            return
+        }
+        if kind == .Home {
+            if key == KEY_ESC { return shell_home_close(mut s) }
+            if !s.model.home.search_open { return }
+            if key == KEY_ENTER || key == 96 { return shell_search_enter(mut s,mut worker) }
+            if key == KEY_BACKSPACE { pop_last_char(mut s.model.search) }
+            else if keyboard_char(s.input,key,translated) is .Some(ch) && s.model.search.len() < 128 {
+                std.text.push_scalar(mut s.model.search,ch)
+            } else { return }
+            s.model.home.search_field_focused = true
+            return shell_dirty(mut s,.Home)
+        }
+        if s.model.notes.reply_id != 0 && (kind is .Notif | .Toast) {
+            if key == KEY_ESC { return reply_finish(mut s) }
+            if key == KEY_ENTER || key == 96 { return reply_send(mut s) }
+            if key == KEY_BACKSPACE { return reply_type(mut s,0) }
+            if keyboard_char(s.input,key,translated) is .Some(ch) { reply_type(mut s,ch) }
+            return
+        }
+        if !surface_kind_is_panel(kind) { return }
+        if kind == .Control && password_focused(s) {
+            if key == KEY_ESC { return shell_action(mut s, mut worker, .WifiCancelPassword) }
+            if key == KEY_ENTER || key == 96 { return shell_action(mut s, mut worker, .WifiSubmitPassword) }
+            if key == KEY_BACKSPACE { s.model.wifi_modal.pop_password_char() }
+            else if keyboard_char(s.input, key, translated) is .Some(ch) {
+                s.model.wifi_modal.push_password_char(ch)
+            } else { return }
+            return shell_dirty(mut s, .Control)
+        }
+        if key == 1 {
+            if kind == .Notif { return center_close(mut s) }
+            if kind == .Control {
+                if s.model.control.confirm != 0 { return shell_action(mut s,mut worker,.CancelPower) }
+                return control_close(mut s)
+            }
+            close_panel(mut s)
+        } else if key == 104 || key == 109 {
+            let delta: i32 = if key == 104 { -1 } else { 1 }
+            shell_action(mut s, mut worker, .Page(delta))
+        } else if kind == .Launcher && (key == 28 || key == 96) {
+            let matches = catalog_matches(s.model.catalog, s.model.search)
+            if matches.get_cloned(s.model.page * APPS_PER_PAGE) is .Some(index) {
+                shell_action(mut s, mut worker, .Launch(index))
+            }
+        } else if kind == .Launcher {
+            if key == 14 {
+                pop_last_char(mut s.model.search)
+            } else if keyboard_char(s.input, key, translated) is .Some(c) && s.model.search.len() < 64 {
+                std.text.push_scalar(mut s.model.search, c)
+            } else {
+                return
+            }
+            s.model.page = 0
+            shell_dirty(mut s, kind)
+        }
+        return
+    }
+}
+
+priv fn configure_host(mut s: Shell, event: WlEvent) needs { WlSys } {
+    let ev = event
+    for h in mut s.hosts {
+        if h.scrim.handle != 0 && h.scrim.id == ev.tag && ev.kind == WL_EV_LAYER_CONFIGURE && ev.handle == h.scrim.layer {
+            WlSys.layer_ack_configure(ev.handle,ev.u0)
+            h.scrim.width = if ev.u1 == 0 { s.model.home.w.to_u32() } else { ev.u1 }
+            h.scrim.height = if ev.u2 == 0 { s.model.home.h.to_u32() } else { ev.u2 }
+            h.dirty = true
+            return
+        }
+        if h.id != ev.tag { continue }
+        match h.role {
+            .Layer(proxy) => {
+                if ev.kind != WL_EV_LAYER_CONFIGURE || proxy != ev.handle { return }
+                WlSys.layer_ack_configure(proxy, ev.u0)
+            },
+            .SessionLock(proxy) => {
+                if ev.kind != WL_EV_LOCK_SURFACE_CONFIGURE || proxy != ev.handle { return }
+                WlSys.lock_surface_ack_configure(proxy, ev.u0)
+            },
+        }
+        if h.scrim.handle != 0 {
+            let (w,height,_) = panel_dimensions(h.kind,s.model)
+            if ev.u1 == 0 { ev.u1 = w }
+            if ev.u2 == 0 { ev.u2 = height }
+            if h.awaiting_configure && (ev.u1 != w || ev.u2 != height) { return }
+        } else if h.awaiting_configure {
+            let .Some(output) = output_for(s.outputs,h.output) else { return }
+            let (w,hgt) = output_logical(output)
+            if !host_size_matches_output(h.kind, (ev.u1, ev.u2), w, hgt) { return }
+        }
+        h.awaiting_configure = false
+        if overlay_passthrough(h.kind) { WlSys.surface_set_empty_input_rect(s.compositor,h.surface) }
+        h.configured = .Some((ev.u1, ev.u2))
+        h.dirty = true
+        h.waiting = false
+        return
+    }
+}
+
+priv fn flush_touch_frame(mut s: Shell, mut worker: HwWorker)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, OsSys, WlSys, GlSys } {
+    for i in 0..s.input.motions.len() {
+        let ev = s.input.motions[i]
+        let outcome = gesture_motion(mut s.gestures, ev.i0, ev.f0, ev.f1, ev.u0.to_u64())
+        shell_motion(mut s, mut worker, .Some(ev.i0), ev.f0, ev.f1,ev.u0.to_u64())
+        if !(outcome is .None | .LockDrag { .. }) {
+            shell_release(mut s, mut worker, .Some(ev.i0), true)
+        }
+        shell_swipe(mut s, outcome)
+    }
+    s.input.motions.clear()
+}
+
+priv fn dispatch_shell_event(mut s: Shell, mut worker: HwWorker, ev: WlEvent)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, OsSys, WlSys, GlSys } {
+    let kind = ev.kind
+    if kind == WL_EV_GLOBAL {
+        bind_shell_global(mut s, ev)
+        if s.model.osk.visible && (ev.u0 == WL_IFACE_SEAT || ev.u0 == WL_IFACE_VIRTUAL_KBD_MGR) {
+            let _ = vkbd_prepare(mut s.vk, s.vk_manager, s.seat)
+        }
+    } else if kind == WL_EV_GLOBAL_REMOVE {
+        remove_global(mut s, ev.u0)
+    } else if kind == WL_EV_BUFFER_RELEASE {
+        for h in mut s.hosts {
+            if h.scrim.id == ev.tag && h.scrim.blocked { h.dirty = true }
+        }
+    } else if kind == WL_EV_CALLBACK_DONE {
+        shell_callback(mut s, ev)
+    } else if kind == WL_EV_TOPLEVEL_FINISHED && ev.handle == s.top_mgr {
+        toplevel_release(mut s.toplevels)
+        shell_running(mut s)
+        s.top_mgr = 0
+    } else if kind >= WL_EV_TOPLEVEL_NEW && kind <= WL_EV_TOPLEVEL_CLOSED {
+        if kind == WL_EV_TOPLEVEL_NEW && ev.tag != s.top_mgr {
+            WlSys.toplevel_destroy(ev.handle)
+        } else {
+            toplevel_handle_event(mut s.toplevels, ev)
+            if kind == WL_EV_TOPLEVEL_DONE || kind == WL_EV_TOPLEVEL_CLOSED {
+                shell_running(mut s)
+                let now = OsSys.monotonic_ms()
+                if kind == WL_EV_TOPLEVEL_DONE && launch_changed(s.model.launch,s.toplevels) {
+                    launch_begin_dismiss(mut s.model.launch,now)
+                    shell_dirty(mut s,launch_surface(s.model.launch))
+                }
+                let effect = overview_update(mut s.overview,toplevel_count(s.toplevels),kind == WL_EV_TOPLEVEL_CLOSED,now)
+                shell_home_effect(mut s,effect)
+            }
+        }
+    } else if kind == WL_EV_OUTPUT_SCALE || kind == WL_EV_OUTPUT_MODE || kind == WL_EV_OUTPUT_TRANSFORM || kind == WL_EV_OUTPUT_DONE {
+        output_event(mut s, ev)
+    } else if kind == WL_EV_LAYER_CONFIGURE || kind == WL_EV_LOCK_SURFACE_CONFIGURE {
+        configure_host(mut s, ev)
+    } else if kind == WL_EV_LAYER_CLOSED {
+        layer_closed(mut s, ev.tag)
+    } else if kind == WL_EV_LOCK_LOCKED || kind == WL_EV_LOCK_FINISHED {
+        session_event(mut s, ev)
+    } else if kind == WL_EV_SEAT_CAPS && ev.handle == s.seat && ev.tag == s.seat_name {
+        shell_devices(mut s, ev.u0)
+    } else if s.quit {
+        return
+    } else if kind == WL_EV_PTR_ENTER {
+        let id = surface_id(s, ev.handle)
+        shell_cursor(mut s,if id == 0 { .None } else { .Some((id,ev.f0,ev.f1)) })
+    } else if kind == WL_EV_PTR_LEAVE {
+        shell_cursor(mut s,.None)
+    } else if kind == WL_EV_PTR_AXIS && ev.u1 == 0 && ev.u2 == 0 {
+        if !s.locked && s.input.cursor is .Some(c) && shell_has(s,.Settings) {
+            let offset = s.model.settings.scroll_y+ev.f0*3.0
+            settings_scroll(mut s,c.0,c.1,c.2,offset)
+        } else if !s.locked && on_today(s.model.home) && !home_keyboard(s.model.home)
+            && s.input.cursor is .Some(c) && (s.hosts.any { h => h.id == c.0 && h.kind == .Home }) {
+            today_axis(mut s.model,c.1,c.2,ev.f0,OsSys.monotonic_ms())
+            shell_dirty(mut s,.Home)
+        }
+    } else if kind == WL_EV_PTR_MOTION {
+        if s.input.cursor is .Some(c) { shell_cursor(mut s,.Some((c.0,ev.f0,ev.f1))) }
+        let outcome = gesture_motion(mut s.gestures, POINTER_GESTURE_FINGER, ev.f0, ev.f1, ev.u0.to_u64())
+        shell_motion(mut s, mut worker, .None, ev.f0, ev.f1,ev.u0.to_u64())
+        if !(outcome is .None | .LockDrag { .. }) {
+            shell_release(mut s, mut worker, .None, true)
+        }
+        shell_swipe(mut s, outcome)
+    } else if kind == WL_EV_PTR_BUTTON && ev.u0 == 0x110 {
+        if ev.u1 == 1 {
+            if s.input.cursor is .Some(c) {
+                let surface = shell_gesture_surface_at(s, c.0, c.1, c.2)
+                gesture_down(mut s.gestures, POINTER_GESTURE_FINGER, surface, c.1, c.2, ev.u3.to_u64())
+                shell_press(mut s, mut worker, c.0, .None, c.1, c.2,ev.u3.to_u64())
+            }
+        } else {
+            let (outcome, consumed) = gesture_up(mut s.gestures, POINTER_GESTURE_FINGER, ev.u3.to_u64())
+            shell_swipe(mut s, outcome)
+            shell_release(mut s, mut worker, .None, consumed,ev.u3.to_u64())
+        }
+    } else if kind == WL_EV_TOUCH_DOWN {
+        let id = surface_id(s, ev.handle)
+        if id != 0 {
+            let surface = shell_gesture_surface_at(s, id, ev.f0, ev.f1)
+            gesture_down(mut s.gestures, ev.i0, surface, ev.f0, ev.f1, ev.u1.to_u64())
+            shell_press(mut s, mut worker, id, .Some(ev.i0), ev.f0, ev.f1,ev.u1.to_u64())
+        }
+    } else if kind == WL_EV_TOUCH_MOTION {
+        // Preserve direction changes within one frame for tap cancellation.
+        let n = s.input.motions.len()
+        if n > 0 {
+            let prev = s.input.motions[n-1]
+            if prev.i0 == ev.i0 && prev.f0 == ev.f0 && prev.f1 == ev.f1 {
+                s.input.motions[n-1] = ev
+                return
+            }
+        }
+        s.input.motions.push(ev)
+    } else if kind == WL_EV_TOUCH_FRAME {
+        flush_touch_frame(mut s, mut worker)
+    } else if kind == WL_EV_TOUCH_UP {
+        flush_touch_frame(mut s, mut worker)
+        let (outcome, consumed) = gesture_up(mut s.gestures, ev.i0, ev.u1.to_u64())
+        shell_swipe(mut s, outcome)
+        shell_release(mut s, mut worker, .Some(ev.i0), consumed,ev.u1.to_u64())
+    } else if kind == WL_EV_TOUCH_CANCEL {
+        cancel_contacts(mut s, true)
+    } else if kind == WL_EV_KB_ENTER {
+        s.input.repeat_at = .None
+        s.input.focus = surface_id(s, ev.handle)
+    } else if kind == WL_EV_KB_LEAVE {
+        s.input.focus = 0
+        s.input.shift = 0
+        s.input.mods = 0
+        s.input.repeat_at = .None
+    } else if kind == WL_EV_KB_MODIFIERS {
+        s.input.mods = ev.u0
+        s.input.shift = 0
+    } else if kind == WL_EV_KB_REPEAT_INFO {
+        s.input.repeat_rate = std.num.max(0i32, ev.i0).to_u32()
+        s.input.repeat_delay = ev.u0.to_u64()
+        s.input.repeat_at = .None
+    } else if kind == WL_EV_KB_KEY {
+        keyboard_event(mut s, mut worker, ev, OsSys.monotonic_ms())
+    }
+}
+
+priv fn note_text(text: str) -> str {
+    let result = ""
+    let count: u64 = 0
+    for c in text.chars() {
+        if count == 256 { break }
+        if c < 32 || (c >= 127 && c <= 159) {
+            result.push(" ")
+        } else {
+            std.text.push_scalar(mut result, c)
+        }
+        count += 1
+    }
+    result
+}
+
+priv fn shell_command(mut s: Shell, mut worker: HwWorker, command: IpcCommand) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, OsSys, WlSys, GlSys } {
+    match command {
+        .Reply(text) => return text.clone(),
+        .WindowCount => return "${toplevel_count(s.toplevels)}",
+        .CloseAllWindows => toplevel_close_all(s.toplevels),
+        .FocusWindow(pattern) => return if toplevel_focus_match(s.toplevels, pattern, s.seat) { "true" } else { "false" },
+        .Quit => { s.quit = true },
+        .Home { overview, timestamp_ms } => shell_home_press(mut s,overview,timestamp_ms),
+        .HomeActive => return if !s.locked && !s.overview.overview_open && !toplevel_has_visible_window(s.toplevels) { "true" } else { "false" },
+        .HomePage => if !s.locked { shell_home_reset(mut s) },
+        .GoHome => if !s.locked {
+            close_panel(mut s)
+            shell_cancel_launch(mut s,OsSys.monotonic_ms())
+            shell_home_effect(mut s,.GoHome)
+        },
+        .Overview => if !s.locked {
+            close_panel(mut s)
+            shell_home_close(mut s)
+            shell_home_effect(mut s,.LabwcOverview)
+        },
+        .OverviewChanged(opened) => {
+            overview_changed(mut s.overview,opened,toplevel_count(s.toplevels),OsSys.monotonic_ms())
+        },
+        .WindowModeStatus => return window_mode_name(s.model.window_mode),
+        .SetWindowMode(mode) => if !s.locked { s.model.window_mode = window_mode_set(mode) },
+        .ToggleMaximize => if !s.locked { s.model.window_mode = window_mode_toggle_maximize(window_toggles_dir()) },
+        .ToggleTitlebars => if !s.locked { s.model.window_mode = window_mode_toggle_titlebars(window_toggles_dir()) },
+        .Panel { kind, mode } => {
+            if kind == .Settings { shell_settings(mut s,mode,""); return "" }
+            panel_mode(mut s,kind,mode)
+        },
+        .Lock(locked) => {
+            if locked { shell_lock(mut s) } else { shell_unlock(mut s) }
+        },
+        .Status => return shell_lock_status(s),
+        .IsLocked => return if s.locked && !s.preview { "true" } else { "false" },
+        .LockWoke => shell_woke(mut s),
+        .LockPreview(show) => {
+            if show { shell_cover(mut s,true) } else if s.preview { shell_unlock(mut s) }
+        },
+        .Dnd(toggle) => {
+            if toggle { shell_dnd(mut s) }
+            return if s.model.dnd { "on" } else { "off" }
+        },
+        .Push { title, body } => {
+            shell_notify(mut s,DbusNotif { summary: note_text(title),body: note_text(body) },OsSys.monotonic_ms())
+        },
+        .Notifications { method,arg,key } => return notification_command(mut s,method,arg,key),
+        .Media(method) => return media_command(mut s.model,method),
+        .ControlPage { module,mode } => control_route(mut s,module,mode),
+        .SettingsOpen { page } => { shell_settings(mut s,.Open,page); return "" },
+        .PowerMenu => if !s.locked {
+            control_route(mut s,"power",.Open,true)
+        },
+        .Nightlight(method) => {
+            if method == "refresh" { hw_worker_update(mut worker,move HwChange.Changed(HW_LOCAL)) }
+            else if method != "status" {
+                let on = method == "enable" || (method == "toggle" && !s.model.hw.night_light)
+                hw_worker_update(mut worker,move HwChange.NightLight(on))
+                nightlight_apply(s,on)
+                s.model.hw.night_light = on
+                shell_dirty(mut s,.Settings)
+                shell_dirty(mut s,.Control)
+                shell_dirty(mut s,.Bar)
+            }
+            return hw_switch(s.model.hw.night_light)
+        },
+        .Flash => if !s.locked {
+            s.model.flash = EaseTrack { from: 0.95, value: 0.95, start_ms: OsSys.monotonic_ms(), duration_ms: 220, active: true }
+            shell_dirty(mut s,.Flash)
+        },
+        .OsdCommand(method) => return osd_command(mut s,method),
+        .ApplyTheme { colors_b64, shell_b64 } => {
+            let before = shell_layout(s)
+            if !theme_apply_payload(mut s.model.theme, colors_b64, shell_b64) { return "invalid" }
+            shell_invalidate_icons(mut s)
+            shell_reload_fonts(mut s)
+            shell_restyle(mut s, before, false)
+            wallpaper_invalidate(mut s)
+        },
+        .ReloadTheme => shell_reload(mut s, ReloadMask { theme: true }),
+        .ThemeStatus => return theme_status_json(s.model.theme),
+        .ReloadConfig => shell_reload(mut s, ReloadMask { config: true }),
+        .ReloadAll => shell_reload(mut s, reload_mask_all()),
+        .ToggleBarTransparency => { let next = bar_bg_cycle(s.model.theme.bar_background_mode); shell_set_bar(mut s,next) },
+        .ToggleBatteryPercentage => shell_percentage(mut s),
+        .Background { path, persist } => {
+            wallpaper_queue(mut s,path,"",true,false)
+            if persist && wallpaper_persist(path) { s.persisted_background = wallpaper_readable(path) }
+        },
+        .Prepare(path) => wallpaper_queue(mut s,path,"",true,true),
+        .SetInstant(path) => wallpaper_queue(mut s,path,"",false,false),
+        .Transition { from_path, path } => wallpaper_queue(mut s,path,from_path,true,false),
+        .ThemeTransition { from_path, path, final_path, colors_b64, shell_b64 } => {
+            let next = theme_derive(s.model.theme.palette,"",s.model.theme.user_text)
+            if !theme_apply_payload(mut next,colors_b64,shell_b64) { return "invalid" }
+            wallpaper_queue(mut s,path,from_path,true,false)
+            s.change.theme = .Some(move next)
+            s.change.persist = final_path.clone()
+            if !wallpaper_configured(s) { wallpaper_apply_pending(mut s) }
+        },
+        .Osk(mode) => osk_mode(mut s, mode),
+        .OskStatus => return osk_status_json(s.model.osk),
+        .Refresh => hw_worker_update(mut worker, move HwChange.Refresh),
+        .Osd(payload) => {
+            if s.locked { return "ok" }
+            let now = OsSys.monotonic_ms()
+            apply_osd(mut s.model,payload,now)
+            if s.model.display_osd.kind == .Brightness { power_poll_soon(mut s,now) }
+            let duration = s.model.display_osd.duration
+            s.osd_until = if duration == 0 { 0 } else { now + duration }
+            shell_dirty(mut s,.Osd)
+            if s.model.display_osd.kind is .Brightness | .Volume | .Mute {
+                shell_dirty(mut s,.Settings)
+                shell_dirty(mut s,.Bar)
+                shell_dirty(mut s,.Control)
+            }
+        },
+    }
+    "ok"
+}
+
+priv fn control_touched(s: Shell) -> bool {
+    s.input.contacts.any { contact => contact.kind == .Control }
+}
+
+// Keep indices stable until the action of the last finger has been resolved.
+priv fn flush_picker_lists(mut s: Shell) {
+    if control_touched(s) { return }
+    if s.model.bt_modal.flush_pending() { shell_dirty(mut s, .Control) }
+    if std.mem.take(mut s.pending_wifi) is .Some(networks) {
+        s.model.wifi_modal.apply_list(true, move networks, "")
+        shell_dirty(mut s, .Control)
+    }
+}
+
+priv fn shell_device_event(mut s: Shell, move event: DeviceEvent) -> bool {
+    let touching = control_touched(s)
+    shell_dirty(mut s, .Control)
+    match move event {
+        .WifiList { saved, ok, networks, error } => {
+            if ok { s.model.wifi_modal.saved_ssids = move saved }
+            if touching && ok { s.pending_wifi = .Some(move networks) }
+            else { s.model.wifi_modal.apply_list(ok, move networks, error) }
+            false
+        },
+        .WifiResult { ssid, ok, error } => {
+            let reason = std.text.lower(error)
+            if !ok && s.model.control_view == .Wifi && s.model.wifi_modal.busy_ssid == .Some(ssid.clone())
+                && (reason.contains("secret") || reason.contains("auth") || reason.contains("password") || reason.contains("psk")) {
+                s.model.wifi_modal.begin_password(ssid)
+            }
+            s.model.wifi_modal.apply_connect_result(ssid, ok, error)
+            true
+        },
+        .BtPower { ok, error } => {
+            s.model.bt_modal.apply_power_result(ok, move error)
+            true
+        },
+        .BtDevices { ok, devices, error } => {
+            s.model.bt_modal.apply_devices(ok, move devices, error, touching)
+            false
+        },
+        .BtScanState { scanning } => {
+            s.model.bt_modal.scanning = scanning
+            if scanning && (s.model.control_view != .Bluetooth || !s.model.hw.bluetooth || s.locked) {
+                stop_bt_scan(mut s)
+            }
+            false
+        },
+        .BtResult { mac, ok, error } => {
+            s.model.bt_modal.apply_action_result(mac, ok, error)
+            true
+        },
+    }
+}
+
+priv fn shell_tick(mut s: Shell, mut worker: HwWorker, devices: DeviceWorker, now: u64, minute: bool)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, OsSys, WlSys, GlSys } {
+    power_poll_tick(mut s,mut worker,now)
+    shell_home_tick(mut s,worker,now)
+    if minute {
+        if today_visible(s.model.home) && today_read_date(mut s.model.today) {
+            today_bounds(mut s.model)
+            shell_dirty(mut s,.Home)
+        }
+        let (clock, date) = read_clock()
+        s.model.clock = move clock
+        s.model.lock_date = lock_date_label(date)
+        s.model.date = move date
+        shell_dirty(mut s, .Bar)
+        shell_dirty(mut s, .Lock)
+        shell_dirty(mut s,.Notif)
+        shell_dirty(mut s,.Toast)
+        hw_worker_update(mut worker, move HwChange.Refresh)
+    }
+    if s.osd_until != 0 && now >= s.osd_until {
+        s.osd_until = 0
+        s.model.osd = ""
+        s.model.display_osd.visible = false
+    }
+    keyboard_repeat(mut s, mut worker, now)
+    if s.model.osk.visible && osk_should_repeat(s.model.osk, now) {
+        s.model.osk.last_repeat = .Some(now)
+        osk_key(mut s, mut worker, .Backspace)
+    }
+    flush_picker_lists(mut s)
+    let changed = false
+    while devices.events.try_recv() is .Ok(event) {
+        if shell_device_event(mut s, move event) {
+            changed = true
+            if password_focused(s) { osk_open_auto(mut s) }
+        }
+    }
+    if changed {
+        hw_worker_update(mut worker, move HwChange.Refresh)
+        shell_dirty(mut s, .Bar)
+    }
+    shell_hardware_tick(mut s,mut worker,now)
+}
+
+priv fn power_chime(mut s: Shell, was_plugged: bool, now: u64) needs { OsSys } {
+    if !s.power_seen || was_plugged || !s.model.hw.plugged { return }
+    if s.last_chime_ms != 0 && now < s.last_chime_ms + 1500 { return }
+    // A silenced edge still starts the debounce window.
+    s.last_chime_ms = now
+    let allow_chime = !s.model.dnd && !s.model.hw.muted && s.model.hw.volume > 0
+        && OsSys.mute_switch_active() == 0
+    if allow_chime { OsSys.play_charge_chime() }
+}
+
+priv fn shell_hardware_tick(mut s: Shell, mut worker: HwWorker, now: u64) needs { WlSys, GlSys, OsSys } {
+    if hw_worker_poll_latest(mut worker) is .Some(hw) {
+        let raw = hw.battery ?? 0
+        if battery_sample(mut s.smoother,mut hw,now) {
+            shell_notify(mut s,DbusNotif { app_name: "Power", summary: "Low battery", body: "$raw% remaining. Connect to power.", urgency: 2 },now)
+        }
+        if hw.night_light != s.model.hw.night_light { nightlight_apply(s,hw.night_light) }
+        let rotation_changed = s.model.rotation_locked != hw.rotation_locked
+        s.model.rotation_locked = hw.rotation_locked
+        if s.model.bt_modal.power is .Some(on) { hw.bluetooth = on }
+        let wifi_came_on = hw.wifi && !s.model.hw.wifi
+        let awake = s.inhibitor != 0 || hw.inhibited
+        let status = s.model.hw.battery != hw.battery || s.model.hw.status != hw.status
+            || s.model.hw.plugged != hw.plugged || s.model.hw.wifi != hw.wifi
+            || s.model.hw.ssid != hw.ssid || s.model.hw.signal != hw.signal
+        let bar = rotation_changed || status || hw.power_profile != s.model.hw.power_profile || hw.night_light != s.model.hw.night_light || s.model.hw.muted != hw.muted || s.model.hw.mic_muted != hw.mic_muted
+            || s.model.hw.bluetooth != hw.bluetooth || s.model.awake != awake
+        let control = bar || s.model.hw != hw
+        let was_plugged = s.model.hw.plugged
+        s.model.hw = move hw
+        power_chime(mut s,was_plugged,now)
+        s.power_seen = true
+        if s.model.control_module == "audio" {
+            s.model.page = std.num.min(s.model.page,model_pages(s.model,.Control)-1)
+        }
+        s.model.awake = awake
+        if !s.model.hw.wifi { cancel_password(mut s) }
+        else if wifi_came_on && s.model.control_view == .Wifi { list_networks(mut s, false) }
+        if !s.model.hw.bluetooth { stop_bt_scan(mut s) }
+        if bar { shell_dirty(mut s, .Lock) }
+        if bar { shell_dirty(mut s, .Bar) }
+        if control {
+            shell_dirty(mut s,.Settings)
+            shell_dirty(mut s, .Control)
+            if today_visible(s.model.home) && (s.model.today.ids.contains("omarchy.power") || s.model.today.ids.contains("omarchy.monitor")) {
+                shell_dirty(mut s,.Home)
+            }
+        }
+    }
+}
+
+priv fn next_minute_ms(now: u64) -> u64 needs { OsSys } {
+    let t = OsLocalTime { hour: 0, min: 0, wday: 0, mon: 0, mday: 0, sec: 0, year: 0 }
+    let _ = OsSys.localtime(mut t)
+    let remaining: i32 = 60 - std.num.clamp(t.sec, 0, 59)
+    now + remaining.to_u64() * 1000
+}
+
+priv fn shell_error(reason: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("omarchy-shell-blood: $reason")
+    1
+}
+
+@derive(Copy)
+priv struct ShellLayout {
+    priv height: u32,
+    priv transparent: bool,
+    priv bottom: bool,
+    priv dock_count: u64,
+}
+
+priv fn shell_layout(s: Shell) -> ShellLayout {
+    ShellLayout {
+        height: theme_bar_height(s.model.theme), transparent: theme_bar_transparent(s.model.theme),
+        bottom: s.bottom, dock_count: s.model.catalog.dock.len(),
+    }
+}
+
+// Only existing hosts participate. EGL's alpha choice belongs to the window,
+// so replace the renderer lazily while retaining the role and its callbacks.
+priv fn shell_restyle(mut s: Shell, before: ShellLayout, bar_only: bool) needs { WlSys, GlSys } {
+    let after = shell_layout(s)
+    let resized = before.height != after.height
+    let moved = before.bottom != after.bottom
+    if resized {
+        discard_warm(mut s.warm)
+        if s.model.home.has_today { today_bounds(mut s.model) }
+    }
+    if resized || moved { s.input.contacts.retain { contact => contact.kind != .Bar } }
+    for host in mut s.hosts {
+        if bar_only && host.kind != .Bar { continue }
+        host.dirty = true
+        if host.kind == .Bar && before.transparent != after.transparent {
+            surface_renderer_release(mut host.renderer)
+        }
+        let changed = match host.kind {
+            .Bar => moved || resized,
+            .Dock => before.dock_count != after.dock_count,
+            .Control | .Settings | .Notif | .Toast => resized,
+            .Launcher => resized && s.model.osk.visible,
+            _ => false,
+        }
+        if changed && host.role is .Layer(proxy) {
+            host.hits.clear()
+            if host.scrim.handle != 0 {
+                let (w,height,_) = panel_dimensions(host.kind,s.model)
+                host.awaiting_configure = host.configured != .Some((w,height))
+            }
+            configure_layer(proxy, host.surface, host.kind, s.bottom, s.model,true,host.scrim.handle != 0)
+        }
+    }
+}
+
+pub fn font_spec_eq(a: FontSpec, b: FontSpec) -> bool {
+    a.family == b.family && a.regular == b.regular && a.bold == b.bold
+}
+
+priv fn shell_reload_fonts(mut s: Shell) needs { std.sys.Env, std.sys.Fs, GlSys } {
+    let fonts = theme_resolve_fonts_from(s.painter.text.source)
+    if font_spec_eq(s.model.theme.font_spec, fonts) { return }
+    let _ = text_engine_reload_fonts(mut s.painter.text, fonts.regular, fonts.bold)
+    s.model.theme.font_spec = move fonts
+}
+
+priv fn shell_reload(mut s: Shell, changes: ReloadMask)
+    needs { std.sys.Env, std.sys.Fs, WlSys, GlSys, OsSys } {
+    let before = shell_layout(s)
+    if changes.osk_visible {
+        if keyboard_visible(s.opts.runtime) { osk_open_auto(mut s) } else { osk_close(mut s) }
+    }
+    if changes.rotation_lock || changes.display_state || changes.nightlight {
+        let prev = s.model.hw.night_light
+        hw_settings(mut s.model.hw,shell_env("HOME"),shell_env("XDG_STATE_HOME"),shell_env("XDG_CONFIG_HOME"))
+        s.model.rotation_locked = s.model.hw.rotation_locked
+        if prev != s.model.hw.night_light { nightlight_apply(s,s.model.hw.night_light) }
+        shell_dirty(mut s,.Bar)
+        shell_dirty(mut s,.Control)
+        shell_dirty(mut s,.Settings)
+    }
+    if changes.toggles { s.model.window_mode = window_mode_read(window_toggles_dir()) }
+    if changes.apps { shell_queue_catalog(mut s,false) }
+    if changes.theme || changes.icons {
+        shell_invalidate_icons(mut s)
+    }
+    if changes.theme || changes.background {
+        s.background = ""
+        wallpaper_invalidate(mut s)
+    }
+    if changes.theme {
+        theme_reload_disk(mut s.model.theme)
+        if shell_has(s,.Settings) { settings_refresh(mut s.model.settings) }
+    } else if changes.user_shell {
+        theme_reload_user_shell(mut s.model.theme, theme_read_user_shell())
+    }
+    if changes.font || changes.theme || changes.user_shell { shell_reload_fonts(mut s) }
+    if changes.config {
+        let config = load_shell_config()
+        if s.model.today.ids != config.today || s.model.today.unit != config.weather_unit {
+            if home_index(s.model.home.has_today) != home_index(!config.today.is_empty()) { shell_home_close(mut s) }
+            home_apply_today(mut s.model,config.today,config.weather_unit)
+            s.today.reconfigure = true
+            shell_dirty(mut s,.Home)
+        }
+        s.bottom = config.bottom
+        s.model.bar_bottom = config.bottom
+        s.model.battery_percentage = config.battery_percentage
+        s.require_pin = config.require_pin
+        // Never downgrade a live challenge on config reload.
+        if !s.locked || (s.require_pin && !s.model.require_pin) {
+            s.model.require_pin = s.require_pin
+            if s.locked { shell_woke(mut s) }
+        }
+        s.model.theme.bar_background_mode = config.bar_background
+        if s.pins != config.dock && !s.save_pins && s.saving_seq == 0 {
+            s.pins = config.dock.clone()
+            shell_queue_catalog(mut s,false)
+        }
+    }
+    if changes.theme || changes.user_shell || changes.config || changes.font {
+        shell_restyle(mut s, before, false)
+    }
+}
+
+priv fn shell_deadline(s: Shell, now: u64, minute: u64) -> u64 {
+    let deadline = minute
+    if s.power_followup_at != 0 { deadline = std.num.min(deadline,s.power_followup_at) }
+    if power_poll_active(s) { deadline = std.num.min(deadline,if s.power_poll_at == 0 { now } else { s.power_poll_at }) }
+    shell_home_deadlines(s,mut deadline)
+    today_deadline(s,mut deadline)
+    if s.model.control.close_by != 0 { deadline = std.num.min(deadline,s.model.control.close_by) }
+    if s.model.notes.center.close_by != 0 { deadline = std.num.min(deadline,s.model.notes.center.close_by) }
+    if s.input.repeat_at is .Some(at) { deadline = std.num.min(deadline, at) }
+    if s.model.osk.visible && osk_repeat_at(s.model.osk) is .Some(at) { deadline = std.num.min(deadline, at) }
+    let toast = toast_deadline(s.model.notes)
+    if toast != 0 { deadline = std.num.min(deadline,toast) }
+    if s.osd_until != 0 { deadline = std.num.min(deadline, s.osd_until) }
+    // A fully occluded overlay may receive no more frame callbacks.
+    if s.model.flash.active {
+        deadline = std.num.min(deadline,s.model.flash.start_ms+s.model.flash.duration_ms)
+    }
+    if s.model.notes.toast != 0 && s.model.notes.exiting {
+        deadline = std.num.min(deadline,s.model.notes.arrival.start_ms+s.model.notes.arrival.duration_ms)
+    }
+    if s.shutdown_deadline != 0 { deadline = std.num.min(deadline, s.shutdown_deadline) }
+    deadline
+}
+
+// Dispatch through the ordinary lock, input and IPC state machines. The
+// growable preflight queue has no thread and is drained once into Stage 2.
+priv fn shell_stage_first_frame(mut s: Shell, mut worker: HwWorker, mut photos: WallpaperWorker,
+    mut server: IpcServer, wake_fd: i32) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, WlSys, GlSys, OsSys, ImgSys, DbusSys } {
+    let display = s.display
+    let fd = WlSys.get_fd(display)
+    if fd < 0 { return shell_error("No Wayland file descriptor") }
+    let fds = Vec.with_capacity<OsPollFd>(8)
+    let limit = OsSys.monotonic_ms().saturating_add(2500)
+    let ev = wl_event_zero()
+    loop {
+        if WlSys.dispatch_pending(display) < 0 { return shell_error("Wayland dispatch failed") }
+        while WlSys.poll_event(mut ev) > 0 {
+            wallpaper_event(mut s, photos, ev)
+            dispatch_shell_event(mut s, mut worker, ev)
+            if OsSys.monotonic_ms() >= limit && !s.quit { break }
+            if !s.failure.is_empty() { return shell_error(s.failure) }
+        }
+        if OsSys.should_stop() != 0 { s.quit = true }
+        let now = OsSys.monotonic_ms()
+        if s.quit && shell_shutdown(mut s, now) { return 0 }
+        if !s.failure.is_empty() { return shell_error(s.failure) }
+        if !s.quit {
+            wallpaper_update(mut s, mut photos)
+            if !shell_draw(mut s) { return shell_error("Surface presentation failed") }
+        }
+        let flushed = WlSys.flush(display)
+        if flushed < 0 { return shell_error("Wayland flush failed") }
+        if !s.quit && s.ready && flushed == 0 { return 0 }
+        // Recheck a slow compositor without starting workers before presentation.
+        if now >= limit { limit = now.saturating_add(2500) }
+        let events = if flushed == 1 { OS_POLLIN | OS_POLLOUT } else { OS_POLLIN }
+        if WlSys.prepare_read(display) != 0 { continue }
+        fds.clear()
+        fds.push(OsPollFd { fd, events, revents: 0 })
+        fds.push(OsPollFd { fd: wake_fd, events: OS_POLLIN, revents: 0 })
+        let ipc_start = fds.len()
+        let deadline = if s.quit { s.shutdown_deadline } else { limit }
+        if s.initialized && !s.quit { ipc_fill_poll(server, mut fds, mut deadline) }
+        let before = OsSys.monotonic_ms()
+        let timeout: i32 = if deadline <= before { 0 } else { (deadline - before).to_i32() }
+        let count = fds.len()
+        let n = OsSys.poll(mut fds.slice_mut(0, count), count.to_i32(), timeout)
+
+        // Resolve every prepared read before dispatching IPC, GL or any other
+        // operation which can touch the Wayland connection.
+        if n > 0 && (fds[0].revents & OS_POLLIN) != 0 {
+            if WlSys.read_events(display) < 0 { return shell_error("Wayland read failed") }
+        } else {
+            WlSys.cancel_read(display)
+        }
+        if n < 0 {
+            if n == -std.os.EINTR { continue }
+            return shell_error("poll failed")
+        }
+        let errors = OS_POLLERR | OS_POLLHUP | OS_POLLNVAL
+        if (fds[0].revents & errors) != 0 {
+            if s.quit || OsSys.should_stop() != 0 {
+                s.quit = true
+                return 0
+            }
+            return shell_error("Wayland connection closed")
+        }
+        if (fds[1].revents & errors) != 0 { return shell_error("Wake descriptor closed") }
+        if (fds[1].revents & OS_POLLIN) != 0 { OsSys.drain_eventfd(wake_fd) }
+        if count > ipc_start && (fds[ipc_start].revents & errors) != 0 {
+            return shell_error("IPC listener closed")
+        }
+        if count > ipc_start {
+            ipc_service(mut server, fds.view_of(), ipc_start, OsSys.monotonic_ms()) { command =>
+                shell_command(mut s, mut worker, command)
+            }
+        }
+        if !s.failure.is_empty() { return shell_error(s.failure) }
+    }
+}
+
+priv fn shell_loop(mut s: Shell, mut worker: HwWorker, mut photos: WallpaperWorker, devices: DeviceWorker,
+    catalogs: CatalogWorker, icons: IconWorker, pam: PamWorker, local: TodayWorker, network: TodayWorker,
+    mut watcher: Watcher, mut server: IpcServer, wake_fd: i32) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, WlSys, GlSys, OsSys, ImgSys, DbusSys } {
+    let display = s.display
+    let fd = WlSys.get_fd(display)
+    if fd < 0 { return shell_error("No Wayland file descriptor") }
+    let fds = Vec.with_capacity<OsPollFd>(8)
+    let minute = next_minute_ms(OsSys.monotonic_ms())
+    let card_files = Watcher { fd:-1,dirs:[] }
+    defer watcher_close(mut card_files)
+    let state_root = today_root("XDG_STATE_HOME",".local/state")
+    let ev = wl_event_zero()
+    loop {
+        if WlSys.dispatch_pending(display) < 0 { return shell_error("Wayland dispatch failed") }
+        while WlSys.poll_event(mut ev) > 0 {
+            wallpaper_event(mut s, photos, ev)
+            dispatch_shell_event(mut s, mut worker, ev)
+            if !s.failure.is_empty() { return shell_error(s.failure) }
+        }
+        if OsSys.should_stop() != 0 { s.quit = true }
+        let now = OsSys.monotonic_ms()
+        if s.quit && shell_shutdown(mut s, now) { return 0 }
+        if !s.failure.is_empty() { return shell_error(s.failure) }
+        if OsSys.take_child_signal() != 0 { hw_worker_reap(worker) }
+        if OsSys.take_reload_signal() != 0 && !s.quit {
+            shell_reload(mut s, reload_mask_all())
+            s.refresh_hardware = true
+        }
+        if s.refresh_hardware && !s.quit {
+            hw_worker_update(mut worker, move HwChange.Refresh)
+            s.refresh_hardware = false
+        }
+        if !s.quit { shell_pam_update(mut s,pam) }
+        if !s.quit {
+            // Apply a pending wallpaper theme before queuing icons for this frame.
+            wallpaper_update(mut s, mut photos)
+            shell_catalog_update(mut s,catalogs,icons)
+        }
+        shell_tick(mut s, mut worker, devices, now, now >= minute)
+        let epoch = s.today.epoch
+        today_update(mut s,local,network,now)
+        if s.today.epoch != epoch {
+            if s.today.visible { watch_today(mut card_files,state_root,s.model.today.ids) }
+            else if card_files.fd >= 0 { watcher_close(mut card_files) }
+        }
+        overlay_sync(mut s,now)
+        bus_send(mut s.model.notes)
+        for args in move std.mem.take(mut s.commands) {
+            let _ = worker.jobs.try_send(move HwJob.Command(move args))
+        }
+        for req in move std.mem.take(mut s.requests) { device_worker_send(devices, move req) }
+        if now >= minute { minute = next_minute_ms(now) }
+        if !shell_draw(mut s) { return shell_error("Surface presentation failed") }
+
+        // A swap can queue events on the shared display. Retry dispatch before
+        // sleeping. Only request writable events while a flush would block.
+        let flushed = WlSys.flush(display)
+        if flushed < 0 { return shell_error("Wayland flush failed") }
+        let events = if flushed == 1 { OS_POLLIN | OS_POLLOUT } else { OS_POLLIN }
+        if WlSys.prepare_read(display) != 0 { continue }
+        fds.clear()
+        fds.push(OsPollFd { fd, events, revents: 0 })
+        fds.push(OsPollFd { fd: wake_fd, events: OS_POLLIN, revents: 0 })
+        fds.push(OsPollFd { fd: watcher_fd(watcher), events: OS_POLLIN, revents: 0 })
+        let bus = dbus_fd()
+        if bus >= 0 { fds.push(OsPollFd { fd: bus, events: OS_POLLIN, revents: 0 }) }
+        let card_index = fds.len()
+        if card_files.fd >= 0 { fds.push(OsPollFd { fd:card_files.fd,events:OS_POLLIN,revents:0 }) }
+        let ipc_start = fds.len()
+        let deadline = shell_deadline(s, now, minute)
+        if s.initialized && !s.quit { ipc_fill_poll(server, mut fds, mut deadline) }
+        let before = OsSys.monotonic_ms()
+        let timeout: i32 = if deadline <= before { 0 } else { (deadline - before).to_i32() }
+        let count = fds.len()
+        let n = OsSys.poll(mut fds.slice_mut(0, count), count.to_i32(), timeout)
+
+        // Resolve every prepared read before dispatching IPC, GL or any other
+        // operation which can touch the Wayland connection.
+        if n > 0 && (fds[0].revents & OS_POLLIN) != 0 {
+            if WlSys.read_events(display) < 0 { return shell_error("Wayland read failed") }
+        } else {
+            WlSys.cancel_read(display)
+        }
+        if n < 0 {
+            if n == -std.os.EINTR { continue }
+            return shell_error("poll failed")
+        }
+        let errors = OS_POLLERR | OS_POLLHUP | OS_POLLNVAL
+        if (fds[0].revents & errors) != 0 {
+            if s.quit || OsSys.should_stop() != 0 { return 0 }
+            return shell_error("Wayland connection closed")
+        }
+        if (fds[1].revents & errors) != 0 { return shell_error("Wake descriptor closed") }
+        if (fds[1].revents & OS_POLLIN) != 0 { OsSys.drain_eventfd(wake_fd) }
+        if bus >= 0 && (fds[3].revents & OS_POLLIN) != 0 {
+            for event in move dbus_drain_and_poll() { shell_bus_event(mut s,mut worker,move event,OsSys.monotonic_ms()) }
+        }
+        if card_index < ipc_start && fds[card_index].revents != 0 {
+            if (fds[card_index].revents & errors) != 0 { watcher_close(mut card_files) }
+            else {
+                let changes = watcher_drain(mut card_files)
+                if changes.agents { s.today.agents_dirty = true }
+                if changes.weather { s.today.reconfigure = true }
+            }
+        }
+        if (fds[2].revents & errors) != 0 {
+            watcher_close(mut watcher)
+        } else if (fds[2].revents & OS_POLLIN) != 0 {
+            let changes = watcher_drain(mut watcher)
+            // Do not turn our own atomic symlink replacement into a second
+            // decode, or let a concurrent disk reload pre-empt frame zero.
+            if changes.background && !s.persisted_background.is_empty() {
+                let home = shell_env("HOME")
+                changes.background = wallpaper_readable("$home/.local/state/omarchy/current/background") != s.persisted_background
+                s.persisted_background = ""
+            }
+            if s.change.theme.is_some() {
+                changes.theme = false
+                changes.background = false
+            }
+            if !s.quit && !reload_mask_is_empty(changes) {
+                shell_reload(mut s,changes)
+                if changes.rotation_lock || changes.display_state || changes.nightlight {
+                    hw_worker_update(mut worker,move HwChange.Changed(HW_SETTINGS))
+                }
+            }
+        }
+        if count > ipc_start && (fds[ipc_start].revents & errors) != 0 {
+            return shell_error("IPC listener closed")
+        }
+        if count > ipc_start {
+            ipc_service(mut server, fds.view_of(), ipc_start, OsSys.monotonic_ms()) { command =>
+                shell_command(mut s, mut worker, command)
+            }
+        }
+        if !s.failure.is_empty() { return shell_error(s.failure) }
+    }
+}
+
+priv fn shell_cleanup(mut s: Shell) needs { std.sys.Fs, WlSys, GlSys, OsSys, ImgSys } {
+    write_center_notes(s.opts, false, false)
+    drop_inhibitor(mut s)
+    discard_warm(mut s.warm)
+    while !s.hosts.is_empty() {
+        let i = s.hosts.len() - 1
+        remove_host(mut s, i)
+    }
+    while !s.wallpapers.is_empty() {
+        let i = s.wallpapers.len() - 1
+        wallpaper_remove(mut s.wallpapers, i)
+    }
+    if s.viewporter != 0 { WlSys.viewporter_destroy(s.viewporter) }
+    toplevel_release(mut s.toplevels)
+    vkbd_destroy(mut s.vk)
+    shell_devices(mut s, 0)
+    if s.seat != 0 { WlSys.seat_release(s.seat) }
+    for output in s.outputs { WlSys.output_release(output.proxy) }
+    // Only a requested shutdown sends unlock. On failure the compositor
+    // retains the lock and disconnect releases the remaining local proxies.
+    let _ = WlSys.flush(s.display)
+    GlSys.release_display(s.display)
+    painter_destroy(mut s.painter)
+}
+
+pub fn run_shell(opts: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Threads, WlSys, GlSys, OsSys, ImgSys, IconSys, DbusSys } {
+    let wake_fd = OsSys.install_signals()
+    if wake_fd < 0 { return shell_error("Could not install signal handlers") }
+    if WlSys.init() == 0 { return shell_error("Could not load Wayland client") }
+    let use_env: i32 = if opts.use_env_socket { 1 } else { 0 }
+    let display = WlSys.connect(use_env, std.bytes.of_str(opts.display_path))
+    if display == 0 { return shell_error("Could not connect to ${opts.display_name}") }
+    defer WlSys.disconnect(display)
+    let registry = WlSys.get_registry(display)
+    if registry == 0 || WlSys.display_sync(display, WL_CB_GLOBALS, 0) == 0 {
+        return shell_error("Could not request Wayland globals")
+    }
+    let .Some(server) = ipc_bind(opts.socket_path) else {
+        return shell_error("Could not bind ${opts.socket_path}")
+    }
+    let config = load_shell_config()
+    let catalog = Catalog { apps: [], dock: [] }
+    register_gl_shaders()
+    write_center_notes(opts, false, false)
+    let model = model_new(move catalog)
+    home_apply_today(mut model,config.today,config.weather_unit)
+    let _ = today_read_date(mut model.today)
+    model.window_mode = window_mode_read(window_toggles_dir())
+    model.theme = theme_load_from_disk()
+    model.bar_bottom = config.bottom
+    model.battery_percentage = config.battery_percentage
+    model.theme.bar_background_mode = config.bar_background
+    let fonts: view FontSpec = model.theme.font_spec
+    let painter = painter_new_with_fonts(fonts.regular, fonts.bold)
+    model.require_pin = config.require_pin
+    let shell = Shell {
+        toggles_dir: window_toggles_dir(), catalog_dirty: false,
+        opts: opts.clone(), bottom: config.bottom, display, registry, input: ShellInput {},
+        model: move model, painter: move painter, require_pin: config.require_pin, pins: config.dock.clone(),
+    }
+    let code = if wallpaper_worker_start() is .Some(photos) {
+        let pending = HwWorker {
+            jobs: std.sync.Channel.new<HwJob>(0), samples: std.sync.Channel.new<HwSample>(0),
+            thread: .None, sequence: 0,
+        }
+        let first = shell_stage_first_frame(mut shell, mut pending, mut photos, mut server, wake_fd)
+        let result = if first != 0 || shell.quit || !shell.failure.is_empty() {
+            first
+        } else {
+            let _ = dbus_start_async()
+            let phase = if hw_worker_start() is .Some(worker) {
+                worker.sequence = pending.sequence
+                while pending.jobs.try_recv() is .Ok(job) {
+                    let _ = worker.jobs.try_send(move job)
+                }
+                let status = if device_worker_start() is .Some(devices) {
+                    let exit_code = if catalog_worker_start() is .Some(catalogs) {
+                        let result = if icon_worker_start() is .Some(icons) {
+                            let code = if pam_worker_start(.System) is .Some(pam) {
+                                let status = if today_worker_start() is .Some(local) {
+                                    let result = if today_worker_start() is .Some(network) {
+                                        let watcher = watcher_new()
+                                        shell.catalog_seq = 1
+                                        shell.catalog_dirty = true
+                                        let rc = shell_loop(mut shell, mut worker, mut photos, devices, catalogs, icons, pam,
+                                            local, network, mut watcher, mut server, wake_fd)
+                                        OsSys.today_epoch(0)
+                                        watcher_close(mut watcher)
+                                        today_worker_stop(move network)
+                                        rc
+                                    } else { shell_error("Could not start weather worker") }
+                                    today_worker_stop(move local)
+                                    result
+                                } else { shell_error("Could not start Today worker") }
+                                pam_worker_stop(move pam)
+                                status
+                            } else { shell_error("Could not start authentication worker") }
+                            icon_worker_stop(move icons)
+                            code
+                        } else { shell_error("Could not start icon worker") }
+                        catalog_worker_stop(move catalogs)
+                        result
+                    } else { shell_error("Could not start catalog worker") }
+                    device_worker_stop(move devices)
+                    exit_code
+                } else {
+                    shell_error("Could not start device workers")
+                }
+                hw_worker_stop(move worker)
+                status
+            } else { shell_error("Could not start hardware worker") }
+            dbus_stop()
+            phase
+        }
+        hw_worker_stop(move pending)
+        wallpaper_worker_stop(move photos)
+        result
+    } else { shell_error("Could not start wallpaper worker") }
+    pin_reset(mut shell.model.pin)
+    OsSys.chime_shutdown()
+    shell_cleanup(mut shell)
+    ipc_close(mut server)
+    code
+}
+
+priv fn shell_lock_status(s: Shell) -> str {
+    let locked = s.locked && !s.preview
+    let state = if s.preview { "preview" } else if !locked { "unlocked" }
+        else if s.session != 0 && !s.secure { "locking" } else { "locked" }
+    let require_pin = if s.locked { s.model.require_pin } else { s.require_pin }
+    let secure = s.secure || (!require_pin && !s.locked)
+    "{\"locked\":$locked,\"state\":\"$state\",\"secure\":$secure,\"requirePin\":$require_pin,\"preview\":${s.preview},\"busy\":${s.model.pin.busy},\"failed\":${s.model.pin.failed}}"
+}
+
+priv fn shell_pam_update(mut s: Shell, pam: PamWorker) needs { OsSys, WlSys, GlSys } {
+    while pam.results.try_recv() is .Ok(reply) {
+        if !s.locked || !s.model.require_pin || reply.seq != s.model.pin.seq { continue }
+        if pin_result(mut s.model.pin,reply) { shell_unlock(mut s) }
+        else { shell_dirty(mut s,.Lock) }
+    }
+    if s.locked && s.model.require_pin && s.model.pin.busy && s.model.pin.digits.len() == 6 {
+        let seq = s.model.pin.seq
+        let secret = std.mem.take(mut s.model.pin.digits)
+        if pam.jobs.try_send(move PamJob { seq,secret: move secret }).is_err() {
+            let _ = pin_result(mut s.model.pin,PamReply { seq,ok: false })
+        }
+        shell_dirty(mut s,.Lock)
+    }
+}

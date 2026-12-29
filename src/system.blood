@@ -1,0 +1,1117 @@
+namespace omarchy_shell
+
+@derive(Eq)
+pub struct Hardware {
+    pub battery: Option<u8>,
+    pub status: str,
+    pub power_mw: u32 = 0,
+    pub plugged: bool,
+    pub brightness: u8,
+    pub volume: u8,
+    pub muted: bool,
+    pub mic_muted: bool = false,
+    pub mic_volume: u8 = 0,
+    pub bt_connected_name: str = "",
+    pub bt_connected_count: u32 = 0,
+    pub audio_output_name: str = "",
+    pub power_profile: str = "balanced",
+    pub auto_brightness: bool = false,
+    pub rotation_locked: bool = false,
+    pub night_light: bool = false,
+    pub text_size: u8 = 12,
+    pub audio_sinks: Vec<(str, str, bool)> = [],
+    pub audio_sources: Vec<(str, str, bool)> = [],
+    pub wifi: bool,
+    pub ssid: str,
+    pub signal: u8,
+    pub bluetooth: bool,
+    pub inhibited: bool,
+}
+
+pub fn hardware_default() -> Hardware {
+    Hardware {
+        battery: .None,
+        status: "",
+        plugged: false,
+        brightness: 0,
+        volume: 0,
+        muted: false,
+        wifi: false,
+        ssid: "",
+        signal: 0,
+        bluetooth: false,
+        inhibited: false,
+    }
+}
+
+pub fn hardware_network(hw: Hardware) -> str {
+    if !hw.wifi { "Off" } else if hw.ssid.is_empty() { "Wi-Fi" } else { hw.ssid.clone() }
+}
+
+pub fn hardware_battery_label(hw: Hardware) -> str {
+    if hw.battery is .Some(pct) { "$pct%" } else { "—" }
+}
+
+pub fn hardware_power_watts(hw: Hardware) -> str {
+    if hw.power_mw < 50 || hw.status == "Full" { return "" }
+    let tenths = (hw.power_mw.to_u64()+50)/100
+    "${tenths/10}.${tenths%10}W"
+}
+
+pub fn hardware_battery_summary(hw: Hardware) -> str {
+    let summary = hardware_battery_label(hw)
+    let watts = hardware_power_watts(hw)
+    if hw.status == "Full" { return "$summary · Full" }
+    if hw.plugged && hw.status != "Charging" {
+        summary.push(" · Plugged in")
+        if hw.status == "Discharging" && !watts.is_empty() { return "$summary (-$watts)" }
+    } else if !hw.status.is_empty() { summary.push(" · ${hw.status}") }
+    if !watts.is_empty() { summary.push(" · $watts") }
+    move summary
+}
+
+priv fn power_magnitude(raw: str) -> u64 {
+    let magnitude = 0u64
+    let start: u64 = if raw.starts_with("-") || raw.starts_with("+") { 1 } else { 0 }
+    for i in start..raw.len() {
+        let c = raw.byte(i)
+        if c < '0' || c > '9' { return 0 }
+        let digit = (c-'0').to_u64()
+        if magnitude > (18446744073709551615u64-digit)/10 { return 0 }
+        magnitude = magnitude*10 + digit
+    }
+    magnitude
+}
+
+priv fn power_milliwatts(uw: u64, ua: u64, uv: u64) -> u32 {
+    if uw != 0 {
+        return std.num.min(4294967295u64,(std.num.min(uw,4294967295000u64)+500)/1000).to_u32()
+    }
+    if ua == 0 || uv == 0 { return 0 }
+    // Saturate before multiplying. One milliwatt is 10^9 microvolt-microamps.
+    if ua > 4294967295000000000u64 / uv { return 4294967295u32 }
+    (ua * uv / 1000000000u64).to_u32()
+}
+
+pub enum HwChange {
+    PowerSample,
+    Wifi { on: bool },
+    Bluetooth { on: bool },
+    Brightness { level: u8 },
+    Volume { level: u8 },
+    Mute,
+    MicMute,
+    MicVolume { level: u8 },
+    SetSink { id: str },
+    SetSource { id: str },
+    RotationLock { on: bool },
+    PowerProfile { profile: str },
+    AutoBrightness { on: bool },
+    NightLight { on: bool },
+    TextSize { size: u8 },
+    CopyClipboard { text: str },
+    Changed { mask: u32 },
+    Inhibit { on: bool },
+    Power { action: str },
+    Refresh,
+}
+
+priv fn hw_percent(value: f32) -> u8 {
+    if std.f32.is_nan(value) { return 0 }
+    std.num.clamp(std.f32.round(value), 0.0, 100.0).to_u8()
+}
+
+pub fn parse_wpctl_volume(line: str) -> Option<(u8, bool)> {
+    let words = std.text.split_whitespace(line)
+    if words.len() < 2 { return .None }
+    let fraction = std.num.parse_f32(words[1]) ?? return .None
+    .Some((hw_percent(fraction * 100.0), line.contains("[MUTED]")))
+}
+
+pub fn parse_nmcli_network(lines: str) -> Option<(str, u8)> {
+    for line in lines.lines() {
+        let active = std.text.strip_prefix(line, "yes:") ?? continue
+        let fields = std.text.rsplit_once(active, ":") ?? return .None
+        let signal = std.num.parse_u8(fields.after) ?? return .None
+        let ssid = fields.before.replace("\\:", ":").replace("\\\\", "\\")
+        return .Some((move ssid, std.num.min(signal, 100)))
+    }
+    .None
+}
+
+pub fn parse_nmcli_active_wifi_dev(output: str) -> Option<(str, str)> {
+    for line in output.lines() {
+        let f = split_nmcli_fields(line)
+        if f.len() >= 4 && f[1] == "wifi" && (f[2] == "connected" || f[2].starts_with("connected "))
+            && !f[0].is_empty() {
+            return .Some((f[0].clone(), if f[3] == "--" { "" } else { f[3].clone() }))
+        }
+    }
+    .None
+}
+
+priv fn clock_digits(n: i32) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+pub fn read_clock() -> (str, str) needs { OsSys } {
+    let tm = OsLocalTime { hour: 0, min: 0, wday: 0, mon: 0, mday: 0, sec: 0, year: 0 }
+    if OsSys.localtime(mut tm) < 0 || tm.wday < 0 || tm.wday >= 7 || tm.mon < 0 || tm.mon >= 12 {
+        return ("--:--", "")
+    }
+    let days: Vec<str> = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+    let months: Vec<str> = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let clock = "${clock_digits(tm.hour)}:${clock_digits(tm.min)}"
+    let date = "${days[tm.wday.to_u64()]}, ${months[tm.mon.to_u64()]} ${tm.mday}"
+    (move clock, move date)
+}
+
+priv const HW_SETTINGS: u32 = 0x10000
+priv const HW_POWER_SYSFS: u32 = 0x20000
+priv const HW_LOCAL: u32 = 0x40000
+priv const HW_ALL: u32 = DBUS_HW_BLUETOOTH | DBUS_HW_NETWORK | DBUS_HW_POWER | DBUS_HW_POWER_PROFILE | HW_LOCAL
+priv const HW_SINK: str = "@DEFAULT_AUDIO_SINK@"
+priv const HW_OUTPUT_BYTES: u64 = 65536
+
+priv fn hw_cli(args: Vec<str>) -> Option<str> needs { OsSys } {
+    let argv = pack_argv(args)?
+    let buf = Vec.filled<u8>(HW_OUTPUT_BYTES, 0)
+    let n = OsSys.run_cmd_timeout(argv, args.len().to_i32(), 2, mut buf.slice_mut(0, HW_OUTPUT_BYTES))
+    if n < 0 { return .None }
+    .Some(std.text.from_utf8_lossy(buf.view_of()[0..n.to_u64()]).trim())
+}
+
+priv fn sysfs_read(dir: str, attr: str) -> str needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(std.path.join(dir, attr)) ?? ""
+    raw.trim()
+}
+
+pub fn hw_wifi_iface_active(net_root: str, dev: str) -> bool needs { std.sys.Fs } {
+    let dir = std.path.join(net_root, dev)
+    let wireless = (std.sys.Fs.exists("$dir/wireless") ?? false) || (std.sys.Fs.exists("$dir/phy80211") ?? false)
+        || sysfs_read(dir, "uevent").contains("DEVTYPE=wlan")
+    if !wireless || sysfs_read(dir, "operstate") != "up" { return false }
+    let carrier = sysfs_read(dir, "carrier")
+    carrier.is_empty() || carrier == "1"
+}
+
+pub fn hw_has_active_wifi_iface(net_root: str) -> bool needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(net_root) ?? return false
+    for entry in entries {
+        if hw_wifi_iface_active(net_root, entry.name) { return true }
+    }
+    false
+}
+
+pub fn hw_apply_wifi_sample(
+    mut hw: Hardware, radio_out: Option<str>, dev_status_out: Option<str>, wifi_list_out: Option<str>, net_root: str,
+) needs { std.sys.Fs } {
+    if radio_out is .Some(radio) { hw.wifi = radio.trim() == "enabled" }
+    // A cached scan cannot establish that its device is still connected.
+    hw.ssid.clear()
+    hw.signal = 0
+    if !hw.wifi { return }
+    let has_sysfs = (try std.sys.Fs.list(net_root)).is_ok()
+    if has_sysfs && !hw_has_active_wifi_iface(net_root) { return }
+    let .Some(status_lines) = dev_status_out else { return }
+    let .Some((dev, conn)) = parse_nmcli_active_wifi_dev(status_lines) else { return }
+    if has_sysfs && !hw_wifi_iface_active(net_root, dev) { return }
+    if wifi_list_out is .Some(lines) && parse_nmcli_network(lines) is .Some((ssid, signal)) {
+        hw.ssid = move ssid
+        hw.signal = signal
+    } else if !conn.is_empty() {
+        hw.ssid = move conn
+    }
+}
+
+priv fn hw_backlight(base: str) -> Option<(str, u32)> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(base) ?? return .None
+    for entry in entries {
+        let dir = std.path.join(base, entry.name)
+        let max = std.num.parse_u32(sysfs_read(dir, "max_brightness")) ?? continue
+        if max > 0 { return .Some((move dir, max)) }
+    }
+    .None
+}
+
+pub const MIN_BRIGHTNESS: u8 = 1
+
+pub fn clamp_brightness(level: u8) -> u8 {
+    std.num.clamp(level, MIN_BRIGHTNESS, 100u8)
+}
+
+// A sysfs attribute must be written in place. Fs.write replaces regular files.
+pub fn hw_set_brightness_in(base: str, level: u8) -> bool needs { std.sys.Fs } {
+    let .Some((dir, max)) = hw_backlight(base) else { return false }
+    let clamped = clamp_brightness(level).to_u64()
+    let raw = std.num.min(max.to_u64(), std.num.max(1u64, (clamped * max.to_u64() + 50) / 100))
+    let path = std.path.join(dir, "brightness")
+    let fd = std.sys.Fs.open(path, .WriteOnly) ?? return false
+    let written = try std.sys.Fs.write_all(fd, std.bytes.of_str("$raw"))
+    let closed = try std.sys.Fs.close(move fd)
+    written.is_ok() && closed.is_ok()
+}
+
+priv fn hw_set_brightness(level: u8) -> bool needs { std.sys.Fs } {
+    hw_set_brightness_in("/sys/class/backlight", level)
+}
+
+pub fn hw_sample_power_in(mut hw: Hardware, power_base: str, backlight_base: str) needs { std.sys.Fs } {
+    hw.power_mw = 0
+    hw.plugged = false
+    hw.battery = .None
+    hw.status = ""
+    let has_online = false
+    let base = power_base.clone()
+    let entries = std.sys.Fs.list(base) ?? []
+    for entry in entries {
+        let dir = std.path.join(base, entry.name)
+        if sysfs_read(dir, "scope") == "Device" { continue }
+        match sysfs_read(dir, "type") {
+            "Battery" => {
+                let capacity: Option<u8> = try std.num.parse_u8(sysfs_read(dir, "capacity"))
+                hw.battery = if capacity is .Some(v) { .Some(std.num.min(v, 100)) } else { .None }
+                hw.status = sysfs_read(dir, "status")
+                let uw = power_magnitude(sysfs_read(dir,"power_now"))
+                hw.power_mw = if uw > 0 { power_milliwatts(uw,0,0) } else {
+                    power_milliwatts(0,power_magnitude(sysfs_read(dir,"current_now")),
+                        power_magnitude(sysfs_read(dir,"voltage_now")))
+                }
+            },
+            "USB" | "Mains" | "USB_DCP" | "USB_CDP" | "USB_ACA" | "USB_PD" | "USB_PD_DRP" | "USB_C" | "Wireless" | "BrickID" => {
+                let online = sysfs_read(dir, "online")
+                if online == "0" || online == "1" { has_online = true }
+                if online == "1" { hw.plugged = true }
+            },
+            _ => (),
+        }
+    }
+    // The gas gauge can still say Charging for seconds after VBUS falls.
+    if !has_online && (hw.status == "Charging" || hw.status == "Full") { hw.plugged = true }
+    if hw_backlight(backlight_base) is .Some((dir, max)) {
+        let raw = std.num.parse_u32(sysfs_read(dir, "brightness")) ?? return
+        hw.brightness = hw_percent(100.0 * raw.to_f32() / max.to_f32())
+    }
+}
+
+priv fn hw_sample_power(mut hw: Hardware) needs { std.sys.Fs } {
+    hw_sample_power_in(mut hw,"/sys/class/power_supply","/sys/class/backlight")
+}
+
+priv fn hw_bluetooth() -> Option<bool> needs { OsSys } {
+    if hw_cli(["bluetoothctl", "show"]) is .Some(info) {
+        for line in info.lines() {
+            let value = std.text.strip_prefix(line.trim(), "Powered: ") ?? continue
+            return .Some(value == "yes")
+        }
+    }
+    let flags = hw_cli(["rfkill", "-n", "-o", "SOFT,HARD", "list", "bluetooth"])?
+    let fields = std.text.split_whitespace(flags)
+    .Some(fields.len() >= 2 && fields[0] == "unblocked" && fields[1] == "unblocked")
+}
+
+priv fn hw_sample(mut hw: Hardware, mask: u32, home: str, state: str, config: str) needs { std.sys.Fs, OsSys } {
+    if (mask & (DBUS_HW_POWER | DBUS_HW_POWER_FAST | DBUS_HW_POWER_ONLINE | DBUS_HW_POWER_OFFLINE | HW_POWER_SYSFS)) != 0 {
+        hw_sample_power(mut hw)
+    }
+    if (mask & DBUS_HW_POWER_PROFILE) != 0 {
+        if hw_cli(["powerprofilesctl","get"]) is .Some(profile) { hw.power_profile = move profile }
+    }
+    if (mask & DBUS_HW_BLUETOOTH) != 0 {
+        if hw_bluetooth() is .Some(on) { hw.bluetooth = on }
+        let connected = parse_bluetoothctl_devices(hw_cli(["bluetoothctl","devices","Connected"]) ?? "")
+        hw.bt_connected_count = connected.len().to_u32()
+        hw.bt_connected_name = if connected.is_empty() { "" } else { connected[0].1.clone() }
+    }
+    if (mask & DBUS_HW_NETWORK) != 0 { hw_sample_network(mut hw) }
+    if (mask & (HW_LOCAL | HW_SETTINGS)) != 0 { hw_settings(mut hw,home,state,config) }
+    if (mask & HW_LOCAL) == 0 { return }
+    if hw_cli(["wpctl","get-volume",HW_MIC]) is .Some(mic) && parse_wpctl_volume(mic) is .Some((level, muted)) {
+        hw.mic_muted = muted
+        hw.mic_volume = level
+    }
+    if hw_cli(["wpctl","status"]) is .Some(output) { hw_audio_devices(mut hw,output) }
+    if hw_cli(["wpctl", "get-volume", HW_SINK]) is .Some(line) {
+        if parse_wpctl_volume(line) is .Some((level, muted)) {
+            hw.volume = level
+            hw.muted = muted
+        }
+    }
+}
+
+priv fn hw_sample_network(mut hw: Hardware) needs { OsSys, std.sys.Fs } {
+    let radio = hw_cli(["nmcli", "radio", "wifi"])
+    let status = hw_cli(["nmcli", "-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "dev", "status"])
+    let networks = hw_cli(["nmcli", "-t", "-f", "ACTIVE,SSID,SIGNAL", "dev", "wifi", "list", "--rescan", "no"])
+    hw_apply_wifi_sample(mut hw, radio, status, networks, "/sys/class/net")
+}
+
+priv enum HwJob {
+    Reap,
+    Command { args: Vec<str> },
+    Update { seq: u64, change: HwChange },
+    Launch { app: AppEntry },
+}
+
+priv struct HwSample {
+    priv seq: u64,
+    priv hw: Hardware,
+}
+
+pub linear struct HwWorker {
+    priv jobs: std.sync.Channel<HwJob>,
+    priv samples: std.sync.Channel<HwSample>,
+    priv thread: Option<std.sys.Thread<()>>,
+    priv sequence: u64,
+}
+
+priv linear struct HwEndpoints {
+    priv jobs: std.sync.Receiver<HwJob>,
+    priv samples: std.sync.Sink<HwSample>,
+    priv fixed: Option<Hardware>,
+    priv home: str,
+    priv state_root: str,
+    priv config_root: str,
+    priv brightness_cmd: str,
+}
+
+priv fn hw_release_endpoints(move endpoints: HwEndpoints) {
+    let HwEndpoints { jobs, samples, .. } = move endpoints
+    std.sync.Receiver.release(move jobs)
+    std.sync.Sink.release(move samples)
+}
+
+pub fn hw_worker_start() -> Option<HwWorker> needs { std.sys.Threads, std.sys.Fs, std.sys.Env, OsSys } {
+    hw_worker_with_sample(move .None, shell_env("HOME"), shell_env("OMARCHY_BRIGHTNESS_CMD"),shell_env("XDG_STATE_HOME"),shell_env("XDG_CONFIG_HOME"))
+}
+
+priv fn hw_worker_with_sample(move fixed: Option<Hardware>, home: str = "", brightness_cmd: str = "",state_root: str = "",config_root: str = "") -> Option<HwWorker> needs { std.sys.Threads, std.sys.Fs, OsSys } {
+    // Capacity zero is growable. The UI never waits for a hardware command.
+    let jobs = std.sync.Channel.new<HwJob>(0)
+    let _ = jobs.try_send(HwJob.Update { seq: 0, change: HwChange.Refresh })
+    let samples = std.sync.Channel.new<HwSample>(0)
+    let receiver = jobs.with_receiver { rx => rx.share() }
+    let endpoints = HwEndpoints { jobs: move receiver, samples: samples.sink(), fixed: move fixed, state_root:state_root.clone(),config_root:config_root.clone(), home: home.clone(), brightness_cmd: brightness_cmd.clone() }
+    let options = std.sys.Thread.Options { name: .Some("hardware") }
+    match std.sys.Thread.spawn(move endpoints, options, { move arg =>
+        hw_run(arg.jobs, arg.samples, arg.fixed, arg.home, arg.brightness_cmd,arg.state_root,arg.config_root)
+        hw_release_endpoints(move arg)
+    }) {
+        .Ok(thread) => .Some(HwWorker {
+            jobs: move jobs,
+            samples: move samples,
+            thread: .Some(move thread),
+            sequence: 0,
+        }),
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move err
+            hw_release_endpoints(move arg)
+            std.sync.Channel.release(move jobs)
+            std.sync.Channel.release(move samples)
+            .None
+        },
+    }
+}
+
+pub fn hw_worker_update(mut w: HwWorker, move change: HwChange) {
+    let seq = w.sequence.wrapping_add(1)
+    let job = HwJob.Update { seq, change: move change }
+    if w.jobs.try_send(move job).is_ok() { w.sequence = seq }
+}
+
+priv fn hw_worker_reap(w: HwWorker) {
+    let _ = w.jobs.try_send(HwJob.Reap)
+}
+
+pub fn hw_worker_launch(w: HwWorker, app: AppEntry) {
+    let _ = w.jobs.try_send(HwJob.Launch { app: app.clone() })
+}
+
+pub fn hw_worker_poll_latest(mut w: HwWorker) -> Option<Hardware> {
+    let latest: Option<Hardware> = .None
+    while w.samples.try_recv() is .Ok(sample) {
+        let HwSample { seq, hw } = move sample
+        if seq == w.sequence { latest = .Some(move hw) }
+    }
+    move latest
+}
+
+pub fn hw_worker_stop(move w: HwWorker) {
+    let HwWorker { jobs, samples, thread, .. } = move w
+    jobs.close()
+    if move thread is .Some(handle) { std.sys.Thread.join(move handle) }
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move samples)
+}
+
+priv struct HwState {
+    priv home: str = "",
+    priv state_root: str = "",
+    priv stream: Option<(i32,i32)> = .None,
+    priv brightness_cmd: str = "",
+    priv hw: Hardware,
+    priv seq: u64,
+    priv inhibitor: Option<(i32, i32)>,
+}
+
+priv struct HwBatch {
+    priv brightness: Option<u8>,
+    priv volume: Option<u8>,
+    priv refresh: bool,
+    priv mask: u32 = 0,
+}
+
+priv fn hw_inhibit(mut state: HwState, on: bool) needs { OsSys } {
+    if on && state.inhibitor.is_none() {
+        let pair = Vec.filled<i32>(2, -1)
+        if OsSys.inhibit_start(mut pair.slice_mut(0, 2)) == 0 {
+            state.inhibitor = .Some((pair[0], pair[1]))
+        }
+    } else if !on {
+        if state.inhibitor is .Some((pid, fd)) {
+            OsSys.inhibit_stop(pid, fd)
+            state.inhibitor = .None
+        }
+    }
+}
+
+priv fn hw_switch(on: bool) -> str {
+    if on { "on" } else { "off" }
+}
+
+priv fn hw_process(mut state: HwState, mut batch: HwBatch, job: HwJob, live: bool) needs { OsSys, std.sys.Fs } {
+    if !live {
+        if job is .Update { seq, .. } { state.seq = seq }
+        return
+    }
+    match job {
+        .Reap => (),
+        .Command(args) => {
+            if pack_argv(args) is .Some(bytes) { let _ = OsSys.spawn_detached(bytes,args.len().to_i32(),[]) }
+        },
+        .Launch { app } => { let _ = launch_app(app) },
+        .Update { seq, change } => {
+            state.seq = seq
+            match change {
+                .Brightness { level } => batch.brightness = .Some(clamp_brightness(level)),
+                .Volume { level } => batch.volume = .Some(std.num.min(level, 100)),
+                .Mute => {
+                    if hw_cli(["wpctl", "set-mute", HW_SINK, "toggle"]).is_some() {
+                        state.hw.muted = !state.hw.muted
+                    }
+                },
+                .Wifi { on } => {
+                    let _ = hw_cli(["nmcli", "radio", "wifi", hw_switch(on)])
+                    batch.refresh = true
+                },
+                .Bluetooth { on } => {
+                    if hw_cli(["bluetoothctl", "power", hw_switch(on)]).is_none() {
+                        let op = if on { "unblock" } else { "block" }
+                        let _ = hw_cli(["rfkill", move op, "bluetooth"])
+                    }
+                    batch.refresh = true
+                },
+                .Inhibit { on } => hw_inhibit(mut state, on),
+                .Power { action } => {
+                    if action == "logout" { let _ = hw_cli(["omarchy-system","logout"]) }
+                    else { let _ = hw_cli(["systemctl",action.clone()]) }
+                },
+                .Refresh => batch.refresh = true,
+                .PowerSample => batch.mask = batch.mask | HW_POWER_SYSFS,
+                .Changed(mask) => batch.mask = batch.mask | mask,
+                .MicMute => {
+                    if hw_cli(["wpctl","set-mute",HW_MIC,"toggle"]).is_some() { state.hw.mic_muted = !state.hw.mic_muted }
+                },
+                .MicVolume(level) => {
+                    if hw_cli(["wpctl","set-volume",HW_MIC,"$level%"]).is_some() { state.hw.mic_volume = level }
+                },
+                .SetSink(id) | .SetSource(id) => {
+                    let _ = hw_cli(["wpctl","set-default",id.clone()])
+                    batch.mask = batch.mask | HW_LOCAL
+                },
+                .RotationLock(on) => {
+                    if hw_cli(["omarchy-rotation-lock",hw_switch(on)]).is_some() { state.hw.rotation_locked = on }
+                },
+                .AutoBrightness(on) => {
+                    if hw_cli(["omarchy-auto-brightness",hw_switch(on)]).is_some() { state.hw.auto_brightness = on }
+                },
+                .NightLight(on) => {
+                    let dir = if state.state_root.is_empty() { "${state.home}/.local/state/omarchy" } else { "${state.state_root}/omarchy" }
+                    if !state.home.is_empty() && (try std.sys.Fs.make_dir_all(dir)).is_ok()
+                        && atomic_write_file("$dir/nightlight",std.bytes.of_str(if on { "1\n" } else { "" })) {
+                        state.hw.night_light = on
+                    }
+                },
+                .PowerProfile(profile) => {
+                    let source = if state.hw.plugged { "ac" } else { "battery" }
+                    if hw_cli(["omarchy-powerprofiles-set",move source,profile.clone()]).is_some() { state.hw.power_profile = profile.clone() }
+                },
+                .TextSize(size) => {
+                    if hw_cli(["omarchy-display-text-size","$size"]).is_some() { state.hw.text_size = size }
+                },
+                .CopyClipboard(text) => {
+                    let stream = stream_start(["wl-copy"])
+                    if stream is .Some((pid,fd)) {
+                        let _ = OsSys.stream_write(fd,std.bytes.of_str(text))
+                        OsSys.stream_close(pid,fd)
+                    }
+                },
+            }
+        },
+    }
+}
+
+priv fn hw_apply_batch(mut state: HwState, batch: HwBatch) needs { std.sys.Fs, OsSys } {
+    if batch.brightness is .Some(level) && hw_brightness(mut state,level) {
+        state.hw.brightness = clamp_brightness(level)
+    }
+    if batch.volume is .Some(level) && hw_cli(["wpctl", "set-volume", HW_SINK, "$level%"]).is_some() {
+        state.hw.volume = level
+    }
+}
+
+priv fn hw_run(jobs: std.sync.Receiver<HwJob>, samples: std.sync.Sink<HwSample>, fixed: Option<Hardware>, home: str, command: str,state_root: str,config_root: str) needs { std.sys.Fs, OsSys } {
+    let state = HwState { state_root:state_root.clone(), home: home.clone(), brightness_cmd: command.clone(), hw: hardware_default(), seq: 0, inhibitor: .None }
+    let live = fixed.is_none()
+    if fixed is .Some(hw) { state.hw = hw.clone() }
+    let last: Option<HwSample> = .None
+    loop {
+        let job = jobs.recv() ?? break
+        let batch = HwBatch { brightness: .None, volume: .None, refresh: false }
+        hw_process(mut state, mut batch, job, live)
+        // Apply only the last position of each slider in a burst.
+        for _ in 0..127 {
+            let .Ok(job) = jobs.try_recv() else { break }
+            hw_process(mut state, mut batch, job, live)
+        }
+        if live {
+            hw_apply_batch(mut state, batch)
+            if batch.refresh || batch.mask != 0 {
+                hw_sample(mut state.hw,if batch.refresh { HW_ALL } else { batch.mask },home,state_root,config_root)
+            }
+            if state.inhibitor is .Some((pid, fd)) && OsSys.child_alive(pid) == 0 {
+                OsSys.fd_close(fd)
+                state.inhibitor = .None
+            }
+            OsSys.reap_children()
+        }
+        state.hw.inhibited = state.inhibitor.is_some()
+        if last is .Some(prev) && prev.seq == state.seq && prev.hw == state.hw { continue }
+        let sample = HwSample { seq: state.seq, hw: state.hw.clone() }
+        if samples.try_send(sample.clone()).is_err() { break }
+        last = .Some(move sample)
+        OsSys.wake_signal()
+    }
+    if live {
+        stream_stop(mut state)
+        hw_inhibit(mut state, false)
+        OsSys.reap_children()
+    }
+}
+
+pub enum DeviceRequest {
+    WifiList { rescan: bool },
+    WifiConnect { ssid: str, password: Option<str> },
+    WifiSaved { ssid: str },
+    WifiDisconnect { ssid: str },
+    BtRefresh,
+    BtPower { on: bool },
+    BtScan { on: bool },
+    BtConnect { mac: str, paired: bool },
+    BtDisconnect { mac: str },
+}
+
+pub enum DeviceEvent {
+    WifiList { saved: Vec<str>, ok: bool, networks: Vec<WifiNetwork>, error: str },
+    WifiResult { ssid: str, ok: bool, error: str },
+    BtPower { ok: bool, error: str },
+    BtDevices { ok: bool, devices: Vec<BtDevice>, error: str },
+    BtScanState { scanning: bool },
+    BtResult { mac: str, ok: bool, error: str },
+}
+
+pub linear struct DeviceWorker {
+    priv wifi: std.sync.Channel<DeviceRequest>,
+    priv bt: std.sync.Channel<DeviceRequest>,
+    priv events: std.sync.Channel<DeviceEvent>,
+    priv wifi_thread: std.sys.Thread<()>,
+    priv bt_thread: std.sys.Thread<()>,
+}
+
+priv linear struct DeviceEndpoints {
+    priv jobs: std.sync.Receiver<DeviceRequest>,
+    priv events: std.sync.Sink<DeviceEvent>,
+    priv replies: Option<Map<str, str>>,
+}
+
+priv fn device_endpoints_release(move ends: DeviceEndpoints) {
+    let DeviceEndpoints { jobs, events, .. } = move ends
+    std.sync.Receiver.release(move jobs)
+    std.sync.Sink.release(move events)
+}
+
+priv fn device_spawn(name: str, jobs: std.sync.Channel<DeviceRequest>, events: std.sync.Channel<DeviceEvent>,
+    move replies: Option<Map<str, str>>)
+    -> Option<std.sys.Thread<()>> needs { std.sys.Threads, OsSys } {
+    let rx = jobs.with_receiver { r => r.share() }
+    let ends = DeviceEndpoints { jobs: move rx, events: events.sink(), replies: move replies }
+    let opts = std.sys.Thread.Options { name: .Some(name.clone()) }
+    match std.sys.Thread.spawn(move ends, opts, { move arg =>
+        device_run(arg)
+        device_endpoints_release(move arg)
+    }) {
+        .Ok(thread) => .Some(move thread),
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move err
+            device_endpoints_release(move arg)
+            .None
+        },
+    }
+}
+
+pub fn device_worker_start() -> Option<DeviceWorker> needs { std.sys.Threads, OsSys } {
+    device_worker_with_replies(move .None)
+}
+
+// Fixed replies exercise both queues and the real parsers without starting device tools.
+priv fn device_worker_with_replies(move replies: Option<Map<str, str>>) -> Option<DeviceWorker> needs { std.sys.Threads, OsSys } {
+    let wifi = std.sync.Channel.new<DeviceRequest>(0)
+    let events = std.sync.Channel.new<DeviceEvent>(0)
+    let .Some(wifi_thread) = device_spawn("devices-wifi", wifi, events, move replies.clone()) else {
+        std.sync.Channel.release(move wifi)
+        std.sync.Channel.release(move events)
+        return .None
+    }
+    let bt = std.sync.Channel.new<DeviceRequest>(0)
+    let .Some(bt_thread) = device_spawn("devices-bt", bt, events, move replies) else {
+        wifi.close()
+        std.sys.Thread.join(move wifi_thread)
+        std.sync.Channel.release(move wifi)
+        std.sync.Channel.release(move bt)
+        std.sync.Channel.release(move events)
+        return .None
+    }
+    .Some(DeviceWorker { wifi: move wifi, bt: move bt, events: move events,
+        wifi_thread: move wifi_thread, bt_thread: move bt_thread })
+}
+
+pub fn device_worker_send(dw: DeviceWorker, move req: DeviceRequest) {
+    if req is .WifiList { .. } | .WifiConnect { .. } | .WifiSaved { .. } | .WifiDisconnect { .. } {
+        let _ = dw.wifi.try_send(move req)
+    } else {
+        let _ = dw.bt.try_send(move req)
+    }
+}
+
+pub fn device_worker_stop(move dw: DeviceWorker) {
+    let DeviceWorker { wifi, bt, events, wifi_thread, bt_thread } = move dw
+    wifi.close()
+    bt.close()
+    std.sys.Thread.join(move wifi_thread)
+    std.sys.Thread.join(move bt_thread)
+    std.sync.Channel.release(move wifi)
+    std.sync.Channel.release(move bt)
+    std.sync.Channel.release(move events)
+}
+
+priv fn device_emit(ep: DeviceEndpoints, move event: DeviceEvent) needs { OsSys } {
+    if ep.events.try_send(move event).is_ok() { OsSys.wake_signal() }
+}
+
+priv fn device_complaint(raw: str, name: str) -> str {
+    let message = "$name failed"
+    for line in strip_ansi(raw).lines() {
+        let text = line.trim()
+        if text.is_empty() { continue }
+        message = move text
+        if message.contains("Error") || message.contains("Failed") { break }
+    }
+    for prefix in ["Error: ", "Connection activation failed: "] {
+        if message.starts_with(prefix) {
+            let tail: view str = message[prefix.len()..]
+            message = tail.to_owned()
+        }
+    }
+    message = message.replace("org.bluez.Error.Failed ", "").replace("org.bluez.Error.", "")
+    let count = 0u64
+    let short = ""
+    for ch in message.chars() {
+        if count == 79 { break }
+        std.text.push_scalar(mut short, ch)
+        count += 1
+    }
+    if message.len() > short.len() + 1 { return "$short…" }
+    move message
+}
+
+// All arguments are NUL-delimited. Nothing is interpreted by a shell.
+priv fn device_tool(ep: DeviceEndpoints, seconds: i32, args: Vec<str>) -> (bool, str) needs { OsSys } {
+    if ep.replies is .Some(replies) {
+        let key = std.text.join(args, " ")
+        let reply = replies.lookup(key) ?? return (false, "Command unavailable")
+        return (true, move reply)
+    }
+    let .Some(argv) = pack_argv(args) else { return (false, "Invalid argument") }
+    let buf = Vec.filled<u8>(HW_OUTPUT_BYTES, 0)
+    let code: i32 = -1
+    let n = OsSys.run_cmd_capture_any(argv, args.len().to_i32(), seconds, mut buf.slice_mut(0, HW_OUTPUT_BYTES), mut code)
+    if n == -110 || code == 124 || code == 137 { return (false, "Timed out") }
+    if code == 127 || n == -2 { return (false, "${args[0]} is not installed") }
+    if n < 0 { return (false, "${args[0]} failed ($n)") }
+    let text = std.text.from_utf8_lossy(buf.view_of()[..n.to_u64()])
+    if code == 0 { (true, move text) } else { (false, device_complaint(text, args[0])) }
+}
+
+priv fn device_wifi_list(ep: DeviceEndpoints, cached: bool) -> (bool, str) needs { OsSys } {
+    let args: Vec<str> = ["nmcli", "-t", "-f", "SSID,SIGNAL,SECURITY,ACTIVE", "dev", "wifi", "list"]
+    if cached {
+        args.push(move "--rescan")
+        args.push(move "no")
+    }
+    device_tool(ep, 8, args)
+}
+
+priv fn device_list_networks(ep: DeviceEndpoints, rescan: bool) -> Option<DeviceRequest> needs { OsSys } {
+    for attempt in 0..4u32 {
+        if ep.jobs.is_closed() { break }
+        if attempt == 0 && rescan { continue }
+        if attempt > 1 {
+            match move ep.jobs.recv_timeout(2000000000) {
+                .Ok(next) => {
+                    device_emit(ep, move DeviceEvent.WifiList { saved: [], ok: true, networks: [], error: "" })
+                    return .Some(next.clone())
+                },
+                .Err(.Closed) => break,
+                .Err(.Timeout) => (),
+            }
+        }
+        if attempt > 0 { let _ = device_tool(ep, 10, ["nmcli", "dev", "wifi", "rescan"]) }
+        let result = device_wifi_list(ep, attempt == 0)
+        if !result.0 && attempt > 0 { result = device_wifi_list(ep, true) }
+        let (ok, text) = move result
+        if !ok {
+            device_emit(ep, move DeviceEvent.WifiList { saved: [], ok, networks: [], error: move text })
+            break
+        }
+        let networks = parse_nmcli_wifi_list(text)
+        if !networks.is_empty() || attempt == 3 {
+            device_emit(ep, move DeviceEvent.WifiList { saved: wifi_saved(ep), ok, networks: move networks, error: "" })
+            break
+        }
+    }
+    .None
+}
+
+priv fn device_disconnect_wifi(ep: DeviceEndpoints, ssid: str) -> (bool, str) needs { OsSys } {
+    let result = device_tool(ep, 10, ["nmcli", "con", "down", "id", ssid.clone()])
+    if result.0 { return move result }
+    let (ok, text) = device_tool(ep, 5, ["nmcli", "-t", "-f", "DEVICE,TYPE,STATE", "dev"])
+    if !ok { return (false, move text) }
+    let .Some(device) = parse_wifi_device(text) else { return move result }
+    device_tool(ep, 10, ["nmcli", "dev", "disconnect", move device])
+}
+
+priv fn device_bt_power(ep: DeviceEndpoints, on: bool) -> (bool, str) needs { OsSys } {
+    let result = device_tool(ep, 5, ["bluetoothctl", "power", hw_switch(on)])
+    if !result.0 {
+        let block = if on { "unblock" } else { "block" }
+        if device_tool(ep, 2, ["rfkill", move block, "bluetooth"]).0 { return (true, "") }
+    }
+    move result
+}
+
+priv fn device_connect_bt(ep: DeviceEndpoints, mac: str, paired: bool) -> (bool, str) needs { OsSys } {
+    if !paired {
+        let (ok, error) = device_tool(ep, 15, ["bluetoothctl", "pair", mac.clone()])
+        if !ok && !error.contains("AlreadyExists") { return (false, move error) }
+        let _ = device_tool(ep, 5, ["bluetoothctl", "trust", mac.clone()])
+    }
+    device_tool(ep, 15, ["bluetoothctl", "connect", mac.clone()])
+}
+
+priv struct Scan {
+    priv pid: i32 = 0,
+    priv until: u64 = 0,
+    priv refresh: u64 = 0,
+}
+
+priv fn device_scan_start(ep: DeviceEndpoints, mut scan: Scan) needs { OsSys } {
+    if scan.pid > 0 || ep.replies.is_some() { return }
+    let argv = pack_argv(["bluetoothctl", "--timeout", "12", "scan", "on"]) ?? return
+    let pid = OsSys.spawn_bg(argv, 5)
+    if pid > 0 {
+        let now = OsSys.monotonic_ms()
+        scan = Scan { pid, until: now + 12000, refresh: now + 2500 }
+    }
+    device_emit(ep, move DeviceEvent.BtScanState(pid > 0))
+    if pid <= 0 {
+        device_emit(ep, move DeviceEvent.BtDevices { ok: false, devices: [], error: "Cannot start bluetoothctl ($pid)" })
+    }
+}
+
+priv fn device_scan_stop(ep: DeviceEndpoints, mut scan: Scan) needs { OsSys } {
+    if scan.pid <= 0 { return }
+    OsSys.kill_wait(scan.pid)
+    scan = Scan {}
+    device_emit(ep, move DeviceEvent.BtScanState(false))
+    let _ = device_tool(ep, 2, ["bluetoothctl", "scan", "off"])
+}
+
+priv fn device_refresh_bt(ep: DeviceEndpoints, scanning: bool) -> Option<DeviceRequest> needs { OsSys } {
+    let (ok, text) = device_tool(ep, 5, ["bluetoothctl", "devices"])
+    if !ok {
+        if !scanning { device_emit(ep, move DeviceEvent.BtDevices { ok, devices: [], error: move text }) }
+        return .None
+    }
+    let found = parse_bluetoothctl_devices(text)
+    let devices: Vec<BtDevice> = []
+    // Query adapter-wide sets once. A busy scan must not start a process per row.
+    let paired = device_tool(ep,3,["bluetoothctl","devices","Paired"])
+    let connected = device_tool(ep,3,["bluetoothctl","devices","Connected"])
+    let trusted = device_tool(ep,3,["bluetoothctl","devices","Trusted"])
+    let detailed = 0u32
+    for named in [true, false] {
+        for d in found {
+            if ep.jobs.is_closed() { return .None }
+            if devices.len() >= 24 { break }
+            if named != bt_is_named(d.0, d.1) { continue }
+            if scanning && ep.jobs.try_recv() is .Ok(next) { return .Some(move next) }
+            let device = parse_bluetoothctl_info(d.0,d.1,"")
+            device.paired = paired.0 && paired.1.contains(d.0)
+            device.connected = connected.0 && connected.1.contains(d.0)
+            device.trusted = trusted.0 && trusted.1.contains(d.0)
+            if detailed < 2 && (device.connected || (!scanning && !connected.0)) {
+                let (got, info) = device_tool(ep,3,["bluetoothctl","info",d.0.clone()])
+                if got { device = parse_bluetoothctl_info(d.0,d.1,info) }
+                detailed += 1
+            }
+            devices.push(move device)
+        }
+    }
+    sort_bt_devices(mut devices)
+    device_emit(ep, move DeviceEvent.BtDevices { ok, devices: move devices, error: "" })
+    .None
+}
+
+priv fn device_next(ep: DeviceEndpoints, mut scan: Scan) -> Option<DeviceRequest> needs { OsSys } {
+    while !ep.jobs.is_closed() {
+        if scan.pid <= 0 {
+            let req = ep.jobs.recv() ?? return .None
+            return .Some(move req)
+        }
+        let now = OsSys.monotonic_ms()
+        let deadline = std.num.min(scan.refresh, scan.until)
+        if now < deadline {
+            match move ep.jobs.recv_timeout((deadline - now) * 1000000) {
+                .Ok(req) => return .Some(req.clone()),
+                .Err(.Closed) => return .None,
+                .Err(.Timeout) => (),
+            }
+        }
+        let at = OsSys.monotonic_ms()
+        if at >= scan.until || OsSys.child_alive(scan.pid) == 0 {
+            device_scan_stop(ep, mut scan)
+        } else { scan.refresh = at + 2500 }
+        if device_refresh_bt(ep, true) is .Some(req) { return .Some(move req) }
+    }
+    .None
+}
+
+priv fn device_run(ep: DeviceEndpoints) needs { OsSys } {
+    let scan = Scan {}
+    let pending: Option<DeviceRequest> = .None
+    while !ep.jobs.is_closed() {
+        if pending.is_none() { pending = device_next(ep, mut scan) }
+        let .Some(req) = std.mem.take(mut pending) else { break }
+        match move req {
+            .WifiList { rescan } => pending = device_list_networks(ep, rescan),
+            .WifiConnect { ssid, password } => {
+                let (ok, msg) = wifi_activate(ep,ssid,password)
+                device_emit(ep, move DeviceEvent.WifiResult { ssid: move ssid, ok, error: move msg })
+                pending = device_list_networks(ep, false)
+            },
+            .WifiSaved(ssid) => {
+                let (ok,msg) = device_tool(ep,22,["nmcli","--wait","20","con","up","id",ssid.clone()])
+                device_emit(ep,move DeviceEvent.WifiResult { ssid: move ssid, ok, error: move msg })
+                if ok { pending = device_list_networks(ep,false) }
+            },
+            .WifiDisconnect { ssid } => {
+                let (ok, msg) = device_disconnect_wifi(ep, ssid)
+                device_emit(ep, move DeviceEvent.WifiResult { ssid: move ssid, ok, error: move msg })
+                pending = device_list_networks(ep, false)
+            },
+            .BtRefresh => pending = device_refresh_bt(ep, scan.pid > 0),
+            .BtPower { on } => {
+                if !on { device_scan_stop(ep, mut scan) }
+                let (ok, msg) = device_bt_power(ep, on)
+                device_emit(ep, move DeviceEvent.BtPower { ok, error: move msg })
+                if on && ok { pending = device_refresh_bt(ep, false) }
+            },
+            .BtScan { on } => {
+                if on { device_scan_start(ep, mut scan) } else { device_scan_stop(ep, mut scan) }
+            },
+            .BtConnect { mac, paired } => {
+                device_scan_stop(ep, mut scan)
+                let (ok, msg) = device_connect_bt(ep, mac, paired)
+                device_emit(ep, move DeviceEvent.BtResult { mac: move mac, ok, error: move msg })
+                pending = device_refresh_bt(ep, false)
+            },
+            .BtDisconnect { mac } => {
+                let (ok, msg) = device_tool(ep, 10, ["bluetoothctl", "disconnect", mac.clone()])
+                device_emit(ep, move DeviceEvent.BtResult { mac: move mac, ok, error: move msg })
+                pending = device_refresh_bt(ep, scan.pid > 0)
+            },
+        }
+    }
+    device_scan_stop(ep, mut scan)
+}
+
+priv const HW_MIC: str = "@DEFAULT_AUDIO_SOURCE@"
+
+priv fn hw_audio_devices(mut hw: Hardware, output: str) {
+    hw.audio_sinks.clear()
+    hw.audio_sources.clear()
+    hw.audio_output_name = ""
+    let section = ""
+    for line in output.lines() {
+        if line.trim() == "Video" { break }
+        if line.contains("Sinks:") { section = "out" }
+        else if line.contains("Sources:") { section = "in" }
+        else if line.contains(":") && !line.contains(". ") { section = "" }
+        if section.is_empty() { continue }
+        let pair = std.text.split_once(line,". ") ?? continue
+        let words = std.text.split_whitespace(pair.before)
+        if words.is_empty() { continue }
+        let id = std.num.parse_u32(words[words.len()-1]) ?? continue
+        let name = pair.after.split(" [")[0].trim()
+        let selected = pair.before.contains("*")
+        if section == "out" {
+            if selected { hw.audio_output_name = name.clone() }
+            hw.audio_sinks.push(move ("$id",move name,selected))
+        } else { hw.audio_sources.push(move ("$id",move name,selected)) }
+    }
+}
+
+priv fn stream_start(args: Vec<str>) -> Option<(i32,i32)> needs { OsSys } {
+    let argv = pack_argv(args)?
+    let pair = Vec.filled<i32>(2,-1)
+    if OsSys.stream_open(argv,args.len().to_i32(),mut pair.slice_mut(0,2)) != 0 { return .None }
+    .Some((pair[0],pair[1]))
+}
+
+priv fn stream_stop(mut state: HwState) needs { OsSys } {
+    if state.stream is .Some((pid,fd)) { OsSys.stream_close(pid,fd) }
+    state.stream = .None
+}
+
+priv fn hw_brightness(mut state: HwState, value: u8, fallback: str = "brightnessctl") -> bool needs { OsSys, std.sys.Fs } {
+    let level = clamp_brightness(value)
+    if state.stream.is_none() {
+        let cmd = if state.brightness_cmd.is_empty() { "omarchy-brightness-display" } else { state.brightness_cmd.clone() }
+        state.stream = stream_start([move cmd,"--stream"])
+    }
+    if state.stream is .Some((_,fd)) {
+        if OsSys.stream_write(fd,std.bytes.of_str("$level.00\n")) == 0 { return true }
+        stream_stop(mut state)
+    }
+    hw_cli([fallback.clone(),"set","$level%"]).is_some() || hw_set_brightness(level)
+}
+
+pub struct BatterySmoother {
+    pub shown: Option<u8> = .None,
+    pub plugged: bool = false,
+    pub changed: u64 = 0,
+    pub behind: Option<u64> = .None,
+    pub alerted: bool = false,
+}
+
+// Only charge an elapsed interval once. Frequent property signals must not
+// accelerate the gauge or postpone the next one-point step indefinitely.
+pub fn battery_sample(mut s: BatterySmoother, mut hw: Hardware, now: u64) -> bool {
+    let .Some(raw) = hw.battery else { return false }
+    let discharging = !hw.plugged && hw.status == "Discharging"
+    if hw.plugged || raw > 12 { s.alerted = false }
+    let warn = !s.alerted && raw <= 10 && discharging
+    if warn { s.alerted = true }
+    let old = s.shown ?? raw
+    if s.shown.is_none() || hw.plugged != s.plugged || raw == 100 || hw.status == "Full" {
+        s.shown = .Some(raw)
+        s.changed = now
+        s.behind = .None
+    } else {
+        let gap = std.num.max(old,raw) - std.num.min(old,raw)
+        if gap <= 5 { s.behind = .None }
+        else if s.behind.is_none() { s.behind = .Some(now) }
+        let fast = now >= (s.behind ?? now) + 120000
+        let interval = if fast { 12000u64 } else { 60000u64 }
+        if gap == 0 || (raw > old) != hw.plugged {
+            s.changed = now
+            s.behind = .None
+        } else if now >= s.changed + interval {
+            let elapsed = now-s.changed
+            let allowance = if fast && elapsed > 60000 {
+                (elapsed-60000)/60000 + 5
+            } else { elapsed/interval }
+            let steps = std.num.min(gap.to_u64(),allowance)
+            s.shown = .Some(if raw > old { old + steps.to_u8() } else { old - steps.to_u8() })
+            s.changed = now-elapsed%interval
+            if steps == gap.to_u64() { s.changed = now }
+        }
+    }
+    s.plugged = hw.plugged
+    hw.battery = s.shown
+    warn
+}
+
+pub fn parse_nmcli_saved_wifi(output: str) -> Vec<str> {
+    let names: Vec<str> = []
+    for line in output.lines() {
+        let fields = split_nmcli_fields(line)
+        if fields.len() == 2 && fields[1] == "802-11-wireless" { names.push(fields[0].clone()) }
+    }
+    move names
+}
+
+pub fn wifi_connect_argv_and_secret(ssid: str, password: str, path: str) -> (Vec<str>,Vec<u8>) {
+    (["nmcli","--wait","20","con","up","id",ssid.clone(),"passwd-file",path.clone()],
+        std.bytes.of_str(password.replace("\n","").replace("\r","")))
+}
+
+priv fn wifi_saved(ep: DeviceEndpoints) -> Vec<str> needs { OsSys } {
+    let (ok,output) = device_tool(ep,5,["nmcli","-t","-f","NAME,TYPE","con","show"])
+    if ok { parse_nmcli_saved_wifi(output) } else { [] }
+}
+
+priv fn wifi_activate(ep: DeviceEndpoints, ssid: str, password: Option<str>) -> (bool,str) needs { OsSys } {
+    let .Some(secret) = password else {
+        return device_tool(ep,22,["nmcli","--wait","20","dev","wifi","connect",ssid.clone()])
+    }
+    if !wifi_saved(ep).contains(ssid) {
+        let (_,listing) = device_tool(ep,5,["nmcli","-t","-f","DEVICE,TYPE,STATE","dev"])
+        let dev = "*"
+        for line in listing.lines() {
+            let fields = split_nmcli_fields(line)
+            if fields.len() >= 2 && fields[1] == "wifi" {
+                dev = fields[0].clone()
+                break
+            }
+        }
+        let added = device_tool(ep,8,["nmcli","con","add","type","wifi","ifname",move dev,"con-name",
+            ssid.clone(),"ssid",ssid.clone(),"wifi-sec.key-mgmt","wpa-psk"])
+        if !added.0 { return move added }
+    }
+    let path = Vec.filled<u8>(96,0)
+    let (args,bytes) = wifi_connect_argv_and_secret(ssid,secret,"")
+    let fd = OsSys.write_secret_file(bytes,mut path.slice_mut(0,96))
+    let n = bytes.len()
+    OsSys.erase(mut bytes.slice_mut(0,n))
+    if fd < 0 { return (false,"Cannot create private password file") }
+    let end = 0u64
+    while end < 96 && path[end] != 0 { end += 1 }
+    let name = std.text.from_utf8_lossy(path.view_of()[..end])
+    let last = args.len()-1
+    args[last] = move name
+    let result = device_tool(ep,22,args)
+    if OsSys.erase_unlink(fd,path.view_of()[..end]) != 0 { return (false,"Private file cleanup failed") }
+    move result
+}

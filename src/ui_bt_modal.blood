@@ -1,0 +1,291 @@
+namespace omarchy_shell
+
+@derive(Copy, Eq)
+pub enum BtIcon { Audio, Keyboard, Mouse, Gamepad, Phone, Computer, Other }
+
+pub fn bt_icon_parse(name: str) -> BtIcon {
+    match name {
+        "input-keyboard" => .Keyboard, "input-mouse" => .Mouse, "input-gaming" => .Gamepad,
+        "phone" => .Phone, "computer" => .Computer,
+        _ => if name.starts_with("audio-") { .Audio } else { .Other },
+    }
+}
+
+pub fn bt_icon_badge(icon: BtIcon) -> str {
+    match icon {
+        .Audio => "AUD", .Keyboard => "KBD", .Mouse => "MSE", .Gamepad => "PAD",
+        .Phone => "PHN", .Computer => "PC", .Other => "BT",
+    }
+}
+
+@derive(Eq)
+pub struct BtDevice {
+    pub mac: str,
+    pub name: str,
+    pub paired: bool,
+    pub connected: bool,
+    pub trusted: bool,
+    pub icon: BtIcon,
+    pub battery: Option<u8>,
+}
+
+pub fn bt_is_named(mac: str, name: str) -> bool {
+    !name.is_empty() && std.text.lower(name.replace("-", ":")) != std.text.lower(mac)
+}
+
+pub fn bt_device_title(d: BtDevice) -> str {
+    if bt_is_named(d.mac, d.name) { d.name.clone() } else { "Unknown device" }
+}
+
+priv fn bt_hex_digit(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10) }
+    else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10) }
+    else { .None }
+}
+
+priv fn bt_valid_mac(mac: str) -> bool {
+    if mac.len() != 17 { return false }
+    for i in 0..17u64 {
+        if i % 3 == 2 {
+            if mac.byte(i) != ':' { return false }
+        } else if bt_hex_digit(mac.byte(i)).is_none() { return false }
+    }
+    true
+}
+
+@derive(Copy)
+priv enum TerminalEscape { Text, Esc, Csi, Osc, OscEsc }
+
+pub fn strip_ansi(text: str) -> str {
+    let out = ""
+    let state = TerminalEscape.Text
+    for ch in text.chars() {
+        // Keep records separate even if a terminal sequence was cut short.
+        if ch == 10 {
+            state = .Text
+            out.push("\n")
+            continue
+        }
+        if state is .Osc | .OscEsc {
+            if ch == 7 || ch == 156 || (ch == 92 && state is .OscEsc) { state = .Text }
+            else if ch == 27 { state = .OscEsc }
+            else { state = .Osc }
+            continue
+        }
+        if ch == 27 { state = .Esc }
+        else if ch == 155 || (ch == 91 && state is .Esc) { state = .Csi }
+        else if ch == 157 || (ch == 93 && state is .Esc) { state = .Osc }
+        else if state is .Csi {
+            if ch >= 64 && ch <= 126 { state = .Text }
+        } else if state is .Esc {
+            if ch >= 48 { state = .Text }
+        } else if ch >= 32 && (ch < 127 || ch >= 160) { std.text.push_scalar(mut out, ch) }
+    }
+    move out
+}
+
+pub fn parse_bluetoothctl_devices(output: str) -> Vec<(str, str)> {
+    let found: Vec<(str, str)> = []
+    let positions: Map<str, u64> = Map.new()
+    for line in strip_ansi(output).lines() {
+        let raw = std.text.strip_prefix(line.trim(), "Device ") ?? continue
+        let space = raw.find(" ") ?? raw.len()
+        let mac: view str = raw[..space]
+        if !bt_valid_mac(mac) { continue }
+        let key = std.text.lower(mac)
+        let name = raw[space..].trim()
+        if positions.lookup(key) is .Some(i) {
+            if !bt_is_named(mac, found[i].1) && bt_is_named(mac, name) {
+                let first = found[i].0.clone()
+                found[i] = (move first, move name)
+            }
+        } else {
+            positions.insert(move key, found.len())
+            found.push((mac.to_owned(), move name))
+        }
+    }
+    move found
+}
+
+priv fn bt_battery(value: str) -> Option<u8> {
+    let parts = value.split("(")
+    if parts.len() > 1 {
+        let dec = parts[1].split(")")
+        let decimal = dec[0].trim()
+        let digits = std.text.strip_suffix(decimal, "%") ?? decimal.clone()
+        let level: Option<u8> = try std.num.parse_u8(digits.trim())
+        if level is .Some(n) { return .Some(std.num.min(n, 100)) }
+    }
+    let words = std.text.split_whitespace(value)
+    if words.is_empty() { return .None }
+    let raw = words[0].clone()
+    if raw.starts_with("0x") || raw.starts_with("0X") {
+        if raw.len() < 3 || raw.len() > 4 { return .None }
+        let level = 0u8
+        for i in 2..raw.len() { level = 16 * level + bt_hex_digit(raw.byte(i))? }
+        return .Some(std.num.min(level, 100))
+    }
+    let n = std.num.parse_u8(raw.replace("%", "")) ?? return .None
+    .Some(std.num.min(n, 100))
+}
+
+pub fn parse_bluetoothctl_info(mac: str, fallback_name: str, output: str) -> BtDevice {
+    let d = BtDevice { mac: mac.clone(), name: fallback_name.trim(), paired: false, connected: false,
+        trusted: false, icon: .Other, battery: .None }
+    if !bt_is_named(mac, d.name) { d.name = mac.clone() }
+    let alias = false
+    for line in strip_ansi(output).lines() {
+        let parts = std.text.split_once(line.trim(), ":") ?? continue
+        let value = parts.after.trim()
+        match parts.before {
+            "Alias" | "Name" => {
+                if !alias && bt_is_named(mac, value) {
+                    alias = parts.before == "Alias"
+                    d.name = move value
+                }
+            },
+            "Connected" => d.connected = value == "yes",
+            "Trusted" => d.trusted = value == "yes",
+            "Paired" => d.paired = value == "yes",
+            "Icon" => d.icon = bt_icon_parse(value),
+            "Battery Percentage" => d.battery = bt_battery(value),
+            _ => (),
+        }
+    }
+    move d
+}
+
+priv fn bt_order(a: BtDevice, b: BtDevice) -> Ordering {
+    if a.connected != b.connected { return if a.connected { .Less } else { .Greater } }
+    if a.paired != b.paired { return if a.paired { .Less } else { .Greater } }
+    let named = bt_is_named(a.mac, a.name)
+    if named != bt_is_named(b.mac, b.name) { return if named { .Less } else { .Greater } }
+    let order = std.text.cmp(std.text.lower(a.name), std.text.lower(b.name))
+    if order == .Equal { std.text.cmp(a.mac, b.mac) } else { order }
+}
+
+pub fn sort_bt_devices(mut devices: Vec<BtDevice>) { devices.sort_by(bt_order) }
+
+@derive(Eq)
+pub struct BtModalState {
+    pub devices: Vec<BtDevice>,
+    pub pending_bt_devices: Option<Vec<BtDevice>>,
+    pub scanning: bool,
+    pub loading: bool,
+    pub busy_mac: Option<str>,
+    pub error: Option<str>,
+    pub page: u64,
+    pub power: Option<bool>,
+}
+
+pub fn bt_modal_default() -> BtModalState {
+    BtModalState { devices: [], pending_bt_devices: .None, scanning: false, loading: false,
+        busy_mac: .None, error: .None, page: 0, power: .None }
+}
+
+pub fn BtModalState.pages(s: BtModalState) -> u64 { ui_page_count(s.devices.len(), 5) }
+
+pub fn BtModalState.apply_devices(mut s: BtModalState, ok: bool, move devices: Vec<BtDevice>, error: str, touching: bool) {
+    s.loading = false
+    if !ok { s.error = .Some(error.clone()) }
+    else if touching { s.pending_bt_devices = .Some(move devices) }
+    else {
+        s.pending_bt_devices = .None
+        s.devices = move devices
+        s.page = std.num.min(s.page, s.pages() - 1)
+    }
+}
+
+pub fn BtModalState.flush_pending(mut s: BtModalState) -> bool {
+    let .Some(devices) = std.mem.take(mut s.pending_bt_devices) else { return false }
+    s.apply_devices(true, move devices, "", false)
+    true
+}
+
+pub fn BtModalState.apply_power_result(mut s: BtModalState, ok: bool, move error: str) {
+    s.power = .None
+    if !ok {
+        s.loading = false
+        s.error = .Some(move error)
+    }
+}
+
+pub fn BtModalState.apply_action_result(mut s: BtModalState, mac: str, ok: bool, error: str) {
+    if s.busy_mac is .Some(id) && id == mac { s.busy_mac = .None }
+    s.error = if ok { .None } else { .Some(error.clone()) }
+}
+
+pub fn BtModalState.reset_on_close(mut s: BtModalState) {
+    let _ = s.flush_pending()
+    s.scanning = false
+    s.error = .None
+    s.page = 0
+}
+
+priv fn bt_row(mut p: Painter, t: Theme, panel: Ground, x: f32, y: f32, w: f32, index: u64, d: BtDevice, busy: bool, mut hits: Vec<Hit>) needs { GlSys } {
+    let c = t.palette
+    let g = panel.on(t, theme_card_rgb(t))
+    let r = rect(x, y, w, 56.0)
+    if d.connected { ui_outlined(mut p, t, r, 13.0, g.base, c.green) }
+    else { ui_card(mut p, t, r, 13.0, g.base) }
+    let raised = theme_elevated_rgb(t)
+    let hue = if d.connected { c.cyan } else { c.accent }
+    ui_pill(mut p, t, rect(x+10.0, y + 15.0, 42.0, 24.0), bt_icon_badge(d.icon), raised, hue, false)
+    let (detail, color) = if d.connected {
+        let text = if d.battery is .Some(level) { "Connected · $level%" } else { "Connected" }
+        (move text, g.hue(t, c.green))
+    } else if d.paired { ("Paired", g.hue(t, c.accent)) } else { (d.mac.clone(), g.subtext(t)) }
+    ui_clipped(mut p, rect(x+60.0, y + 7.0, w-164.0, 23.0), bt_device_title(d), t.font.subtitle, g.text)
+    ui_caption(mut p, rect(x+60.0, y + 30.0, w-164.0, 18.0), detail, t.font.body_small, color)
+    let (label, fill, ink) = if busy { ("...", g.base, g.text) }
+        else if d.connected { ("Disconnect", raised, c.red) }
+        else if d.paired { ("Connect", g.base, c.accent) }
+        else { ("Pair", g.base, c.magenta) }
+    ui_pill(mut p, t, rect(x+w-94.0, y + 6.0, 82.0, 44.0), label, fill, ink, !busy)
+    ui_hit(mut hits, rect(x, y, w, 56.0), .BtToggleDevice(index))
+}
+
+pub fn ui_bt_modal_draw(mut p: Painter, m: Model, mut hits: Vec<Hit>) needs { GlSys } {
+    let t: view Theme = m.theme
+    let c = t.palette
+    let g = ground_panel(.Control, t)
+    ui_header(mut p, t, g, mut hits, "Bluetooth", .ControlBack)
+    let on = m.hw.bluetooth
+    let raised = theme_elevated_rgb(t)
+    let s: view BtModalState = m.bt_modal
+    ui_pill(mut p, t, rect(p.w-180.0, 9.0, 48.0, 44.0), ui_toggle_state(on),
+        if on { raised } else { theme_card_rgb(t) }, if on { c.cyan } else { g.text }, on)
+    ui_hit(mut hits, rect(p.w-180.0, 9.0, 48.0, 44.0), .Bluetooth)
+    if !on { return ui_radio_off(mut p, t, g, mut hits, "Bluetooth", .Bluetooth) }
+    let (label, hue) = if s.scanning { ("Stop", c.red) } else { ("Scan", c.accent) }
+    ui_pill(mut p, t, rect(p.w-126.0, 9.0, 64.0, 44.0), label, raised, hue, false)
+    ui_hit(mut hits, rect(p.w-126.0, 9.0, 64.0, 44.0), .BtToggleScan)
+    let status = ""
+    if s.busy_mac is .Some(mac) {
+        for d in s.devices {
+            if d.mac != mac { continue }
+            let verb = if d.connected { "Disconnecting from" } else if d.paired { "Connecting to" } else { "Pairing with" }
+            status = "$verb ${bt_device_title(d)}..."
+        }
+    }
+    if status.is_empty() {
+        if s.scanning { status = "Scanning for devices..." }
+        else if s.loading { status = "Loading devices..." }
+    }
+    if s.error is .Some(error) { ui_notice(mut p, t, 54.0, error, c.red) }
+    else if !status.is_empty() { ui_notice(mut p, t, 54.0, status, c.cyan) }
+    else { ui_caption(mut p, rect(24.0, 54.0, 292.0, 26.0), "Scan to find new devices", t.font.body_small, g.subtext(t)) }
+    if s.devices.is_empty() && !s.scanning && !s.loading {
+        ui_centered(mut p, rect(30.0, 128.0, 280.0, 30.0), "No devices found", t.font.title, g.subtext(t))
+    }
+    for slot in 0..5u64 {
+        let index = s.page * 5 + slot
+        if index >= s.devices.len() { break }
+        let busy = s.busy_mac is .Some(mac) && mac == s.devices[index].mac
+        let cols = if control_columns(p) { 2u64 } else { 1u64 }
+        let stride = p.w/cols.to_f32()
+        bt_row(mut p,t,g,12.0+(slot%cols).to_f32()*stride,88.0+(slot/cols).to_f32()*60.0,stride-24.0,index, s.devices[index], busy, mut hits)
+    }
+    if s.pages() > 1 { ui_pager(mut p, t, g, mut hits, s.page, s.pages()) }
+}

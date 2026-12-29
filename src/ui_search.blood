@@ -1,0 +1,159 @@
+namespace omarchy_shell
+
+@derive(Copy, Eq)
+pub enum SearchCommand { Lock, Overview, Control, Notifications, Keyboard, Wallpaper, BarStyle }
+
+pub struct SearchItem {
+    pub label: str,
+    pub action: UiAction,
+    pub score: u64,
+}
+
+pub fn search_rank_score(target: str, query: str) -> u64 {
+    let text = std.text.lower(target)
+    let q = std.text.lower(query.trim())
+    if q.is_empty() { return 0 }
+    if text == q { return 500 }
+    if text.starts_with(q) { return 400 }
+    let initials = ""
+    let start = true
+    for ch in text.chars() {
+        if ch == ' ' || ch == '-' || ch == '.' || ch == ':' || ch == '_' { start = true }
+        else if start { std.text.push_char(mut initials, std.text.Char(ch)); start = false }
+    }
+    if initials.starts_with(q) { return 300 }
+    if text.contains(q) { return 200 }
+    let at = 0u64
+    for i in 0..text.len() {
+        if text.byte(i) == q.byte(at) {
+            at += 1
+            if at == q.len() { return 100 }
+        }
+    }
+    0
+}
+
+priv fn search_add(mut items: Vec<SearchItem>, label: str, action: UiAction, score: u64) {
+    if score > 0 { items.push(move SearchItem { label: label.clone(), action, score }) }
+}
+
+priv fn search_order(a: SearchItem, b: SearchItem) -> Ordering {
+    if a.score != b.score { return b.score.cmp(a.score) }
+    std.text.cmp(a.label,b.label)
+}
+
+pub fn search_results(m: Model) -> Vec<SearchItem> {
+    let items: Vec<SearchItem> = []
+    let query = m.search.trim()
+    if query.is_empty() {
+        for id in m.recents {
+            for i in 0..m.catalog.apps.len() {
+                if m.catalog.apps[i].id == id { search_add(mut items,m.catalog.apps[i].name,.Launch(i),1); break }
+            }
+        }
+        return move items
+    }
+    for i in 0..m.catalog.apps.len() {
+        let app: view AppEntry = m.catalog.apps[i]
+        let score = std.num.max(search_rank_score(app.name,query), search_rank_score(app.id,query))
+        if score == 0 && app.search.contains(std.text.lower(query)) { score = 90 }
+        search_add(mut items, app.name, .Launch(i), score)
+    }
+    let commands: Vec<(str,SearchCommand)> = [
+        ("Lock Screen",.Lock), ("Overview",.Overview), ("Control Center",.Control),
+        ("Notification Center",.Notifications), ("On-Screen Keyboard",.Keyboard),
+        ("Switch Wallpaper",.Wallpaper), ("Toggle Bar Style",.BarStyle),
+    ]
+    for pair in commands {
+        search_add(mut items,pair.0,.System(pair.1),search_rank_score(pair.0,query))
+    }
+    let modes: Vec<WindowMode> = [.TabletMaximized,.MaximizedTitlebars,.Floating]
+    for mode in modes {
+        let label = "Window Mode: ${window_mode_label(mode)}"
+        search_add(mut items,label,.SetMode(mode),search_rank_score(label,query))
+    }
+    items.sort_by(search_order)
+    move items
+}
+
+priv fn search_remember(mut recents: Vec<str>, id: str) {
+    recents.retain { item => item != id }
+    let _ = try recents.insert(0,id.clone())
+    recents.truncate(6)
+}
+
+priv fn search_settle(mut h: HomeState, open: bool, by_key: bool, now: u64) {
+    h.search_open = open
+    h.search_field_focused = open && by_key
+    let target: f32 = if open { 1.0 } else { 0.0 }
+    h.pull_back.active = false
+    if by_key { h.pull_progress = target }
+    h.pull = home_ease(h.pull_progress,target,now,180)
+    if !open && !by_key {
+        h.pull.active = false
+        h.last_frame = now
+        h.pull_back = spring_start(SPRING_CLOSE,h.pull_progress,0.0,0.0)
+    }
+}
+
+priv fn search_bounds(l: HomeLayout, progress: f32) -> Rect {
+    let w = std.f32.min(570.0, l.w - 24.0)
+    rect((l.w-w)*0.5, l.top_inset + 20.0 - (1.0-progress)*72.0, w, 50.0)
+}
+
+pub fn ui_search_draw(mut p: Painter, m: Model, mut hits: Vec<Hit>, l: HomeLayout) needs { GlSys } {
+    hits.clear()
+    let screen = rect(0.0,0.0,l.w,l.h)
+    let t: view Theme = m.theme
+    let g = ground_panel(.Launcher,t)
+    let accent = g.hue(t,t.palette.accent)
+    let progress = m.home.pull_progress
+    let b = search_bounds(l,progress)
+    p.opacity = progress
+    painter_rect_rgba(mut p,screen,0.0,t.palette.background,0.84)
+    ui_hit(mut hits,screen,.CloseHomeOverlay)
+    let field = rect(b.x,b.y,b.w-88.0,b.h)
+    ui_card(mut p,t,field,16.0,g.base)
+    ui_hit(mut hits,field,.FocusSearch)
+    let cx = b.x+21.0
+    let cy = b.y+23.0
+    painter_border_rgba(mut p,rect(cx-7.0,cy-7.0,14.0,14.0),7.0,g.base,0.0,g.text,1.0,2.0)
+    painter_line(mut p,cx+5.0,cy+5.0,cx+11.0,cy+11.0,2.0,g.text)
+    let input = rect(b.x+43.0,b.y,field.w-88.0,b.h)
+    if m.search.is_empty() {
+        painter_label(mut p,input,"Search",17.0,g.subtext(t))
+    } else {
+        painter_label(mut p,input,m.search,17.0,g.text)
+        let clear = rect(field.x+field.w-44.0,b.y,44.0,b.h)
+        painter_center(mut p,clear,"×",22.0,g.text)
+        ui_hit(mut hits,clear,.ClearSearch)
+    }
+    if m.home.search_field_focused {
+        let width = std.f32.min(input.w,painter_text_width(mut p,m.search,17.0))
+        painter_rect(mut p,rect(input.x+width+1.0,b.y+14.0,2.0,22.0),1.0,accent)
+    }
+    let cancel = rect(field.x+field.w+6.0,b.y,82.0,b.h)
+    painter_center(mut p,cancel,"Cancel",15.0,t.palette.foreground)
+    ui_hit(mut hits,cancel,.CloseHomeOverlay)
+    let items = search_results(m)
+    let title = if m.search.is_empty() { "Recents" } else if items.is_empty() { "No results" } else { "Results" }
+    painter_label(mut p,rect(b.x+10.0,b.y+56.0,b.w-20.0,34.0),title,14.0,t.palette.foreground)
+    let bottom = if m.osk.visible { l.h - OSK_HEIGHT } else { l.h }
+    let limit = std.f32.max(1.0,std.f32.floor((bottom-b.y-106.0)/54.0)).to_u64()
+    let n = std.num.min(items.len(),limit)
+    if n > 0 {
+        ui_card(mut p,t,rect(b.x,b.y+92.0,b.w,54.0*n.to_f32()),18.0,g.base)
+    }
+    for i in 0..n {
+        let row = rect(b.x,b.y+92.0+i.to_f32()*54.0,b.w,54.0)
+        let action = items[i].action
+        if action is .Launch(index) {
+            ui_app_icon(mut p,m,index,row.x+29.0,row.y+27.0,34.0)
+        } else {
+            painter_center(mut p,rect(row.x+9.0,row.y,40.0,54.0),if action is .SetMode(_) { "▣" } else { "›" },20.0,accent)
+        }
+        painter_label(mut p,rect(row.x+56.0,row.y,row.w-68.0,row.h),items[i].label,15.0,g.text)
+        ui_hit(mut hits,row,action)
+    }
+    p.opacity = 1.0
+}

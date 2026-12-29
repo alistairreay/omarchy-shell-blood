@@ -1,0 +1,195 @@
+namespace omarchy_shell
+
+pub const POINTER_GESTURE_FINGER: i32 = -999
+
+priv const TAP_SLOP: f32 = 16.0
+priv const VERTICAL_DOMINANCE: f32 = 1.25
+priv const EDGE_VERTICAL_DOMINANCE: f32 = 0.75
+priv const EDGE_SWIPE_DIST: f32 = 24.0
+priv const EDGE_FLICK_DIST: f32 = 12.0
+priv const EDGE_FLICK_VELOCITY: f32 = 0.18
+priv const PANEL_DISMISS_DIST: f32 = 48.0
+priv const PANEL_FLICK_DIST: f32 = 28.0
+priv const PANEL_FLICK_VELOCITY: f32 = 0.35
+priv const OSK_GRIP: f32 = 8.0
+priv const OSK_DISMISS_DIST: f32 = 48.0
+priv const OSK_FLICK_DIST: f32 = 28.0
+priv const OSK_FLICK_VELOCITY: f32 = 0.40
+priv const LOCK_FLICK_DIST: f32 = 40.0
+priv const LOCK_FLICK_VELOCITY: f32 = 0.45
+priv fn lock_threshold(h: f32) -> f32 { std.f32.min(140.0,h*0.18) }
+priv const FLICK_STALL: u64 = 100
+
+@derive(Copy)
+pub enum GestureSurface { Bar { width: f32, bottom: bool }, Dock, Lock { height: f32 }, Osk, Panel, Other }
+
+@derive(Copy)
+pub enum GestureOutcome {
+    None, OpenNotif, OpenControl, OpenLauncher, CloseOsk, ClosePanel,
+    LockDrag { offset: f32, progress: f32, ready: bool },
+    LockUnlock { height: f32, vel_y: f32 }, LockSpringBack { vel_y: f32 }, LockCancel,
+}
+
+@derive(Copy)
+priv struct GestureSample { priv x: f32, priv y: f32, priv ms: u64 }
+
+@derive(Copy)
+priv struct GestureSlot {
+    priv finger: i32,
+    priv surface: GestureSurface,
+    priv start: GestureSample,
+    priv prev: GestureSample,
+    priv last: GestureSample,
+    priv consumed: bool,
+    priv dragging: bool,
+}
+
+pub struct GestureTracker {
+    priv slots: Vec<GestureSlot>,
+    priv lock_finger: Option<i32>,
+}
+
+pub fn gesture_tracker_new() -> GestureTracker { GestureTracker { slots: [], lock_finger: .None } }
+
+pub fn gesture_reset(mut g: GestureTracker) {
+    g.slots.clear()
+    g.lock_finger = .None
+}
+
+pub fn gesture_forget_surface(mut g: GestureTracker, is_lock: bool) {
+    g.slots.retain { slot => (slot.surface is .Lock { .. }) != is_lock }
+    if is_lock { g.lock_finger = .None }
+}
+
+priv fn gesture_take(mut g: GestureTracker, finger: i32) -> Option<GestureSlot> {
+    if g.lock_finger == .Some(finger) { g.lock_finger = .None }
+    for i in 0..g.slots.len() {
+        if g.slots[i].finger == finger { return g.slots.try_remove(i) }
+    }
+    .None
+}
+
+pub fn gesture_down(mut g: GestureTracker, finger: i32, surface: GestureSurface, x: f32, y: f32, ms: u64) {
+    let _ = gesture_take(mut g, finger)
+    if surface is .Lock { .. } && g.lock_finger.is_none() { g.lock_finger = .Some(finger) }
+    let start = GestureSample { x, y, ms }
+    g.slots.push(GestureSlot { finger, surface, start, last: start, prev: start, consumed: false, dragging: false })
+}
+
+priv fn gesture_vertical(s: GestureSlot) -> bool {
+    let ratio = if s.surface is .Bar { .. } | .Dock { EDGE_VERTICAL_DOMINANCE } else { VERTICAL_DOMINANCE }
+    std.f32.abs(s.last.y - s.start.y) >= std.f32.abs(s.last.x - s.start.x) * ratio
+}
+
+priv fn gesture_velocity(s: GestureSlot) -> f32 {
+    if s.last.ms <= s.prev.ms { return 0.0 }
+    (s.last.y - s.prev.y) / (s.last.ms - s.prev.ms).to_f32()
+}
+
+priv fn gesture_avg_velocity(s: GestureSlot) -> f32 {
+    if s.last.ms <= s.start.ms { return 0.0 }
+    (s.last.y - s.start.y) / (s.last.ms - s.start.ms).to_f32()
+}
+
+priv fn gesture_flick_fresh(s: GestureSlot, time_ms: u64) -> bool {
+    time_ms >= s.last.ms && time_ms - s.last.ms <= FLICK_STALL
+}
+
+priv fn gesture_swipe(s: GestureSlot, flick: bool, ms: u64) -> GestureOutcome {
+    if !gesture_vertical(s) || (flick && !gesture_flick_fresh(s, ms)) { return .None }
+    let dy = s.last.y - s.start.y
+    let v = gesture_velocity(s)
+    if s.surface is .Panel {
+        if flick {
+            if dy <= -PANEL_FLICK_DIST && v <= -PANEL_FLICK_VELOCITY { return .ClosePanel }
+        } else if dy <= -PANEL_DISMISS_DIST { return .ClosePanel }
+        return .None
+    }
+    if s.surface is .Osk {
+        if s.start.y > OSK_GRIP { return .None }
+        if flick {
+            if dy >= OSK_FLICK_DIST && v >= OSK_FLICK_VELOCITY { return .CloseOsk }
+        } else if dy >= OSK_DISMISS_DIST { return .CloseOsk }
+        return .None
+    }
+    let action: GestureOutcome = match s.surface {
+        .Dock => .OpenLauncher,
+        .Bar { width, bottom } => {
+            if bottom { .OpenLauncher } else if s.start.x < width * (2.0 / 3.0) { .OpenNotif } else { .OpenControl }
+        },
+        _ => return .None,
+    }
+    let dir: f32 = if action is .OpenLauncher { -1.0 } else { 1.0 }
+    if flick {
+        // A nearly stationary lift sample can mask a fast swipe. Reject a reversal.
+        if dy * dir >= EDGE_FLICK_DIST && v * dir >= -0.05
+            && std.f32.max(v * dir, gesture_avg_velocity(s) * dir) >= EDGE_FLICK_VELOCITY { return action }
+    } else if dy * dir >= EDGE_SWIPE_DIST { return action }
+    .None
+}
+
+priv fn gesture_lock_ready(s: GestureSlot, time_ms: u64) -> bool {
+    let up = s.start.y - s.last.y
+    let .Lock(h) = s.surface else { return false }
+    s.dragging && (up >= lock_threshold(h) || (gesture_flick_fresh(s, time_ms)
+        && up >= LOCK_FLICK_DIST && gesture_velocity(s) <= -LOCK_FLICK_VELOCITY))
+}
+
+pub fn gesture_motion(mut g: GestureTracker, finger: i32, x: f32, y: f32, time_ms: u64) -> GestureOutcome {
+    for s in mut g.slots {
+        if s.finger != finger { continue }
+        if time_ms > s.last.ms {
+            s.prev = s.last
+            s.last.ms = time_ms
+        }
+        s.last.x = x
+        s.last.y = y
+        if g.lock_finger == .Some(finger) {
+            let dy = y - s.start.y
+            let .Lock(h) = s.surface else { return .None }
+            if dy < 0.0 && gesture_vertical(s) { s.dragging = true }
+            if !s.dragging { return .None }
+            if dy <= -TAP_SLOP { s.consumed = true }
+            let offset = std.num.clamp(dy,-h,0.0)
+            return .LockDrag { offset, progress: std.num.clamp(-offset / std.f32.max(1.0,lock_threshold(h)), 0.0, 1.0), ready: gesture_lock_ready(s, time_ms) }
+        }
+        if !s.consumed {
+            let outcome = gesture_swipe(s, false, time_ms)
+            if !(outcome is .None) { s.consumed = true }
+            return outcome
+        }
+    }
+    .None
+}
+
+pub fn gesture_up(mut g: GestureTracker, finger: i32, time_ms: u64) -> (GestureOutcome, bool) {
+    let .Some(s) = gesture_take(mut g, finger) else { return (.None, false) }
+    if s.dragging && s.surface is .Lock(height) {
+        let vel_y = if gesture_flick_fresh(s,time_ms) { gesture_velocity(s)*1000.0 } else { 0.0f32 }
+        if gesture_lock_ready(s,time_ms) { return (.LockUnlock { height,vel_y },true) }
+        return (.LockSpringBack(vel_y),s.consumed)
+    }
+    if s.consumed { return (.None, true) }
+    let outcome = gesture_swipe(s, true, time_ms)
+    (outcome, !(outcome is .None))
+}
+
+pub fn gesture_cancel_finger(mut g: GestureTracker, finger: i32) -> GestureOutcome {
+    if gesture_take(mut g, finger) is .Some(s) && s.dragging { .LockCancel } else { .None }
+}
+
+pub fn gesture_cancel_touches(mut g: GestureTracker) -> GestureOutcome {
+    let dragging = g.slots.any { slot => slot.finger != POINTER_GESTURE_FINGER && slot.dragging }
+    g.slots.retain { slot => slot.finger == POINTER_GESTURE_FINGER }
+    if g.lock_finger != .Some(POINTER_GESTURE_FINGER) { g.lock_finger = .None }
+    if dragging { .LockCancel } else { .None }
+}
+
+pub fn gesture_cancel(mut g: GestureTracker) -> GestureOutcome {
+    let outcome: GestureOutcome = .None
+    for s in g.slots {
+        if s.dragging { outcome = .LockCancel }
+    }
+    gesture_reset(mut g)
+    outcome
+}

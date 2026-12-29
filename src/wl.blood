@@ -1,0 +1,134 @@
+namespace omarchy_shell
+
+pub struct ToplevelInfo {
+    pub handle: u64,
+    pub title: str = "",
+    pub app_id: str = "",
+    pub state: u32 = 0,
+    pub ready: bool = false,
+    priv pending_title: Option<str> = .None,
+    priv pending_app_id: Option<str> = .None,
+    priv pending_state: Option<u32> = .None,
+}
+
+pub struct ToplevelTracker {
+    pub windows: Vec<ToplevelInfo> = [],
+}
+
+priv fn toplevel_string(handle: u64, title: bool) -> str needs { WlSys } {
+    let buf = Vec.filled<u8>(256, 0)
+    loop {
+        let cap = buf.len()
+        let n = if title { WlSys.toplevel_get_title(handle, mut buf.slice_mut(0, cap)) }
+            else { WlSys.toplevel_get_app_id(handle, mut buf.slice_mut(0, cap)) }
+        if n <= 0 { return "" }
+        if n.to_u64() <= cap {
+            return std.text.from_utf8_slice(buf.view_of()[..n.to_u64()]) ?? ""
+        }
+        buf.resize_u8(n.to_u64(), 0)
+    }
+}
+
+// Publish title, app ID and state atomically at the handle's done event.
+priv fn toplevel_update(mut t: ToplevelTracker, ev: WlEvent, value: str) {
+    if ev.handle == 0 { return }
+    if ev.kind == WL_EV_TOPLEVEL_CLOSED {
+        t.windows.retain { w => w.handle != ev.handle }
+        return
+    }
+    for w in mut t.windows {
+        if w.handle != ev.handle { continue }
+        if ev.kind == WL_EV_TOPLEVEL_TITLE { w.pending_title = .Some(value.clone()) }
+        if ev.kind == WL_EV_TOPLEVEL_APP_ID { w.pending_app_id = .Some(value.clone()) }
+        if ev.kind == WL_EV_TOPLEVEL_STATE { w.pending_state = .Some(ev.u0) }
+        if ev.kind == WL_EV_TOPLEVEL_DONE {
+            if std.mem.take(mut w.pending_title) is .Some(s) { w.title = move s }
+            if std.mem.take(mut w.pending_app_id) is .Some(s) { w.app_id = move s }
+            if std.mem.take(mut w.pending_state) is .Some(flags) { w.state = flags }
+            w.ready = true
+        }
+        return
+    }
+    if ev.kind == WL_EV_TOPLEVEL_NEW { t.windows.push(move ToplevelInfo { handle: ev.handle }) }
+}
+
+pub fn toplevel_handle_event(mut t: ToplevelTracker, ev: WlEvent) needs { WlSys } {
+    if ev.kind == WL_EV_TOPLEVEL_TITLE || ev.kind == WL_EV_TOPLEVEL_APP_ID {
+        let value = toplevel_string(ev.handle, ev.kind == WL_EV_TOPLEVEL_TITLE)
+        toplevel_update(mut t, ev, value)
+    } else {
+        toplevel_update(mut t, ev, "")
+        if ev.kind == WL_EV_TOPLEVEL_CLOSED { WlSys.toplevel_destroy(ev.handle) }
+    }
+}
+
+pub fn toplevel_count(t: ToplevelTracker) -> u64 { t.windows.len() }
+
+priv fn toplevel_matches(value: str, pattern: str) -> bool {
+    let lower = std.text.lower(value)
+    if !pattern.contains("*") { return lower.contains(pattern) }
+    let offset = 0u64
+    for part in pattern.split("*") {
+        if part.is_empty() { continue }
+        let at = lower[offset..].find(part) ?? return false
+        offset += at + part.len()
+    }
+    true
+}
+
+pub fn toplevel_find_match(t: ToplevelTracker, pattern: str) -> Option<u64> {
+    let query = std.text.lower(pattern.trim())
+    if query.is_empty() { return .None }
+    for w in t.windows {
+        if w.ready && toplevel_matches(w.app_id, query) { return .Some(w.handle) }
+    }
+    for w in t.windows {
+        if w.ready && toplevel_matches(w.title, query) { return .Some(w.handle) }
+    }
+    .None
+}
+
+pub fn toplevel_focus_match(t: ToplevelTracker, pattern: str, seat: u64) -> bool needs { WlSys } {
+    if seat == 0 { return false }
+    let handle = toplevel_find_match(t, pattern) ?? return false
+    for w in t.windows {
+        if w.handle == handle && (w.state & 2) != 0 { WlSys.toplevel_set_minimized(handle, 0) }
+    }
+    WlSys.toplevel_activate(handle, seat)
+    true
+}
+
+pub fn toplevel_close_all(t: ToplevelTracker) needs { WlSys } {
+    for w in t.windows { WlSys.toplevel_close(w.handle) }
+}
+
+priv fn toplevel_release(mut t: ToplevelTracker) needs { WlSys } {
+    for w in t.windows { WlSys.toplevel_destroy(w.handle) }
+    t.windows.clear()
+}
+
+pub fn toplevel_active_handle(t: ToplevelTracker) -> u64 {
+    for w in t.windows { if w.ready && (w.state & 4) != 0 { return w.handle } }
+    0
+}
+
+pub fn toplevel_has_visible_window(t: ToplevelTracker) -> bool {
+    t.windows.any { w => w.ready && (w.state & 2) == 0 }
+}
+
+pub fn toplevel_find_for_app(t: ToplevelTracker, app: AppEntry) -> Option<u64> {
+    let executable = if app.argv.is_empty() { "" } else { std.path.file_name(app.argv[0]) ?? "" }
+    let best: Option<u64> = .None
+    let rank = 0u32
+    for w in t.windows {
+        if !w.ready || w.app_id.is_empty() { continue }
+        let id = desktop_id(w.app_id)
+        if id.is_empty() { continue }
+        if std.text.eq_ignore_ascii_case(id, app.id) || std.text.eq_ignore_ascii_case(id, app.desktop_id)
+            || std.text.eq_ignore_ascii_case(id, app.startup_wm_class) || std.text.eq_ignore_ascii_case(id, executable) {
+            let score: u32 = if (w.state & 2) != 0 { 1 } else if (w.state & 4) != 0 { 3 } else { 2 }
+            if score > rank { best = .Some(w.handle); rank = score }
+        }
+    }
+    best
+}

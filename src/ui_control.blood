@@ -1,0 +1,375 @@
+namespace omarchy_shell
+
+priv fn ui_toggle_state(on: bool) -> str {
+    if on { "On" } else { "Off" }
+}
+
+@derive(Copy)
+pub struct ToggleCardLayout {
+    pub card: Rect,
+    pub label: Rect,
+    pub detail: Rect,
+    pub dot: Rect,
+    pub toggle: Rect,
+    pub picker: Option<Rect>,
+}
+
+pub fn control_toggle_card_layout(t: Theme, index: u64, width: f32 = 356.0) -> ToggleCardLayout {
+    let w = (width-32.0)*0.5
+    let x = 12.0 + (w+8.0)*index.to_f32()
+    let y: f32 = 56.0
+    let card = rect(x, y, w, 56.0)
+    let split = index < 2
+    let toggle = if split { card.w - 48.0 } else { card.w }
+    let dot_x = x + toggle - (if split { 16.0 } else { 20.0 })
+    let pad = theme_spacing_pad(t, 12.0)
+    let left = x + pad
+    ToggleCardLayout {
+        card,
+        label: rect(left, y + 6.0, dot_x - 8.0 - left, 23.0),
+        detail: rect(left, y + 28.0, toggle - pad - 8.0, 20.0),
+        dot: rect(dot_x, y + 13.0, 8.0, 8.0),
+        toggle: rect(x, y, toggle, card.h),
+        picker: if split { .Some(rect(x + toggle, y, card.w - toggle, card.h)) } else { .None },
+    }
+}
+
+priv fn ui_toggle_card(
+    mut p: Painter, t: Theme, panel: Ground, mut hits: Vec<Hit>, index: u64,
+    name: str, detail: str, on: bool, action: UiAction,
+) needs { GlSys } {
+    let layout = control_toggle_card_layout(t, index,p.w)
+    let r = layout.card
+    let g = if on {
+        let accent = t.palette.accent
+        ui_outlined(mut p, t, r, 14.0, accent, accent)
+        Ground { base: accent, text: theme_on_accent(t) }
+    } else {
+        let fill = swatch_over(t.controls.normal_fill, theme_card_rgb(t))
+        ui_card(mut p, t, r, 14.0, fill)
+        panel.on(t, fill)
+    }
+    ui_caption(mut p, layout.label, name, t.font.subtitle, g.text)
+    let sub = if on { g.text } else { g.subtext(t) }
+    ui_clipped(mut p, layout.detail, detail, t.font.body_small, sub)
+    ui_block(mut p, t, layout.dot, 4.0, if on { g.text } else { g.faint() })
+    ui_hit(mut hits, layout.toggle, action)
+    if layout.picker is .Some(picker) {
+        painter_rect(mut p, rect(picker.x, r.y + 12.0, 1.0, 32.0), 0.0, g.faint())
+        let cx = picker.x + picker.w * 0.5
+        let cy = picker.y + picker.h * 0.5
+        for d in [-5.0f32, 5.0f32] {
+            painter_line(mut p, cx - 2.5, cy + d, cx + 2.5, cy, 1.6, g.text)
+        }
+        ui_hit(mut hits, picker, if action == .Wifi { .OpenWifiModal } else { .OpenBtModal })
+    }
+}
+
+pub struct ControlState {
+    pub reveal: Spring = spring_start(SPRING_OPEN,1.0,1.0,0.0),
+    pub pulling: bool = false,
+    pub last: u64 = 0,
+    pub close_by: u64 = 0,
+    pub subpage_track: EaseTrack = EaseTrack {},
+    pub page: str = "",
+    pub confirm: u8 = 0,
+}
+
+@derive(Copy)
+pub struct ControlLayout {
+    pub card: Rect,
+    pub grow: f32,
+    pub span: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+pub fn control_layout(m: Model, w: f32, h: f32) -> ControlLayout {
+    control_layout_at(m,w,h,m.control.reveal.pos,true)
+}
+
+priv fn control_layout_at(m: Model, w: f32, h: f32, reveal: f32, compact: bool) -> ControlLayout {
+    let r = std.f32.max(0.0,reveal)
+    let grow = 0.86+0.14*r
+    let output = compact && m.home.w > 0.0 && m.home.h > 0.0
+    let ow = if output { m.home.w } else { w }
+    let oh = if output { m.home.h } else { h }
+    let phone = std.f32.min(ow,oh) < 600.0
+    let y = theme_bar_height(m.theme).to_f32()+if phone { 0.0 } else { 8.0 }
+    let width = if phone { w } else { 356.0f32 }
+    let available = std.f32.max(1.0,oh-y-if m.osk.visible { OSK_HEIGHT } else { 0.0 })
+    let height = if phone { available } else { std.f32.min(488.0,available) }
+    let span = y+height
+    let x = if phone { 0.0f32 } else { w-width-10.0 }
+    let top = r*span-height*grow
+    if m.power_menu {
+        width = std.f32.min(300.0,w-16.0)
+        height = 304.0
+        x = (w-width)*0.5
+        span = (h+height)*0.5
+        top = r*span-height*grow
+    }
+    ControlLayout { card: rect(x+width*(1.0-grow)*0.5,top,width*grow,height*grow), grow,span,width,height }
+}
+
+priv fn control_snap(mut c: ControlState, keep: bool, velocity: f32, now: u64) {
+    c.last = now
+    c.pulling = false
+    c.close_by = if keep { 0 } else { now+1100 }
+    c.reveal = spring_start(if keep { SPRING_OPEN } else { SPRING_CLOSE },c.reveal.pos,
+        if keep { 1.0 } else { 0.0 },velocity)
+}
+
+priv fn control_slide(mut m: Model, page: str, now: u64) {
+    let enter = !page.is_empty() && page != "main"
+    m.control_module = if enter { page.clone() } else { "" }
+    m.control.confirm = 0
+    m.power_menu = false
+    m.page = 0
+    let from = m.control.subpage_track.value
+    if enter && m.control.page != page {
+        m.control.page = page.clone()
+        from = 0.0
+    }
+    let to: f32 = if enter { 1.0 } else { 0.0 }
+    m.control.subpage_track = EaseTrack { from,to,value:from,start_ms:now,duration_ms:300,active:from != to }
+}
+
+priv fn control_bt_name(hw: Hardware) -> str {
+    if !hw.bluetooth { "Off" }
+    else if hw.bt_connected_count > 1 { "${hw.bt_connected_count} connected" }
+    else if !hw.bt_connected_name.is_empty() { hw.bt_connected_name.clone() }
+    else { "Not connected" }
+}
+
+priv struct LevelText {
+    priv title: str,
+    priv value: str,
+    priv left: Rect,
+    priv right: Rect,
+}
+
+priv fn level_text(mut p: Painter, m: Model, r: Rect, action: UiAction, value: u8) -> LevelText needs { GlSys } {
+    let hw: view Hardware = m.hw
+    let title = match action {
+        .Brightness => if hw.auto_brightness { "Auto" } else { "Brightness" },
+        .Volume => if hw.audio_output_name.is_empty() { "Volume" } else { hw.audio_output_name.clone() },
+        .MicVolume => "Microphone",
+        _ => control_level_label(hw,action,value),
+    }
+    if action == .OpenPower {
+        return LevelText { title: move title, value: "", left: rect(r.x+42.0,r.y,r.w-50.0,r.h), right: rect(0.0,0.0,0.0,0.0) }
+    }
+    let percent = "$value%"
+    let px = std.f32.max(1.0, std.f32.round(ui_held(m.theme.font.body, r) * p.scale)).to_u32()
+    let (width, _) = text_engine_measure(mut p.text, percent, px, false)
+    let extent = std.f32.ceil(width) / p.scale
+    let right = rect(r.x + r.w - 12.0 - extent, r.y, extent, r.h)
+    let left = rect(r.x + 45.0, r.y, std.f32.max(0.0, right.x - r.x - 53.0), r.h)
+    LevelText { title: move title, value: move percent, left, right }
+}
+
+priv fn level_ink(mut p: Painter, m: Model, r: Rect, action: UiAction, text: LevelText, color: u32) needs { GlSys } {
+    let x = r.x+22.0
+    let y = r.y+23.0
+    if action == .Brightness {
+        ui_block(mut p,m.theme,rect(x-5.0,y-5.0,10.0,10.0),5.0,color)
+        for sign in [-1.0f32,1.0f32] {
+            painter_line(mut p,x+sign*7.0,y,x+sign*10.0,y,1.8,color)
+            painter_line(mut p,x,y+sign*7.0,x,y+sign*10.0,1.8,color)
+            for d in [-1.0f32,1.0f32] { painter_line(mut p,x+sign*5.0,y+d*5.0,x+sign*7.0,y+d*7.0,1.8,color) }
+        }
+    } else if action == .OpenPower {
+        painter_border_rgba(mut p,rect(x-10.0,y-6.0,18.0,12.0),theme_spacing_radius(m.theme,3.0),color,0.0,color,1.0,1.6)
+        ui_block(mut p,m.theme,rect(x+9.0,y-2.5,2.0,5.0),1.0,color)
+        ui_block(mut p,m.theme,rect(x-7.0,y-3.0,12.0*(m.hw.battery ?? 0).to_f32()/100.0,6.0),1.0,color)
+    } else {
+        let mic = action == .MicVolume
+        if mic {
+            ui_block(mut p,m.theme,rect(x-3.0,y-9.0,6.0,12.0),3.0,color)
+            ui_arc(mut p,x,y,6.0,0.0,16,1.5,color)
+            painter_line(mut p,x,y+6.0,x,y+10.0,1.6,color)
+        } else {
+            ui_block(mut p,m.theme,rect(x-9.0,y-3.5,6.0,7.0),1.0,color)
+            painter_triangle(mut p,x-8.0,y,x,y-8.0,x,y+8.0,color)
+            ui_arc(mut p,x,y,5.0,-5.0,8,1.6,color)
+        }
+        if (mic && m.hw.mic_muted) || (!mic && m.hw.muted) { painter_line(mut p,x-9.0,y-10.0,x+10.0,y+10.0,2.2,color) }
+    }
+    if action == .OpenPower { return ui_centered(mut p,text.left,text.title,m.theme.font.body,color) }
+    ui_clipped(mut p, text.left, text.title, m.theme.font.body, color)
+    ui_clipped(mut p, text.right, text.value, m.theme.font.body, color)
+}
+
+priv fn control_level_label(hw: Hardware, action: UiAction, value: u8) -> str {
+    match action {
+        .Brightness => if hw.auto_brightness { "Auto · $value%" } else { "Brightness · $value%" },
+        .Volume => if hw.audio_output_name.is_empty() { "Volume · $value%" } else { "$value% · ${hw.audio_output_name}" },
+        .MicVolume => "Microphone · $value%",
+        _ => hardware_battery_summary(hw),
+    }
+}
+
+priv fn control_level(mut p: Painter, m: Model, mut hits: Vec<Hit>, y: f32, action: UiAction, main: bool, left: f32 = 12.0, extent: f32 = 0.0) needs { GlSys } {
+    let t: view Theme = m.theme
+    let hw: view Hardware = m.hw
+    let battery = action == .OpenPower
+    let value = match action {
+        .Brightness => hw.brightness, .Volume => hw.volume, .MicVolume => hw.mic_volume, _ => hw.battery ?? 0,
+    }
+    let width = if extent > 0.0 { extent } else { p.w-24.0 }
+    let r = rect(left,y,width-if main { 48.0 } else { 0.0 },46.0)
+    let fill = r.w*std.num.min(100u8,value).to_f32()/100.0
+    let g = ground_panel(.Control,t).on(t,theme_card_rgb(t))
+    let text = level_text(mut p, m, r, action, value)
+    ui_card(mut p,t,r,13.0,g.base)
+    if fill < r.w {
+        painter_push_clip(mut p,rect(r.x+fill,r.y,r.w-fill,r.h))
+        level_ink(mut p,m,r,action,text,g.text)
+        painter_pop_clip(mut p)
+    }
+    if fill > 0.0 {
+        painter_push_clip(mut p,rect(r.x,r.y,fill,r.h))
+        ui_block(mut p,t,r,13.0,g.text)
+        level_ink(mut p,m,r,action,text,g.base)
+        painter_pop_clip(mut p)
+    }
+    if battery {
+        if main { ui_hit(mut hits,rect(r.x,y,p.w-24.0,r.h),.OpenPower) }
+    } else {
+        let pad: f32 = if action == .Brightness { 0.0 } else { 44.0 }
+        if pad > 0.0 { ui_hit(mut hits,rect(r.x,y,pad,r.h),if action == .Volume { .Mute } else { .MicMute }) }
+        ui_hit(mut hits,rect(r.x+pad,y,r.w-pad,r.h),action)
+    }
+    if main {
+        let cx = p.w-34.0
+        for d in [-5.0f32,5.0f32] { painter_line(mut p,cx-3.0,y+23.0+d,cx+3.0,y+23.0,1.8,g.text) }
+        if !battery { ui_hit(mut hits,rect(cx-22.0,y,44.0,46.0),if action == .Brightness { .OpenMonitor } else { .OpenAudio }) }
+    }
+}
+
+priv fn control_columns(p: Painter) -> bool { p.w >= 640.0 && p.h < 444.0 }
+
+priv fn control_main(mut p: Painter, m: Model, mut hits: Vec<Hit>) needs { GlSys } {
+    let t: view Theme = m.theme
+    let g = ground_panel(.Control,t)
+    let hw: view Hardware = m.hw
+    ui_caption(mut p,rect(22.0,9.0,p.w-84.0,44.0),"Control Center",t.font.heading,g.text)
+    ui_close_btn(mut p,t,g,mut hits)
+    let wide = control_columns(p)
+    let width = p.w
+    if wide { p.w *= 0.5 }
+    let wifi = if hw.wifi && hw.ssid.is_empty() { "Not connected" } else { hardware_network(hw) }
+    ui_toggle_card(mut p,t,g,mut hits,0,"Wi-Fi",wifi,hw.wifi,.Wifi)
+    ui_toggle_card(mut p,t,g,mut hits,1,"Bluetooth",control_bt_name(hw),hw.bluetooth,.Bluetooth)
+    let gap = if wide { 8.0f32 } else { std.num.clamp((p.h-432.0)/7.0,2.0,8.0) }
+    control_level(mut p,m,mut hits,112.0+gap,.Brightness,true)
+    control_level(mut p,m,mut hits,158.0+gap*2.0,.Volume,true)
+    control_level(mut p,m,mut hits,204.0+gap*3.0,.OpenPower,true)
+    let profile = hw.power_profile
+    let playing = m.media.status == .Playing
+    let media = if playing { "Playing" } else if m.media.status == .Paused { "Paused" } else { "Media" }
+    let tiles: Vec<(UiAction,str,str,bool)> = [
+        (.MicMute,"Mic mute",ui_toggle_state(hw.mic_muted),hw.mic_muted),
+        (.RotationLock,"Rotation",if hw.rotation_locked { "Locked" } else { "Auto" },hw.rotation_locked),
+        (.Awake,"Stay awake",ui_toggle_state(m.awake),m.awake),
+        (.Keyboard,"Keyboard",ui_toggle_state(m.osk.visible),m.osk.visible),
+        (.CycleProfile,"Profile",profile.clone(),profile != "balanced"),
+        (.Dnd,"Focus",ui_toggle_state(m.dnd),m.dnd),
+        (.NightLight,"Night light",ui_toggle_state(hw.night_light),hw.night_light),
+        (.Media,move media,if m.media.title.is_empty() { "Play / pause" } else { m.media.title.clone() },playing),
+    ]
+    let left = if wide { p.w+12.0 } else { 12.0f32 }
+    let top = if wide { 56.0f32 } else { 250.0+gap*4.0 }
+    let spacing = std.num.clamp((p.w-320.0)/3.0,0.0,8.0)
+    let w = (p.w-24.0-spacing*3.0)/4.0
+    for i in 0..tiles.len() {
+        let r = rect(left+(w+spacing)*(i%4).to_f32(),top+(64.0+gap)*(i/4).to_f32(),w,64.0)
+        let on = tiles[i].3
+        let fill = if on { t.palette.accent } else { theme_card_rgb(t) }
+        let ink = if on { theme_on_accent(t) } else { theme_ink_on(t,fill) }
+        ui_card(mut p,t,r,13.0,fill)
+        ui_centered(mut p,rect(r.x+3.0,r.y+9.0,w-6.0,23.0),tiles[i].1,t.font.body,ink)
+        ui_centered(mut p,rect(r.x+3.0,r.y+32.0,w-6.0,21.0),tiles[i].2,t.font.body_small,ink)
+        ui_hit(mut hits,r,tiles[i].0)
+    }
+    let buttons: Vec<(str,UiAction)> = [("Lock",.Lock),("Suspend",.Power(POWER_SUSPEND)),
+        ("Reboot",.Power(POWER_REBOOT)),("Power Off",.Power(POWER_POWEROFF))]
+    for i in 0..buttons.len() {
+        let r = rect(left+(w+spacing)*i.to_f32(),top+128.0+gap*2.0,w,48.0)
+        ui_pill(mut p,t,r,buttons[i].0,theme_elevated_rgb(t),if i == 3 { t.palette.red } else { g.text },false)
+        ui_hit(mut hits,r,buttons[i].1)
+    }
+    p.w = width
+}
+
+// Transform the emitted vertices, never the font raster size. Each page has
+// an isolated batch segment, including its nested slider scissor rectangles.
+priv fn control_transform(r: Rect, x: f32, y: f32, scale: f32) -> Rect {
+    rect(x+r.x*scale,y+r.y*scale,r.w*scale,r.h*scale)
+}
+
+priv fn control_page_draw(mut p: Painter, m: Model, mut hits: Vec<Hit>, l: ControlLayout, offset: f32, sub: bool) needs { GlSys } {
+    let x = l.card.x+offset*l.grow
+    let y = l.card.y
+    let a = p.opaque_verts.len()
+    let b = p.rounded_quads.len()
+    let c = p.glyph_quads.len()
+    let d = p.batches.len()
+    let local: Vec<Hit> = []
+    painter_push_clip(mut p,rect(-offset,0.0,p.w,p.h))
+    if m.control.confirm != 0 || m.power_menu { ui_power_draw(mut p,m,mut local) }
+    else if sub { ui_subpage_draw(mut p,m,mut local) }
+    else { control_main(mut p,m,mut local) }
+    painter_pop_clip(mut p)
+    for i in d..p.batches.len() {
+        if p.batches[i].clip is .Some(r) { p.batches[i].clip = .Some(control_transform(r,x,y,l.grow)) }
+    }
+    let px = x*p.scale
+    let py = y*p.scale
+    for i in a..p.opaque_verts.len() {
+        p.opaque_verts[i].x = px+p.opaque_verts[i].x*l.grow
+        p.opaque_verts[i].y = py+p.opaque_verts[i].y*l.grow
+    }
+    for i in b..p.rounded_quads.len() {
+        let q = p.rounded_quads[i]
+        q.x = px+q.x*l.grow
+        q.y = py+q.y*l.grow
+        q.w *= l.grow
+        q.h *= l.grow
+        q.radius *= l.grow
+        p.rounded_quads[i] = q
+    }
+    for i in c..p.glyph_quads.len() {
+        let q = p.glyph_quads[i]
+        q.x = px+q.x*l.grow
+        q.y = py+q.y*l.grow
+        q.w *= l.grow
+        q.h *= l.grow
+        p.glyph_quads[i] = q
+    }
+    if offset == 0.0 && (p.canonical || (l.grow >= 1.0 && !m.control.pulling && m.control.reveal.target == 1.0)) {
+        for hit in local { ui_hit(mut hits,control_transform(hit.bounds,x,y,l.grow),hit.action) }
+    }
+}
+
+pub fn ui_control_draw(mut p: Painter, m: Model, mut hits: Vec<Hit>) needs { GlSys } {
+    let pos = if p.canonical { 1.0f32 } else { m.control.reveal.pos }
+    let l = control_layout_at(m,p.w,p.h,pos,p.separate_scrim)
+    let screen = rect(0.0,0.0,p.w,p.h)
+    let scrim = m.theme.menu.scrim
+    let reveal = std.num.clamp(pos,0.0,1.0)
+    if !p.separate_scrim { painter_rect_rgba(mut p,screen,0.0,scrim.rgb,scrim.alpha*reveal) }
+    let look = ui_panel_theme(.Control,m.theme)
+    let opacity = p.opacity
+    p.opacity *= std.f32.min(1.0,reveal*4.0)
+    ui_sheet(mut p,m.theme,l.card,21.0,8.0,look.background,look.border,look.border_width)
+    p.w = l.width
+    p.h = l.height
+    let shift = if m.power_menu || m.control.confirm != 0 { 0.0f32 } else { m.control.subpage_track.value }
+    if shift < 1.0 { control_page_draw(mut p,m,mut hits,l,-shift*p.w,false) }
+    if shift > 0.0 { control_page_draw(mut p,m,mut hits,l,(1.0-shift)*p.w,true) }
+    p.w = screen.w
+    p.h = screen.h
+    p.opacity = opacity
+}

@@ -1,0 +1,275 @@
+namespace omarchy_shell
+
+// linux/input-event-codes.h. XKB keycodes are these plus 8.
+pub const MOD_SHIFT: u32 = 1
+pub const MOD_CTRL: u32 = 4
+pub const MOD_ALT: u32 = 8
+pub const KEY_LEFTCTRL: u32 = 29
+pub const KEY_LEFTALT: u32 = 56
+pub const KEY_HOME: u32 = 102
+pub const KEY_END: u32 = 107
+pub const KEY_DELETE: u32 = 111
+pub const KEY_ESC: u32 = 1
+pub const KEY_BACKSPACE: u32 = 14
+pub const KEY_TAB: u32 = 15
+pub const KEY_ENTER: u32 = 28
+pub const KEY_SPACE: u32 = 57
+pub const KEY_UP: u32 = 103
+pub const KEY_LEFT: u32 = 105
+pub const KEY_RIGHT: u32 = 106
+pub const KEY_DOWN: u32 = 108
+
+pub fn xkb_keymap_bytes() -> Vec<u8> {
+    let bytes = std.bytes.of_str(r#"xkb_keymap {
+xkb_keycodes "omarchy" {
+    minimum = 8;
+    maximum = 255;
+    <ESC> = 9;
+    <AE01> = 10;
+    <AE02> = 11;
+    <AE03> = 12;
+    <AE04> = 13;
+    <AE05> = 14;
+    <AE06> = 15;
+    <AE07> = 16;
+    <AE08> = 17;
+    <AE09> = 18;
+    <AE10> = 19;
+    <AE11> = 20;
+    <AE12> = 21;
+    <BKSP> = 22;
+    <TAB> = 23;
+    <AD01> = 24;
+    <AD02> = 25;
+    <AD03> = 26;
+    <AD04> = 27;
+    <AD05> = 28;
+    <AD06> = 29;
+    <AD07> = 30;
+    <AD08> = 31;
+    <AD09> = 32;
+    <AD10> = 33;
+    <AD11> = 34;
+    <AD12> = 35;
+    <RTRN> = 36;
+    <LCTL> = 37;
+    <AC01> = 38;
+    <AC02> = 39;
+    <AC03> = 40;
+    <AC04> = 41;
+    <AC05> = 42;
+    <AC06> = 43;
+    <AC07> = 44;
+    <AC08> = 45;
+    <AC09> = 46;
+    <AC10> = 47;
+    <AC11> = 48;
+    <TLDE> = 49;
+    <LFSH> = 50;
+    <BKSL> = 51;
+    <AB01> = 52;
+    <AB02> = 53;
+    <AB03> = 54;
+    <AB04> = 55;
+    <AB05> = 56;
+    <AB06> = 57;
+    <AB07> = 58;
+    <AB08> = 59;
+    <AB09> = 60;
+    <AB10> = 61;
+    <RTSH> = 62;
+    <LALT> = 64;
+    <SPCE> = 65;
+    <CAPS> = 66;
+    <HOME> = 110;
+    <END> = 115;
+    <DELE> = 119;
+    <UP> = 111;
+    <LEFT> = 113;
+    <RGHT> = 114;
+    <DOWN> = 116;
+};
+xkb_types "omarchy" {
+    type "ONE_LEVEL" {
+        modifiers = none;
+        level_name[Level1] = "Any";
+    };
+    type "TWO_LEVEL" {
+        modifiers = Shift;
+        map[Shift] = Level2;
+        level_name[Level1] = "Base";
+        level_name[Level2] = "Shift";
+    };
+    type "ALPHABETIC" {
+        modifiers = Shift+Lock;
+        map[Shift] = Level2;
+        map[Lock] = Level2;
+        level_name[Level1] = "Base";
+        level_name[Level2] = "Caps";
+    };
+};
+xkb_compatibility "omarchy" {
+    interpret.useModMapMods = AnyLevel;
+    interpret.repeat = False;
+    interpret Caps_Lock+AnyOfOrNone(all) {
+        action = LockMods(modifiers=Lock);
+    };
+    interpret Any+Exactly(Lock) {
+        action = LockMods(modifiers=Lock);
+    };
+    interpret Any+AnyOf(all) {
+        action = SetMods(modifiers=modMapMods,clearLocks);
+    };
+};
+xkb_symbols "omarchy" {
+    name[Group1] = "English (US)";
+    key <ESC> { [ Escape ] };
+    key <AE01> { [ 1, exclam ] };
+    key <AE02> { [ 2, at ] };
+    key <AE03> { [ 3, numbersign ] };
+    key <AE04> { [ 4, dollar ] };
+    key <AE05> { [ 5, percent ] };
+    key <AE06> { [ 6, asciicircum ] };
+    key <AE07> { [ 7, ampersand ] };
+    key <AE08> { [ 8, asterisk ] };
+    key <AE09> { [ 9, parenleft ] };
+    key <AE10> { [ 0, parenright ] };
+    key <AE11> { [ minus, underscore ] };
+    key <AE12> { [ equal, plus ] };
+    key <BKSP> { [ BackSpace ] };
+    key <TAB> { [ Tab, ISO_Left_Tab ] };
+    key <AD01> { [ q, Q ] };
+    key <AD02> { [ w, W ] };
+    key <AD03> { [ e, E ] };
+    key <AD04> { [ r, R ] };
+    key <AD05> { [ t, T ] };
+    key <AD06> { [ y, Y ] };
+    key <AD07> { [ u, U ] };
+    key <AD08> { [ i, I ] };
+    key <AD09> { [ o, O ] };
+    key <AD10> { [ p, P ] };
+    key <AD11> { [ bracketleft, braceleft ] };
+    key <AD12> { [ bracketright, braceright ] };
+    key <RTRN> { [ Return ] };
+    key <LCTL> { [ Control_L ] };
+    key <AC01> { [ a, A ] };
+    key <AC02> { [ s, S ] };
+    key <AC03> { [ d, D ] };
+    key <AC04> { [ f, F ] };
+    key <AC05> { [ g, G ] };
+    key <AC06> { [ h, H ] };
+    key <AC07> { [ j, J ] };
+    key <AC08> { [ k, K ] };
+    key <AC09> { [ l, L ] };
+    key <AC10> { [ semicolon, colon ] };
+    key <AC11> { [ apostrophe, quotedbl ] };
+    key <TLDE> { [ grave, asciitilde ] };
+    key <LFSH> { [ Shift_L ] };
+    key <BKSL> { [ backslash, bar ] };
+    key <AB01> { [ z, Z ] };
+    key <AB02> { [ x, X ] };
+    key <AB03> { [ c, C ] };
+    key <AB04> { [ v, V ] };
+    key <AB05> { [ b, B ] };
+    key <AB06> { [ n, N ] };
+    key <AB07> { [ m, M ] };
+    key <AB08> { [ comma, less ] };
+    key <AB09> { [ period, greater ] };
+    key <AB10> { [ slash, question ] };
+    key <RTSH> { [ Shift_R ] };
+    key <LALT> { [ Alt_L ] };
+    key <SPCE> { [ space ] };
+    key <CAPS> { [ Caps_Lock ] };
+    key <HOME> { [ Home ] };
+    key <END> { [ End ] };
+    key <DELE> { [ Delete ] };
+    key <UP> { [ Up ] };
+    key <LEFT> { [ Left ] };
+    key <RGHT> { [ Right ] };
+    key <DOWN> { [ Down ] };
+    modifier_map Shift { <LFSH>, <RTSH> };
+    modifier_map Lock { <CAPS> };
+    modifier_map Control { <LCTL> };
+    modifier_map Mod1 { <LALT> };
+};
+};
+"#)
+    bytes.push(0)
+    move bytes
+}
+
+pub fn char_to_evdev(ch: u32) -> Option<(u32, bool)> {
+    if ch < 32 || ch > 126 { return .None }
+    // Share the physical keyboard's table, including punctuation.
+    for key in 2u32..=KEY_SPACE {
+        if evdev_printable(key, false) == .Some(ch.to_u8()) { return .Some((key, false)) }
+        if evdev_printable(key, true) == .Some(ch.to_u8()) { return .Some((key, true)) }
+    }
+    .None
+}
+
+pub struct VirtualKeyboard {
+    priv proxy: u64,
+    priv origin: u64,
+}
+
+pub fn vkbd_new() -> VirtualKeyboard { VirtualKeyboard { proxy: 0, origin: 0 } }
+
+priv fn vkbd_keymap_fd(bytes: [u8]) -> i32 needs { OsSys } {
+    let fd = OsSys.memfd_create(std.bytes.of_str("omarchy-osk-keymap"))
+    if fd < 0 { return -1 }
+    let pos = 0u64
+    while pos < bytes.len() {
+        let n = OsSys.fd_write(fd, bytes[pos..bytes.len()])
+        if n <= 0 { break }
+        pos += n.to_u64()
+    }
+    if pos == bytes.len() && OsSys.lseek_start(fd) == 0 { return fd }
+    OsSys.fd_close(fd)
+    -1
+}
+
+pub fn vkbd_prepare(mut vk: VirtualKeyboard, mgr: u64, seat: u64) -> bool needs { OsSys, WlSys } {
+    if vk.proxy != 0 { return true }
+    if mgr == 0 || seat == 0 { return false }
+    let bytes = xkb_keymap_bytes()
+    let fd = vkbd_keymap_fd(bytes)
+    if fd < 0 { return false }
+    vk.proxy = WlSys.vkbd_create(mgr, seat)
+    if vk.proxy != 0 {
+        WlSys.vkbd_keymap(vk.proxy, 1, fd, bytes.len().to_u32())
+        vk.origin = OsSys.monotonic_ms()
+    }
+    // libwayland duplicates the descriptor during marshalling.
+    OsSys.fd_close(fd)
+    vk.proxy != 0
+}
+
+priv fn vkbd_emit(mut vk: VirtualKeyboard, code: u32, mods: u32, mgr: u64, seat: u64) -> bool needs { OsSys, WlSys } {
+    if !vkbd_prepare(mut vk, mgr, seat) { return false }
+    let ms = ((OsSys.monotonic_ms() - vk.origin) & 0xffffffff).to_u32()
+    if mods != 0 { WlSys.vkbd_modifiers(vk.proxy, mods, 0, 0, 0) }
+    WlSys.vkbd_key(vk.proxy, ms, code, 1)
+    WlSys.vkbd_key(vk.proxy, ms, code, 0)
+    if mods != 0 { WlSys.vkbd_modifiers(vk.proxy, 0, 0, 0, 0) }
+    true
+}
+
+priv fn vkbd_char_stroke(ch: u32, mods: u32) -> Option<(u32,u32)> {
+    let (code,shifted) = char_to_evdev(ch)?
+    .Some((code,mods | (if shifted { MOD_SHIFT } else { 0 })))
+}
+
+pub fn vkbd_emit_char(mut vk: VirtualKeyboard, ch: u32, mgr: u64, seat: u64, mods: u32 = 0) -> bool needs { OsSys, WlSys } {
+    let .Some((code,mask)) = vkbd_char_stroke(ch,mods) else { return false }
+    vkbd_emit(mut vk,code,mask,mgr,seat)
+}
+
+pub fn vkbd_emit_special(mut vk: VirtualKeyboard, code: u32, mgr: u64, seat: u64, mods: u32 = 0) -> bool needs { OsSys, WlSys } {
+    vkbd_emit(mut vk, code, mods, mgr, seat)
+}
+
+pub fn vkbd_destroy(mut vk: VirtualKeyboard) needs { WlSys } {
+    if vk.proxy != 0 { WlSys.vkbd_destroy(vk.proxy) }
+    vk = vkbd_new()
+}

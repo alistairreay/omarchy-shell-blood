@@ -1,0 +1,313 @@
+namespace omarchy_shell
+
+@derive(Eq)
+pub struct WifiNetwork {
+    pub ssid: str,
+    pub signal: u8,
+    pub security: str,
+    pub active: bool,
+}
+
+pub fn wifi_net_is_secured(net: WifiNetwork) -> bool {
+    !net.security.is_empty() && net.security != "--" && std.text.lower(net.security) != "none"
+}
+
+pub fn split_nmcli_fields(line: str) -> Vec<str> {
+    let fields: Vec<str> = []
+    let field = ""
+    let escaped = false
+    for ch in line.chars() {
+        if !escaped && ch == 92 {
+            escaped = true
+        } else if !escaped && ch == 58 {
+            fields.push(std.mem.take(mut field))
+        } else {
+            std.text.push_scalar(mut field, ch)
+            escaped = false
+        }
+    }
+    if escaped { field.push("\\") }
+    fields.push(move field)
+    move fields
+}
+
+priv fn wifi_order(a: WifiNetwork, b: WifiNetwork) -> Ordering {
+    if a.active != b.active { return if a.active { .Less } else { .Greater } }
+    if a.signal != b.signal { return b.signal.cmp(a.signal) }
+    let order = std.text.cmp(std.text.lower(a.ssid), std.text.lower(b.ssid))
+    if order == .Equal { std.text.cmp(a.ssid, b.ssid) } else { order }
+}
+
+pub fn parse_nmcli_wifi_list(output: str) -> Vec<WifiNetwork> {
+    let networks: Vec<WifiNetwork> = []
+    for line in output.lines() {
+        let f = split_nmcli_fields(line)
+        if f.len() != 4 || f[0].trim().is_empty() { continue }
+        let signal = std.num.clamp(std.num.parse_i32(f[1].trim()) ?? 0, 0, 100).to_u8()
+        let active = std.text.lower(f[3].trim())
+        let net = WifiNetwork { ssid: f[0].clone(), signal, security: f[2].trim(), active: active == "yes" || active == "*" }
+        let duplicate = false
+        for seen in mut networks {
+            if seen.ssid != net.ssid { continue }
+            let better = if net.active != seen.active { net.active } else { net.signal > seen.signal }
+            if wifi_net_is_secured(net) && (better || !wifi_net_is_secured(seen)) { seen.security = net.security.clone() }
+            seen.active = seen.active || net.active
+            seen.signal = std.num.max(seen.signal, signal)
+            duplicate = true
+            break
+        }
+        if !duplicate { networks.push(move net) }
+    }
+    networks.sort_by(wifi_order)
+    move networks
+}
+
+pub fn parse_wifi_device(output: str) -> Option<str> {
+    for line in output.lines() {
+        let f = split_nmcli_fields(line)
+        if f.len() == 3 && f[1] == "wifi" && f[2].starts_with("connected") { return .Some(f[0].clone()) }
+    }
+    .None
+}
+
+@derive(Eq)
+pub struct WifiModalState {
+    pub saved_ssids: Vec<str> = [],
+    pub networks: Vec<WifiNetwork>,
+    pub scanning: bool,
+    pub busy_ssid: Option<str>,
+    pub error: Option<str>,
+    pub page: u64,
+    pub prompt_ssid: Option<str>,
+    pub password: str,
+    pub show_password: bool,
+}
+
+pub fn wifi_modal_default() -> WifiModalState {
+    WifiModalState { networks: [], scanning: false, busy_ssid: .None, error: .None, page: 0,
+        prompt_ssid: .None, password: "", show_password: false }
+}
+
+pub fn WifiModalState.password_focused(s: WifiModalState) -> bool { s.prompt_ssid.is_some() }
+
+priv fn WifiModalState.per_page(s: WifiModalState) -> u64 { if s.password_focused() { 3 } else { 5 } }
+
+pub fn WifiModalState.pages(s: WifiModalState) -> u64 { ui_page_count(s.networks.len(), s.per_page()) }
+
+priv fn WifiModalState.show_network(mut s: WifiModalState, ssid: str) {
+    s.page = 0
+    for i in 0..s.networks.len() {
+        if s.networks[i].ssid == ssid {
+            s.page = i / s.per_page()
+            break
+        }
+    }
+}
+
+pub fn WifiModalState.begin_password(mut s: WifiModalState, ssid: str) {
+    s.password.clear()
+    s.error = .None
+    s.show_password = false
+    s.prompt_ssid = .Some(ssid.clone())
+    s.show_network(ssid)
+}
+
+pub fn WifiModalState.cancel_password(mut s: WifiModalState) {
+    s.password.clear()
+    s.show_password = false
+    if std.mem.take(mut s.prompt_ssid) is .Some(name) { s.show_network(name) }
+}
+
+pub fn WifiModalState.take_password(mut s: WifiModalState) -> Option<(str, str)> {
+    if s.password.is_empty() { return .None }
+    let ssid = s.prompt_ssid.clone()?
+    let password = std.mem.take(mut s.password)
+    s.cancel_password()
+    .Some((move ssid, move password))
+}
+
+priv fn wifi_char_count(text: str) -> u64 {
+    let n = 0u64
+    for _ in text.chars() { n += 1 }
+    n
+}
+
+pub fn WifiModalState.push_password_char(mut s: WifiModalState, ch: u32) {
+    if ch >= 32 && (ch < 127 || ch >= 160) && wifi_char_count(s.password) < 128 {
+        std.text.push_scalar(mut s.password, ch)
+    }
+}
+
+priv fn pop_last_char(mut text: str) {
+    if text.is_empty() { return }
+    let end = text.floor_char_boundary(text.len() - 1)
+    let prefix: view str = text[..end]
+    text = prefix.to_owned()
+}
+
+pub fn WifiModalState.pop_password_char(mut s: WifiModalState) { pop_last_char(mut s.password) }
+
+pub fn WifiModalState.toggle_show_password(mut s: WifiModalState) { s.show_password = !s.show_password }
+
+pub fn WifiModalState.apply_list(mut s: WifiModalState, ok: bool, move networks: Vec<WifiNetwork>, error: str) {
+    s.scanning = false
+    if ok {
+        s.networks = move networks
+        s.page = std.num.min(s.page, s.pages() - 1)
+    } else { s.error = .Some(error.clone()) }
+}
+
+pub fn WifiModalState.apply_connect_result(mut s: WifiModalState, ssid: str, ok: bool, error: str) {
+    if s.busy_ssid is .Some(name) && name == ssid { s.busy_ssid = .None }
+    s.error = if ok { .None } else { .Some(error.clone()) }
+}
+
+pub fn WifiModalState.reset_on_close(mut s: WifiModalState) {
+    s.cancel_password()
+    s.error = .None
+    s.page = 0
+}
+
+priv fn wifi_password_field(w: f32 = 356.0) -> Rect { rect(24.0,86.0,w-110.0,44.0) }
+
+priv fn wifi_password_caret(field: Rect, x: f32, end: f32) -> f32 {
+    std.f32.min(x + end + 1.0, field.x + field.w - 4.0)
+}
+
+priv fn wifi_prompt(mut p: Painter, t: Theme, g: Ground, s: WifiModalState, ssid: str, mut hits: Vec<Hit>) needs { GlSys } {
+    let accent = t.palette.accent
+    let card = g.on(t, theme_card_rgb(t))
+    let compact = p.h < 192.0 && p.w >= 640.0
+    let field = wifi_password_field(p.w)
+    if compact {
+        field = rect(12.0,std.f32.max(0.0,(p.h-44.0)*0.5),p.w-300.0,44.0)
+    } else {
+        ui_outlined(mut p,t,rect(12.0,54.0,p.w-24.0,134.0),14.0,card.base,accent)
+        ui_clipped(mut p,rect(24.0,58.0,p.w-48.0,26.0),"Password for $ssid",t.font.body,card.text)
+    }
+    let fg = g.on(t, theme_field_rgb(t))
+    ui_outlined(mut p, t, field, 10.0, fg.base, accent)
+    ui_hit(mut hits, field, .WifiFocusPassword)
+    let pad = theme_spacing_pad(t, 12.0)
+    let x = field.x + pad
+    let inside = rect(x, field.y, field.w - 2.0 * pad, field.h)
+    let end: f32 = 0.0
+    if s.password.is_empty() {
+        ui_caption(mut p, rect(x + 7.0, field.y, inside.w - 7.0, field.h), "Password", t.font.subtitle, fg.subtext(t))
+    } else if s.show_password {
+        let size = ui_held(t.font.title, inside)
+        let start = s.password.len()
+        while start > 0 {
+            let prev = s.password.floor_char_boundary(start - 1)
+            let width = painter_text_width(mut p, s.password[prev..], size)
+            if width > inside.w { break }
+            end = width
+            start = prev
+        }
+        painter_label(mut p, inside, s.password[start..], size, fg.text)
+    } else {
+        let dots = std.num.min(wifi_char_count(s.password), (inside.w / 9.0).to_u64())
+        for i in 0..dots {
+            ui_block(mut p, t, rect(x + 9.0 * i.to_f32(), field.y+16.5, 5.0, 5.0), 2.5, fg.text)
+        }
+        end = 9.0 * dots.to_f32()
+    }
+    let caret = wifi_password_caret(field, x, end)
+    painter_line(mut p, caret, field.y+11.0, caret, field.y+27.0, 1.5, fg.text)
+    let fill = theme_elevated_rgb(t)
+    let show = rect(field.x+field.w+6.0,field.y,56.0,44.0)
+    ui_pill(mut p, t, show, if s.show_password { "Hide" } else { "Show" }, fill, accent, false)
+    ui_hit(mut hits, show, .WifiToggleShowPassword)
+    let width = (p.w-60.0)*0.5
+    let cancel = if compact { rect(p.w-216.0,field.y,96.0,44.0) } else { rect(24.0,136.0,width,44.0) }
+    ui_pill(mut p, t, cancel, "Cancel", fill, card.text, false)
+    ui_hit(mut hits, cancel, .WifiCancelPassword)
+    let connect = if compact { rect(p.w-112.0,field.y,100.0,44.0) } else { rect(36.0+width,136.0,width,44.0) }
+    if s.password.is_empty() {
+        ui_block(mut p, t, connect, 11.0, fill)
+        ui_centered(mut p, rect_inset(connect, 2.0), "Connect", t.font.body, card.on(t, fill).subtext(t))
+    } else {
+        ui_primary(mut p, t, connect, "Connect")
+        ui_hit(mut hits, connect, .WifiSubmitPassword)
+    }
+}
+
+priv fn wifi_row(mut p: Painter, t: Theme, panel: Ground, left: f32, y: f32, width: f32, index: u64, net: WifiNetwork, saved: bool, busy: bool, mut hits: Vec<Hit>) needs { GlSys } {
+    let c = t.palette
+    let r = rect(left+12.0,y,width-24.0,52.0)
+    let base = theme_card_rgb(t)
+    let g = panel.on(t, if net.active { swatch_over(t.controls.selected_fill, base) } else { base })
+    if net.active { ui_outlined(mut p, t, r, 13.0, g.base, c.green) }
+    else { ui_card(mut p, t, r, 13.0, g.base) }
+    let strength = if net.active { c.green } else if net.signal >= 50 { c.accent } else { c.yellow }
+    let unlit = if net.active { g.faint() } else { theme_border_rgb(t) }
+    for i in 0..4u8 {
+        let height: f32 = 5.0 + 4.0 * i.to_f32()
+        let bar = rect(left+26.0 + 6.0 * i.to_f32(), y + 35.0 - height, 4.0, height)
+        ui_block(mut p, t, bar, 1.5, if net.signal > 25 * i { strength } else { unlit })
+    }
+    let right = left+width-24.0
+    if net.active {
+        ui_pill(mut p, t, rect(left+width-76.0,y+4.0,56.0,44.0), "Disc.", theme_field_rgb(t), c.red, false)
+        ui_hit(mut hits, rect(left+width-80.0,y,68.0,52.0), .WifiDisconnect(index))
+        right = left+width-88.0
+    } else { ui_hit(mut hits, r, .WifiSelect(index)) }
+    let secured = wifi_net_is_secured(net)
+    if secured {
+        let x = right - 12.0
+        let color = g.subtext(t)
+        ui_block(mut p, t, rect(x + 2.0, y + 18.0, 8.0, 11.0), 4.0, color)
+        ui_block(mut p, t, rect(x + 3.5, y + 19.5, 5.0, 9.0), 2.5, g.base)
+        ui_block(mut p, t, rect(x, y + 24.0, 12.0, 9.0), 2.5, color)
+        ui_block(mut p, t, rect(x + 5.0, y + 27.0, 2.0, 3.0), 1.0, g.base)
+        right -= 20.0
+    }
+    let detail: view str = if busy {
+        if net.active { "Disconnecting..." } else { "Connecting..." }
+    } else if net.active { "Connected" } else if saved { "Saved · Auto-connect" } else if secured { net.security } else { "Open" }
+    let ink = if busy { g.hue(t, c.cyan) } else if net.active { g.hue(t, c.green) } else { g.subtext(t) }
+    ui_clipped(mut p, rect(left+60.0, y + 6.0, right-left-60.0, 23.0), net.ssid, t.font.subtitle, g.text)
+    ui_clipped(mut p, rect(left+60.0, y + 28.0, right-left-60.0, 18.0), detail, t.font.body_small, ink)
+}
+
+pub fn ui_wifi_modal_draw(mut p: Painter, m: Model, mut hits: Vec<Hit>) needs { GlSys } {
+    let t: view Theme = m.theme
+    let g = ground_panel(.Control, t)
+    let s: view WifiModalState = m.wifi_modal
+    if p.h < 192.0 && p.w >= 640.0 && s.prompt_ssid is .Some(name) {
+        return wifi_prompt(mut p,t,g,s,name,mut hits)
+    }
+    ui_header(mut p, t, g, mut hits, "Wi-Fi", .ControlBack)
+    if !m.hw.wifi { return ui_radio_off(mut p, t, g, mut hits, "Wi-Fi", .Wifi) }
+    let c = t.palette
+    ui_pill(mut p, t, rect(p.w-126.0, 9.0, 64.0, 44.0), if s.scanning { "..." } else { "Scan" }, theme_elevated_rgb(t), c.accent, false)
+    ui_hit(mut hits, rect(p.w-126.0, 9.0, 64.0, 44.0), .WifiRescan)
+    let y: f32 = 54.0
+    if s.prompt_ssid is .Some(ssid) {
+        wifi_prompt(mut p, t, g, s, ssid, mut hits)
+        y += 140.0
+        if p.h < 450.0 { return }
+    }
+    if s.error is .Some(error) { ui_notice(mut p, t, y, error, c.red) }
+    else if s.busy_ssid is .Some(ssid) {
+        let leaving = s.networks.any { net => net.active && net.ssid == ssid }
+        let verb = if leaving { "Disconnecting from" } else if s.saved_ssids.contains(ssid) { "Using saved profile for" } else { "Connecting to" }
+        ui_notice(mut p, t, y, "$verb $ssid...", c.cyan)
+    } else if s.scanning { ui_notice(mut p, t, y, "Scanning for networks...", c.cyan) }
+    else if !s.networks.is_empty() {
+        ui_caption(mut p, rect(24.0, y, 292.0, 26.0), "Choose a network", t.font.body_small, g.subtext(t))
+    }
+    y += 34.0
+    if s.networks.is_empty() && !s.scanning {
+        ui_centered(mut p, rect(30.0, y + 40.0, 280.0, 30.0), "No networks found", t.font.title, g.subtext(t))
+    }
+    for slot in 0..s.per_page() {
+        let index = s.page * s.per_page() + slot
+        if index >= s.networks.len() { break }
+        let busy = s.busy_ssid is .Some(name) && name == s.networks[index].ssid
+        let cols = if control_columns(p) { 2u64 } else { 1u64 }
+        let stride = p.w/cols.to_f32()
+        wifi_row(mut p,t,g,stride*(slot%cols).to_f32(),y+58.0*(slot/cols).to_f32(),stride,index, s.networks[index], s.saved_ssids.contains(s.networks[index].ssid), busy, mut hits)
+    }
+    if s.pages() > 1 { ui_pager(mut p, t, g, mut hits, s.page, s.pages()) }
+}

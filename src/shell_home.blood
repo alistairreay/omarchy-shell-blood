@@ -1,0 +1,372 @@
+namespace omarchy_shell
+
+// Only the hardware thread mutates the detached child list and reaps it on SIGCHLD.
+priv fn shell_spawn(mut s: Shell, move args: Vec<str>) {
+    if !s.opts.self_test { s.commands.push(move args) }
+}
+
+priv fn shell_home_double_tap(mut s: Shell) needs { OsSys } {
+    s.model.home.wallpaper_requests += 1
+    shell_spawn(mut s,move ["omarchy-theme-bg-next"])
+}
+
+priv fn shell_home_focus(mut s: Shell) needs { WlSys } {
+    for host in mut s.hosts {
+        if host.kind != .Home { continue }
+        host.hits.clear()
+        host.dirty = true
+        if host.role is .Layer(proxy) && proxy != 0 {
+            let level = if s.model.home.search_open { WL_LAYER_TOP } else { WL_LAYER_BOTTOM }
+            // A covered Bottom layer can have a withheld frame callback. Stage the
+            // layer/keyboard change for the same commit as the new Search pixels.
+            host.waiting = false
+            WlSys.layer_set_layer(proxy, level)
+            configure_layer(proxy,host.surface,.Home,s.bottom,s.model,false)
+        }
+    }
+}
+
+priv fn home_cancel_input(mut h: HomeState, mut a: TodayState) {
+    agents_stop(mut a)
+    h.gesture = .Idle
+    h.hold_at = .None
+    h.pressed = .None
+    h.press = EaseTrack { value: 1.0 }
+    h.drag_index = .None
+    h.shifts.clear()
+    h.vertical.active = false
+    h.scroll_y = std.num.clamp(h.scroll_y,0.0,h.max_scroll)
+    h.spring.active = false
+    h.pull_back.active = false
+    h.scroll_x = h.w * h.page.to_f32()
+    if !h.search_open { h.pull_progress = 0.0; h.pull.active = false }
+}
+
+priv fn shell_home_close(mut s: Shell) needs { WlSys, GlSys } {
+    let was_search = s.model.home.search_open
+    let had_focus = home_keyboard(s.model.home)
+    s.model.home.menu = .None
+    search_settle(mut s.model.home,false,true,0)
+    s.model.search = ""
+    home_cancel_input(mut s.model.home,mut s.model.today)
+    s.input.contacts.retain { c => c.kind != .Home }
+    if was_search { osk_close_auto(mut s) }
+    if had_focus { s.input.repeat_at = .None; shell_home_focus(mut s) }
+    else { shell_dirty(mut s,.Home) }
+}
+
+priv fn shell_search(mut s: Shell, mode: IpcMode) needs { std.sys.Fs, OsSys, WlSys, GlSys } {
+    if s.locked || s.quit || s.model.launch.active { return }
+    if mode == .Close || (mode == .Toggle && s.model.home.search_open) {
+        if s.model.home.search_open { shell_home_close(mut s) }
+        return
+    }
+    close_panel(mut s)
+    home_cancel_input(mut s.model.home,mut s.model.today)
+    s.model.home.menu = .None
+    search_settle(mut s.model.home,true,true,OsSys.monotonic_ms())
+    shell_home_focus(mut s)
+}
+
+priv fn shell_home_reset(mut s: Shell) needs { WlSys, GlSys } {
+    shell_home_close(mut s)
+    home_return(mut s.model.home)
+}
+
+priv fn shell_home_effect(mut s: Shell, effect: HomeEffect) needs { WlSys, GlSys, OsSys } {
+    if effect == .None || s.locked { return }
+    if effect == .GoHome { shell_home_reset(mut s) }
+    if !s.opts.self_test {
+        let arg = if effect == .LabwcOverview { "--overview" } else { "--home" }
+        shell_spawn(mut s,move ["labwc",move arg])
+    }
+}
+
+priv fn shell_home_press(mut s: Shell, overview: str, stamp: u64)
+    needs { std.sys.Fs, WlSys, GlSys, OsSys } {
+    if s.locked { return }
+    let dismissed = shell_panel(s).is_some() || home_keyboard(s.model.home)
+    close_panel(mut s)
+    shell_home_close(mut s)
+    let now = OsSys.monotonic_ms()
+    shell_cancel_launch(mut s,now)
+    let effect = home_press(mut s.home_press,now,stamp,false,dismissed,overview == "1" || s.overview.overview_open)
+    shell_home_effect(mut s,effect)
+}
+
+priv fn shell_running(mut s: Shell) {
+    s.model.running = Map.new<u64,bool>()
+    for index in s.model.catalog.dock {
+        let handle = toplevel_find_for_app(s.toplevels,s.model.catalog.apps[index]) ?? continue
+        for w in s.toplevels.windows {
+            if w.handle == handle { s.model.running.insert(index,(w.state & 2) != 0); break }
+        }
+    }
+    shell_dirty(mut s,.Home)
+}
+
+priv fn shell_queue_catalog(mut s: Shell, save: bool) {
+    s.catalog_seq += 1
+    s.catalog_dirty = true
+    s.save_pins = s.save_pins || save
+}
+
+priv fn shell_regrid(mut s: Shell, move grid: Vec<u64>) {
+    s.model.grid = move grid
+    let pages = home_pages(s.model,home_layout(s.model))
+    s.model.home.page = std.num.min(s.model.home.page,pages-1)
+    home_cancel_input(mut s.model.home,mut s.model.today)
+    s.input.contacts.retain { c => c.kind != .Home && c.kind != .Launcher }
+    for host in mut s.hosts {
+        if host.kind is .Home | .Launcher | .Dock { host.hits.clear(); host.dirty = true }
+    }
+    shell_running(mut s)
+}
+
+priv fn shell_save_dock(mut s: Shell) {
+    let pins: Vec<str> = []
+    for index in s.model.catalog.dock { pins.push(s.model.catalog.apps[index].id.clone()) }
+    // Keep temporarily unavailable pins across package upgrades.
+    for id in s.pins {
+        let key = desktop_id(id)
+        let installed = s.model.catalog.apps.any { app =>
+            app.desktop_id == key || app.id == key || desktop_id(app.icon) == key
+        }
+        if !installed && !pins.contains(key) { pins.push(key.clone()) }
+    }
+    s.pins = move pins
+    let grid = home_grid_apps(s.model.catalog)
+    shell_regrid(mut s,move grid)
+    shell_queue_catalog(mut s,true)
+}
+
+priv fn shell_toggle_pin(mut s: Shell, index: u64) needs { WlSys, GlSys } {
+    shell_home_close(mut s)
+    if index >= s.model.catalog.apps.len() { return }
+    if s.model.catalog.dock.contains(index) {
+        s.model.catalog.dock.retain { i => i != index }
+    } else if s.model.catalog.dock.len() < home_layout(s.model).capacity {
+        s.model.catalog.dock.push(index)
+    } else { return }
+    shell_save_dock(mut s)
+}
+
+priv fn dock_reorder(mut dock: Vec<u64>, from: u64, to: u64) -> bool {
+    if from == to || to >= dock.len() { return false }
+    let item = dock.try_remove(from) ?? return false
+    (try dock.insert(to,item)).is_ok()
+}
+
+priv fn shell_home_move(mut s: Shell, x: f32, y: f32, now: u64) needs { WlSys } {
+    let l = home_layout(s.model)
+    let pages = home_pages(s.model,l)
+    let menu = s.model.home.menu.is_some()
+    let inner = agents_at(s.model,s.model.home.start_x,s.model.home.start_y)
+    home_motion(mut s.model.home,mut s.model.today,inner,l,pages,s.model.catalog.dock,x,y,now)
+    if menu && s.model.home.menu.is_none() { shell_home_focus(mut s) }
+    shell_dirty(mut s,.Home)
+}
+
+priv fn shell_home_up(mut s: Shell, p: Press, now: u64) -> bool needs { WlSys, GlSys, OsSys, std.sys.Fs } {
+    let gesture = s.model.home.gesture
+    if gesture == .Idle { return false }
+    s.model.home.gesture = .Idle
+    home_release_scale(mut s.model.home,now)
+    shell_dirty(mut s,.Home)
+    match gesture {
+        .Page => {
+            let pages = home_pages(s.model,home_layout(s.model))
+            home_page_release(mut s.model.home,pages,now)
+        },
+        .AgentsScroll => {
+            s.model.today.agents_spring = today_scroll_spring(s.model.home,s.model.today.agents_scroll_y,s.model.today.agents_max_scroll,now)
+            s.model.home.last_frame = now
+        },
+        .Scroll => today_scroll_release(mut s.model.home,now),
+        .Pull => {
+            let open = s.model.home.pull_progress > 0.4
+            if open { close_panel(mut s) }
+            search_settle(mut s.model.home,open,false,now)
+            if open { shell_home_focus(mut s) }
+        },
+        .Reorder => {
+            let from = s.model.home.drag_index ?? return true
+            let target = s.model.home.drag_target
+            home_cancel_input(mut s.model.home,mut s.model.today)
+            if dock_reorder(mut s.model.catalog.dock,from,target) { shell_save_dock(mut s) }
+        },
+        .Tap => {
+            if p.cancelled { return true }
+            if p.hit.is_some() { return false }
+            if home_empty_tap(mut s.model.home,p.x,p.y,now) { shell_home_double_tap(mut s) }
+        },
+        _ => (),
+    }
+    true
+}
+
+priv fn shell_launch(mut s: Shell, index: u64, action: Option<u64>) needs { std.sys.Fs, OsSys, WlSys, GlSys } {
+    if s.model.launch.active || index >= s.model.catalog.apps.len() { return }
+    let app = s.model.catalog.apps[index].clone()
+    if action is .Some(i) {
+        if i >= app.actions.len() { return }
+        app.argv = app.actions[i].argv.clone()
+    }
+    let origin = s.model.home.origin
+    if s.model.home.search_open {
+        let b = search_bounds(home_layout(s.model),1.0)
+        origin = rect(b.x+12.0,b.y+102.0,34.0,34.0)
+        let results = search_results(s.model)
+        for i in 0..results.len() {
+            if results[i].action == .Launch(index) { origin.y += 54.0*i.to_f32(); break }
+        }
+    }
+    close_panel(mut s)
+    shell_home_close(mut s)
+    if action.is_none() && toplevel_find_for_app(s.toplevels,app) is .Some(handle) {
+        WlSys.toplevel_set_minimized(handle,0)
+        if s.seat != 0 { WlSys.toplevel_activate(handle,s.seat) }
+        return
+    }
+    s.model.launch = launch_start(s.toplevels,app,index,origin,OsSys.monotonic_ms())
+    if s.model.launch.card && !s.outputs.is_empty() {
+        create_host(mut s,.LaunchCard,0)
+    } else {
+        for host in mut s.hosts {
+            if host.kind == .Home { host.dirty = true; host.waiting = false; host.hits.clear() }
+        }
+    }
+}
+
+priv fn shell_cancel_launch(mut s: Shell, now: u64) needs { OsSys } {
+    if !s.model.launch.active || s.model.launch.dismiss_at.is_some() { return }
+    if s.model.launch.pending.is_none() && !s.opts.self_test {
+        let args: Vec<str> = ["omarchy-cancel-scope",s.model.launch.app_id.clone(),"${s.model.launch.started_ms}"]
+        shell_spawn(mut s,move args)
+    }
+    launch_begin_dismiss(mut s.model.launch,now)
+    shell_dirty(mut s,launch_surface(s.model.launch))
+}
+
+priv fn shell_launch_update(mut s: Shell, worker: HwWorker, now: u64) needs { OsSys, WlSys, GlSys } {
+    if !s.model.launch.active { return }
+    if now >= s.model.launch.started_ms + 12000 { shell_cancel_launch(mut s,now) }
+    if s.model.launch.dismiss_at is .Some(at) {
+        if now >= at + launch_dismiss_duration(s.model.launch) {
+            if s.model.launch.card { remove_kind(mut s,.LaunchCard) }
+            s.model.launch = LaunchState {}
+            shell_dirty(mut s,.Home)
+        }
+        return
+    }
+    if now >= s.model.launch.deferred_spawn_at
+        && std.mem.take(mut s.model.launch.pending) is .Some(app) {
+        hw_worker_launch(worker,app)
+        search_remember(mut s.model.recents,app.id)
+        s.model.launch.deferred_spawn_at = 0
+    }
+    // Restart the callback chain after the static interval.
+    if s.model.launch.elapsed < LAUNCH_SHIMMER_MS && now >= s.model.launch.started_ms + LAUNCH_SHIMMER_MS {
+        let _ = launch_tick(mut s.model.launch,now)
+        shell_dirty(mut s,launch_surface(s.model.launch))
+    }
+}
+
+priv fn shell_home_deadlines(s: Shell, mut deadline: u64) {
+    if s.model.home.hold_at is .Some(at) { deadline = std.num.min(deadline,at) }
+    if s.home_press.pending_home_at is .Some(at) { deadline = std.num.min(deadline,at) }
+    if s.overview.empty_deadline is .Some(at) { deadline = std.num.min(deadline,at) }
+    let launch: view LaunchState = s.model.launch
+    if launch.active {
+        if launch.dismiss_at is .Some(at) { deadline = std.num.min(deadline,at+launch_dismiss_duration(launch)) }
+        else {
+            deadline = std.num.min(deadline,launch.started_ms+12000)
+            if launch.elapsed < LAUNCH_SHIMMER_MS {
+                deadline = std.num.min(deadline,launch.started_ms+LAUNCH_SHIMMER_MS)
+            }
+            if launch.pending.is_some() && launch.deferred_spawn_at != 0 {
+                deadline = std.num.min(deadline,launch.deferred_spawn_at)
+            }
+        }
+    }
+}
+
+priv fn shell_home_tick(mut s: Shell, worker: HwWorker, now: u64) needs { OsSys, WlSys, GlSys } {
+    let home = home_expire(mut s.home_press,now,s.locked)
+    shell_home_effect(mut s,home)
+    let overview = overview_update(mut s.overview,toplevel_count(s.toplevels),false,now)
+    shell_home_effect(mut s,overview)
+    if !s.locked && home_hold(mut s.model.home,now) { shell_home_focus(mut s) }
+    shell_launch_update(mut s,worker,now)
+}
+
+priv fn shell_search_enter(mut s: Shell, mut worker: HwWorker)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, OsSys, WlSys, GlSys } {
+    let results = search_results(s.model)
+    if !results.is_empty() { shell_action(mut s,mut worker,results[0].action) }
+}
+
+priv fn shell_dirty_icons(mut s: Shell) {
+    for h in mut s.hosts {
+        if h.kind is .Home | .LaunchCard | .Dock | .Toast | .Notif { h.dirty = true }
+    }
+}
+
+priv fn shell_invalidate_icons(mut s: Shell) {
+    icon_invalidate(mut s.model.icons)
+    shell_dirty_icons(mut s)
+}
+
+priv fn shell_catalog_update(mut s: Shell, catalogs: CatalogWorker, icons: IconWorker) needs { WlSys, GlSys, std.sys.Stdio } {
+    if s.catalog_dirty {
+        let job = CatalogJob { seq: s.catalog_seq, pins: s.pins.clone(), save: s.save_pins }
+        if catalogs.jobs.try_send(move job).is_ok() {
+            if s.save_pins || s.saving_seq != 0 { s.saving_seq = s.catalog_seq }
+            s.save_pins = false
+            s.catalog_dirty = false
+        }
+    }
+    while catalogs.results.try_recv() is .Ok(result) {
+        if !result.saved { std.sys.Stdio.eprintln("Could not save home.dock in shell.json") }
+        if result.seq != s.catalog_seq { continue }
+        s.saving_seq = 0
+        if s.model.home.menu.is_some() { shell_home_close(mut s) }
+        let CatalogResult { catalog, grid, .. } = move result
+        if icon_catalog_changed(s.model.catalog,catalog) { shell_invalidate_icons(mut s) }
+        s.model.catalog = move catalog
+        s.model.catalog_revision += 1
+        if s.model.launch.active {
+            for i in 0..s.model.catalog.apps.len() {
+                if s.model.catalog.apps[i].id == s.model.launch.app_id { s.model.launch.app_index = i; break }
+            }
+        }
+        shell_regrid(mut s,move grid)
+    }
+    shell_queue_icons(mut s, icons.jobs)
+    while icons.results.try_recv() is .Ok(result) {
+        if icon_accept(mut s.model.icons, move result) { shell_dirty_icons(mut s) }
+    }
+}
+
+priv fn shell_queue_icons(mut s: Shell, jobs: std.sync.Channel<IconJob>) {
+    let app_page = home_app_page(s.model.home,s.model.home.page)
+    let large = s.model.catalog.apps.len() > ICON_CAPACITY
+    if large && s.model.icons.queued && s.model.icons.page != app_page {
+        shell_invalidate_icons(mut s)
+    }
+    if !s.model.icons.queued && !s.model.catalog.apps.is_empty() {
+        let requests: Vec<(str,str)> = []
+        let order = s.model.catalog.dock.clone()
+        let per_page = home_layout(s.model).per_page
+        let start = std.num.min(app_page*per_page,s.model.grid.len())
+        for i in start..s.model.grid.len() { order.push(s.model.grid[i]) }
+        for i in 0..start { order.push(s.model.grid[i]) }
+        for i in order {
+            let app: view AppEntry = s.model.catalog.apps[i]
+            requests.push((app.id.clone(),app.icon.clone()))
+        }
+        let job = IconJob { generation: s.model.icons.generation, requests: move requests }
+        s.model.icons.page = app_page
+        s.model.icons.queued = jobs.try_send(move job).is_ok()
+    }
+}

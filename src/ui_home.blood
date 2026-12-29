@@ -1,0 +1,509 @@
+namespace omarchy_shell
+
+@derive(Copy)
+pub struct HomeLayout {
+    pub w: f32, pub h: f32, pub top_inset: f32,
+    pub is_phone: bool, pub side_margin: f32, pub cols: u64, pub rows: u64, pub per_page: u64,
+    pub cell_w: f32, pub cell_h: f32, pub icon_size: f32, pub app_area_h: f32,
+    pub page_top_margin: f32 = 20.0, pub row_spacing: f32 = 18.0,
+    pub dock_h: f32, pub dock_w: f32, pub dock_bottom_margin: f32 = 18.0,
+    pub capacity: u64, pub slot_limit: f32,
+}
+
+pub fn home_layout_compute(w: f32, h: f32, bar_h: f32) -> HomeLayout {
+    let short = std.f32.min(w, h)
+    let phone = short < 600.0
+    let wide = w > h
+    let cols: u64 = if phone { if wide { 6 } else { 4 } } else if wide { 8 } else { 6 }
+    let side: f32 = if phone { 16.0 } else if wide { 56.0 } else { 32.0 }
+    let cell_w = std.f32.max(1.0, std.f32.floor((w - 2.0 * side) / cols.to_f32()))
+    let icon_size = std.f32.round(std.f32.min(56.0, cell_w * 0.6))
+    let cell_h = icon_size + 34.0
+    let dock_h = icon_size + 24.0
+    let slot_limit = std.f32.round(icon_size * 1.5)
+    let capacity: u64 = if phone { 5 } else { std.num.max(5u64, std.f32.floor((short - 28.0)/slot_limit).to_u64()) }
+    let app_area_h = std.f32.max(cell_h, h - bar_h - dock_h - 18.0 - 26.0)
+    let rows = std.f32.max(1.0, std.f32.floor((app_area_h - 20.0 + 18.0)/(cell_h + 18.0))).to_u64()
+    HomeLayout { w, h, top_inset: bar_h, is_phone: phone, cols, rows, per_page: cols * rows,
+        side_margin: side, cell_w, cell_h, icon_size, app_area_h, dock_h, dock_w: w - 20.0, capacity, slot_limit }
+}
+
+priv fn dock_slot(l: HomeLayout, count: u64) -> f32 {
+    std.f32.min(l.slot_limit, (l.dock_w - 8.0) / std.num.max(1u64, count).to_f32())
+}
+
+pub fn home_grid_apps(catalog: Catalog) -> Vec<u64> {
+    let grid: Vec<u64> = []
+    for i in 0..catalog.apps.len() {
+        if !catalog.dock.contains(i) { grid.push(i) }
+    }
+    grid.sort_by { a, b => std.text.cmp(std.text.lower(catalog.apps[a].name), std.text.lower(catalog.apps[b].name)) }
+    move grid
+}
+
+priv fn home_ease(from: f32, to: f32, now: u64, duration: u64) -> EaseTrack {
+    EaseTrack { from, to, value: from, duration_ms: duration, start_ms: now, active: from != to }
+}
+
+pub fn home_index(has_today: bool) -> u64 { if has_today { 1 } else { 0 } }
+
+pub fn home_page_count(has_today: bool, app_pages: u64) -> u64 {
+    home_index(has_today) + std.num.max(1u64,app_pages)
+}
+
+priv fn home_pages(m: Model, l: HomeLayout) -> u64 {
+    home_page_count(m.home.has_today, ui_page_count(m.grid.len(),l.per_page))
+}
+
+priv fn home_app_page(h: HomeState, page: u64) -> u64 {
+    // Keep the first app page warm while visiting Today.
+    let first = home_index(h.has_today)
+    std.num.max(first,page) - first
+}
+
+priv fn on_today(h: HomeState) -> bool { h.has_today && h.page == 0 }
+priv fn today_visible(h: HomeState) -> bool { h.has_today && (h.page == 0 || h.scroll_x < h.w) }
+
+priv fn today_amount(h: HomeState, w: f32) -> f32 {
+    if h.has_today && w > 0.0 { std.num.clamp(1.0 - h.scroll_x / w,0.0,1.0) } else { 0.0 }
+}
+
+priv fn today_fade(amount: f32) -> f32 { std.num.clamp((amount - 0.33) / 0.34,0.0,1.0) }
+
+priv fn home_return(mut h: HomeState) {
+    h.page = home_index(h.has_today)
+    h.scroll_x = h.page.to_f32() * h.w
+    h.last_empty = .None
+}
+
+priv fn home_apply_today(mut m: Model, ids: Vec<str>, unit: str = "") {
+    let enabled = !ids.is_empty()
+    if m.home.has_today != enabled {
+        m.home.has_today = enabled
+        home_return(mut m.home)
+        home_cancel_input(mut m.home,mut m.today)
+        m.home.scroll_y = 0.0
+    }
+    m.today.ids = ids.clone()
+    m.today.unit = unit.clone()
+    today_bounds(mut m)
+}
+
+@derive(Copy, Eq)
+priv enum HomeGesture { Idle, Tap, Page, Pull, Scroll, AgentsScroll, Held, Reorder, Cancelled }
+
+pub struct HomeState {
+    pub has_today: bool = false,
+    pub scroll_y: f32 = 0.0, pub max_scroll: f32 = 0.0,
+    priv vertical: Spring = SPRING_SNAPPY,
+    priv start_vertical: f32 = 0.0, priv last_y: f32 = 0.0,
+    pub page: u64 = 0,
+    pub scroll_x: f32 = 0.0,
+    pub spring: Spring = SPRING_SNAPPY,
+    pub last_frame: u64 = 0,
+    pub w: f32 = 1024.0, pub h: f32 = 768.0,
+    priv gesture: HomeGesture = .Idle,
+    priv start_x: f32 = 0.0, priv start_y: f32 = 0.0,
+    priv start_scroll: f32 = 0.0,
+    priv last_x: f32 = 0.0, priv last_move: u64 = 0, priv velocity: f32 = 0.0,
+    pub press: EaseTrack = EaseTrack { value: 1.0 },
+    pub pressed: Option<u64> = .None,
+    pub hold_at: Option<u64> = .None,
+    pub origin: Rect = rect(0.0, 0.0, 0.0, 0.0),
+    pub menu: Option<u64> = .None,
+    priv menu_page: u64 = 0,
+    pub drag_index: Option<u64> = .None,
+    pub drag_x: f32 = 0.0,
+    pub drag_target: u64 = 0,
+    priv shifts: Vec<EaseTrack> = [],
+    pub pull_progress: f32 = 0.0,
+    priv pull: EaseTrack = EaseTrack {},
+    priv pull_back: Spring = SPRING_CLOSE,
+    pub search_open: bool = false,
+    pub search_field_focused: bool = false,
+    priv last_empty: Option<(u64, f32, f32)> = .None,
+    pub wallpaper_requests: u64 = 0,
+}
+
+priv fn home_keyboard(h: HomeState) -> bool { h.search_open || h.menu.is_some() }
+
+priv fn home_layout(m: Model) -> HomeLayout {
+    home_layout_compute(m.home.w, m.home.h, theme_bar_height(m.theme).to_f32())
+}
+
+priv fn home_snap(mut h: HomeState, page: u64, velocity: f32, now: u64) {
+    h.page = page
+    h.spring = spring_start(SPRING_SNAPPY, h.scroll_x, page.to_f32() * h.w, velocity)
+    h.last_frame = now
+}
+
+priv fn home_tick(mut h: HomeState, mut a: TodayState, now: u64) -> bool {
+    let dirty = a.agents_spring.active || h.vertical.active || h.spring.active || h.press.active || h.pull.active || h.pull_back.active
+    let dt = (std.num.max(now, h.last_frame) - h.last_frame).to_f32() / 1000.0
+    h.last_frame = now
+    if a.agents_spring.active {
+        let start = a.agents_scroll_y
+        let _ = spring_tick(mut a.agents_spring,dt)
+        let pos = a.agents_spring.pos
+        // Allow a dragged list to bounce back, but never fling past an edge.
+        if (start >= 0.0 && pos < 0.0) || (start <= a.agents_max_scroll && pos > a.agents_max_scroll) {
+            agents_stop(mut a)
+            a.agents_scroll_y = std.num.clamp(pos,0.0,a.agents_max_scroll)
+        } else { a.agents_scroll_y = pos }
+    }
+    if h.vertical.active {
+        let _ = spring_tick(mut h.vertical,dt)
+        h.scroll_y = h.vertical.pos
+    }
+    if h.pull_back.active {
+        let _ = spring_tick(mut h.pull_back,dt)
+        h.pull_progress = h.pull_back.pos
+    }
+    if h.spring.active {
+        let _ = spring_tick(mut h.spring, dt)
+        // A subpixel rebound across Home must not reopen the Today workers.
+        if h.has_today && h.page == home_index(h.has_today) && (h.scroll_x-h.w)*(h.spring.pos-h.w) <= 0.0 {
+            h.spring.active = false
+            h.spring.pos = h.w
+        }
+        h.scroll_x = h.spring.pos
+    }
+    if h.press.active {
+        let _ = ease_tick(mut h.press, now)
+        if !h.press.active && h.press.to == 1.0 { h.pressed = .None }
+    }
+    if h.pull.active {
+        let _ = ease_tick(mut h.pull, now)
+        h.pull_progress = h.pull.value
+    }
+    for track in mut h.shifts {
+        if track.active { dirty = true; let _ = ease_tick(mut track, now) }
+    }
+    dirty
+}
+
+priv fn home_release_scale(mut h: HomeState, now: u64) {
+    h.hold_at = .None
+    let _ = ease_tick(mut h.press, now)
+    h.press = home_ease(h.press.value, 1.0, now, 90)
+    if !h.press.active { h.pressed = .None }
+}
+
+priv fn home_down(mut h: HomeState, hit: Option<Hit>, x: f32, y: f32, now: u64) {
+    h.gesture = .Tap
+    h.start_x = x
+    h.start_y = y
+    h.start_vertical = h.scroll_y
+    h.last_y = y
+    h.start_scroll = h.scroll_x
+    h.last_x = x
+    h.last_move = now
+    h.velocity = 0.0
+    if hit is .Some(item) && item.action is .Launch(index) {
+        h.pressed = .Some(index)
+        h.press = home_ease(1.0, 0.88, now, 90)
+        h.origin = item.bounds
+        h.hold_at = .Some(now + 400)
+        h.last_empty = .None
+    }
+}
+
+priv fn home_hold(mut h: HomeState, now: u64) -> bool {
+    if h.hold_at is .Some(at) && now >= at {
+        h.hold_at = .None
+        if h.gesture != .Tap || h.pressed.is_none() { return false }
+        h.menu = h.pressed
+        h.menu_page = 0
+        h.gesture = .Held
+        home_release_scale(mut h, now)
+        return true
+    }
+    false
+}
+
+priv fn dock_shift(mut h: HomeState, count: u64, slot: f32, now: u64) {
+    let from = h.drag_index ?? return
+    let left = (h.w - slot * count.to_f32()) * 0.5
+    let target = std.num.clamp(std.f32.floor((h.drag_x - left)/slot), 0.0, (count-1).to_f32()).to_u64()
+    if target == h.drag_target { return }
+    h.drag_target = target
+    for i in 0..count {
+        let offset = if from < i && i <= target { -slot } else if target <= i && i < from { slot } else { 0.0f32 }
+        if h.shifts[i].to != offset { h.shifts[i] = home_ease(h.shifts[i].value, offset, now, 160) }
+    }
+}
+
+priv fn home_motion(mut h: HomeState, mut a: TodayState, inner: bool, l: HomeLayout, pages: u64, dock: Vec<u64>, x: f32, y: f32, now: u64) {
+    let dx = x - h.start_x
+    let dy = y - h.start_y
+    let ax = std.f32.abs(dx)
+    let ay = std.f32.abs(dy)
+    let count = std.num.min(l.capacity, dock.len())
+    if h.gesture == .Held && ax > 6.0 && ax > ay && h.menu is .Some(index) {
+        for i in 0..count {
+            if dock[i] != index { continue }
+            h.drag_index = .Some(i)
+            h.drag_target = i
+            h.shifts = Vec.filled<EaseTrack>(count, EaseTrack {})
+            h.gesture = .Reorder
+            h.menu = .None
+            break
+        }
+    }
+    if h.gesture == .Reorder {
+        h.drag_x = x
+        dock_shift(mut h, count, dock_slot(l, count), now)
+        return
+    }
+    if h.gesture == .Tap {
+        if on_today(h) && ay > 6.0 && ay > ax { h.gesture = if inner { .AgentsScroll } else { .Scroll } }
+        else if dy > 6.0 && dy > ax { h.gesture = .Pull }
+        else if ax > 6.0 && ax > ay && (h.pressed.is_none() || dx*dx + dy*dy > 144.0) { h.gesture = .Page }
+        else if dx*dx + dy*dy > 144.0 { h.gesture = .Cancelled }
+        else { return }
+        h.last_empty = .None
+        home_release_scale(mut h, now)
+    }
+    if h.gesture is .Scroll | .AgentsScroll {
+        h.vertical.active = false
+        let list = h.gesture == .AgentsScroll
+        let raw = (if list { a.agents_start_scroll } else { h.start_vertical }) - dy
+        let edge = std.num.clamp(raw,0.0,if list { a.agents_max_scroll } else { h.max_scroll })
+        let pos = edge + (raw-edge)*0.28
+        if list { a.agents_scroll_y = pos } else { h.scroll_y = pos }
+        if now > h.last_move {
+            h.velocity = (h.last_y-y)*1000.0/(now-h.last_move).to_f32()
+            h.last_y = y
+            h.last_move = now
+        }
+    } else if h.gesture == .Pull {
+        h.pull.active = false
+        h.pull_back.active = false
+        h.pull_progress = std.num.clamp(dy / std.f32.max(80.0, l.h * 0.22), 0.0, 1.0)
+    } else if h.gesture == .Page {
+        h.spring.active = false
+        let raw = h.start_scroll - dx
+        let edge = std.num.clamp(raw, 0.0, (pages-1).to_f32() * l.w)
+        h.scroll_x = edge + (raw - edge) * 0.28
+        if now > h.last_move {
+            h.velocity = (h.last_x - x) * 1000.0 / (now - h.last_move).to_f32()
+            h.last_x = x
+            h.last_move = now
+        }
+    }
+}
+
+priv fn today_scroll_spring(h: HomeState, pos: f32, limit: f32, now: u64) -> Spring {
+    let v = if pos < 0.0 || pos > limit || now > h.last_move+100 { 0.0f32 }
+        else { std.num.clamp(h.velocity,-2400.0,2400.0) }
+    spring_start(SPRING_SNAPPY,pos,std.num.clamp(pos+v*0.14,0.0,limit),v)
+}
+
+priv fn today_scroll_release(mut h: HomeState, now: u64) {
+    h.vertical = today_scroll_spring(h,h.scroll_y,h.max_scroll,now)
+    h.last_frame = now
+}
+
+priv fn today_axis(mut m: Model, x: f32, y: f32, delta: f32, now: u64) {
+    if m.home.gesture != .Idle { return }
+    if !agents_at(m,x,y) {
+        agents_stop(mut m.today)
+        return today_wheel(mut m.home,delta,now)
+    }
+    m.home.vertical.active = false
+    m.home.scroll_y = std.num.clamp(m.home.scroll_y,0.0,m.home.max_scroll)
+    let pos = m.today.agents_scroll_y
+    let from = if m.today.agents_spring.active { m.today.agents_spring.target } else { pos }
+    let target = std.num.clamp(from+delta*3.0,0.0,m.today.agents_max_scroll)
+    m.today.agents_spring = spring_start(SPRING_SNAPPY,pos,target,0.0)
+    m.home.last_frame = now
+}
+
+priv fn today_wheel(mut h: HomeState, delta: f32, now: u64) {
+    if h.gesture != .Idle { return }
+    let from = if h.vertical.active { h.vertical.target } else { h.scroll_y }
+    let target = std.num.clamp(from+delta*3.0,0.0,h.max_scroll)
+    h.vertical = spring_start(SPRING_SNAPPY,h.scroll_y,target,0.0)
+    h.last_frame = now
+}
+
+priv fn home_page_release(mut h: HomeState, pages: u64, now: u64) {
+    let v = if now > h.last_move + 100 { 0.0f32 } else { std.num.clamp(h.velocity, -3000.0, 3000.0) }
+    let projected = (h.scroll_x + v * 0.18) / h.w
+    let target = std.num.clamp(std.f32.round(projected), 0.0, (pages - 1).to_f32()).to_u64()
+    let page = if target > h.page { std.num.min(target, h.page + 1) } else { std.num.max(target, std.num.max(1u64, h.page) - 1) }
+    home_snap(mut h, page, v, now)
+}
+
+priv fn home_empty_tap(mut h: HomeState, x: f32, y: f32, now: u64) -> bool {
+    if h.page != home_index(h.has_today) { return false }
+    if h.last_empty is .Some(last) && now >= last.0 && now - last.0 <= 350 {
+        let dx = x - last.1
+        let dy = y - last.2
+        if dx*dx + dy*dy <= 576.0 { h.last_empty = .None; return true }
+    }
+    h.last_empty = .Some((now, x, y))
+    false
+}
+
+priv fn home_icon(mut p: Painter, m: Model, mut hits: Vec<Hit>, index: u64, x: f32, top: f32, size: f32) needs { GlSys } {
+    let scale = if m.home.pressed == .Some(index) { m.home.press.value } else { 1.0f32 }
+    ui_app_icon(mut p, m, index, x, top + size * 0.5, size * scale)
+    let touch = std.f32.max(size,44.0)
+    ui_hit(mut hits,rect(x-touch*0.5,top+(size-touch)*0.5,touch,touch),.Launch(index))
+}
+
+pub fn theme_is_light(t: Theme) -> bool { t.palette.mode == .Light }
+
+priv fn home_draw_grid(mut p: Painter, m: Model, mut hits: Vec<Hit>, l: HomeLayout, pages: u64) needs { GlSys } {
+    let light = theme_is_light(m.theme)
+    let fg: u32 = if light { m.theme.palette.foreground } else { 0xffffff }
+    let shadow: u32 = if light { 0xffffff } else { 0 }
+    // During the Today transition the visible app grid fits vertically.
+    // The surface clips its right edge, so dock and grid can share an atlas pass.
+    let fits = l.page_top_margin+l.rows.to_f32()*(l.cell_h+l.row_spacing)-l.row_spacing <= l.app_area_h
+    let scrolling = (m.home.gesture == .Page || m.home.spring.active)
+        && !(m.home.has_today && m.home.scroll_x < l.w && fits)
+    if scrolling { painter_push_clip(mut p, rect(0.0, l.top_inset, l.w, l.app_area_h)) }
+    let first = std.f32.max(0.0, std.f32.floor(m.home.scroll_x / l.w)).to_u64()
+    for page in first..std.num.min(first + 2, pages) {
+        let origin = page.to_f32() * l.w - m.home.scroll_x
+        if origin >= l.w || origin <= -l.w { continue }
+        if page < home_index(m.home.has_today) { continue }
+        let start = home_app_page(m.home,page) * l.per_page
+        for i in start..std.num.min(start + l.per_page, m.grid.len()) {
+            let index = m.grid[i]
+            let col = (i - start) % l.cols
+            let row = (i - start) / l.cols
+            let left = origin + l.side_margin + col.to_f32() * l.cell_w
+            if left >= l.w || left + l.cell_w <= 0.0 { continue }
+            let top = l.top_inset + l.page_top_margin + row.to_f32() * (l.cell_h + l.row_spacing)
+            home_icon(mut p, m, mut hits, index, left + l.cell_w * 0.5, top, l.icon_size)
+            let label = rect(left + 3.0, top + l.icon_size + 10.0, l.cell_w - 6.0, 20.0)
+            let opacity = p.opacity
+            p.opacity *= if light { 0.7 } else { 0.6 }
+            let name: view str = m.catalog.apps[index].name
+            painter_center(mut p, rect(label.x, label.y + 1.0, label.w, label.h), name, 13.0, shadow)
+            p.opacity = opacity
+            painter_center(mut p, label, name, 13.0, fg)
+        }
+    }
+    if scrolling { painter_pop_clip(mut p) }
+}
+
+priv fn home_draw_dock(mut p: Painter, m: Model, mut hits: Vec<Hit>, l: HomeLayout, pages: u64) needs { GlSys } {
+    let top = l.h - l.dock_bottom_margin - l.dock_h
+    let c = m.theme.palette
+    if pages > 1 {
+        let x = (l.w - (pages.to_f32() * 12.0 + 6.0)) * 0.5
+        for page in 0..pages {
+            let width: f32 = if page == m.home.page { 18.0 } else { 6.0 }
+            painter_rect(mut p, rect(x, top - 16.0, width, 6.0), 3.0, if page == m.home.page { c.accent } else { c.muted })
+            x += width + 6.0
+        }
+    }
+    let count = std.num.min(l.capacity, m.catalog.dock.len())
+    let slot = dock_slot(l, count)
+    for pos in 0..count {
+        if m.home.drag_index == .Some(pos) { continue }
+        let index = m.catalog.dock[pos]
+        let shift: f32 = if pos < m.home.shifts.len() { m.home.shifts[pos].value } else { 0.0 }
+        let x = l.w * 0.5 + (pos.to_f32() + 0.5 - count.to_f32() * 0.5) * slot + shift
+        home_icon(mut p, m, mut hits, index, x, top + 12.0, l.icon_size)
+        if m.running.lookup(index) is .Some(minimized) {
+            let d: f32 = if minimized { 4.0 } else { 5.0 }
+            painter_rect(mut p, rect(x - d*0.5, top + l.dock_h - 8.0, d, d), d*0.5,
+                if minimized { c.muted } else { c.accent })
+        }
+    }
+    if m.home.drag_index is .Some(pos) && pos < count {
+        ui_app_icon(mut p, m, m.catalog.dock[pos], m.home.drag_x, top + l.icon_size * 0.5, l.icon_size * 1.1)
+    }
+}
+
+priv fn home_draw_menu(mut p: Painter, m: Model, mut hits: Vec<Hit>, l: HomeLayout, index: u64) needs { GlSys } {
+    hits.clear()
+    ui_hit(mut hits, rect(0.0, 0.0, l.w, l.h), .CloseHomeOverlay)
+    let actions: view Vec<DesktopAction> = m.catalog.apps[index].actions
+    let pinned = m.catalog.dock.contains(index)
+    let can_pin = pinned || m.catalog.dock.len() < l.capacity
+    let o = m.home.origin
+    let above = o.y - l.top_inset
+    let below = l.h - o.y - o.h
+    let room = std.f32.max(above, below)
+    let limit = std.f32.max(1.0, std.f32.floor((room - 108.0)/44.0)).to_u64()
+    let pages = ui_page_count(actions.len(), limit)
+    let page = std.num.min(pages-1, m.home.menu_page)
+    let start = page * limit
+    let end = std.num.min(start + limit, actions.len())
+    let height = 12.0 + (end - start).to_f32() * 44.0
+    if can_pin { height += 44.0 }
+    if pages > 1 { height += 44.0 }
+    if height < 44.0 { height += 44.0 }
+    let w = std.f32.min(268.0, l.w - 24.0)
+    let x = std.num.clamp(o.x + (o.w - w)*0.5, 12.0, l.w - w - 12.0)
+    let y = if below >= height + 8.0 { o.y + o.h + 8.0 } else { o.y - height - 8.0 }
+    let look = m.theme.popups
+    let g = ground_panel(.Home, m.theme)
+    ui_sheet(mut p, m.theme, rect(x,y,w,height), 18.0, 6.0, look.background, look.border, look.border_width)
+    y += 6.0
+    for i in start..end {
+        painter_label(mut p, rect(x+16.0,y,w-32.0,44.0), actions[i].name, 15.0, g.text)
+        ui_hit(mut hits, rect(x,y,w,44.0), .DesktopAction { index, action: i })
+        y += 44.0
+    }
+    if pages > 1 {
+        for i in 0..2 {
+            let r = rect(x + i.to_f32()*w*0.5,y,w*0.5,44.0)
+            if i == 0 && page > 0 || i == 1 && page+1 < pages {
+                painter_center(mut p, r, if i == 0 { "Previous" } else { "More" }, 14.0, g.text)
+                ui_hit(mut hits, r, .MenuPage(if i == 0 { -1 } else { 1 }))
+            }
+        }
+        y += 44.0
+    }
+    if can_pin {
+        let label = if pinned { "Remove from Dock" } else { "Keep in Dock" }
+        painter_label(mut p, rect(x+16.0,y,w-32.0,44.0), label, 15.0, g.hue(m.theme,m.theme.palette.accent))
+        ui_hit(mut hits, rect(x,y,w,44.0), .Pin(index))
+    } else if actions.is_empty() {
+        painter_center(mut p, rect(x,y,w,44.0), "Dock is full", 14.0, g.text)
+    }
+}
+
+pub fn ui_home_draw(mut p: Painter, m: Model, mut hits: Vec<Hit>) needs { GlSys } {
+    let l = home_layout_compute(p.w,p.h,theme_bar_height(m.theme).to_f32())
+    let pages = home_pages(m,l)
+    // Once the curtain covers the grid, avoid rebuilding hundreds of glyphs on every shimmer frame.
+    if launch_opaque(m.launch) {
+        return ui_launch_draw_fullscreen(mut p,m,mut hits)
+    }
+    if m.home.pull_progress < 1.0 {
+        p.opacity = 1.0 - m.home.pull_progress
+        home_draw_grid(mut p,m,mut hits,l,pages)
+        let amount = today_amount(m.home,l.w)
+        let opacity = p.opacity
+        if amount < 1.0 {
+            p.opacity = opacity * (1.0-amount)
+            let before = hits.len()
+            home_draw_dock(mut p,m,mut hits,l,pages)
+            if amount >= 0.5 { hits.truncate(before) }
+        }
+        if amount > 0.33 {
+            p.opacity = opacity * today_fade(amount)
+            today_draw(mut p,m,mut hits,l)
+        }
+        p.opacity = 1.0
+    }
+    if m.home.menu is .Some(index) && index < m.catalog.apps.len() {
+        home_draw_menu(mut p,m,mut hits,l,index)
+    }
+    if m.home.pull_progress > 0.0 { ui_search_draw(mut p,m,mut hits,l) }
+    if m.launch.active && !m.launch.card {
+        let peak: f32 = if theme_is_light(m.theme) { 0.14 } else { 0.24 }
+        let recess = peak * launch_fraction(m.launch) * m.launch.alpha
+        let top = l.top_inset
+        painter_rect_rgba(mut p,rect(0.0,top,p.w,p.h-top),0.0,0x000000,recess)
+        ui_launch_draw_fullscreen(mut p,m,mut hits)
+    }
+}

@@ -1,0 +1,311 @@
+namespace omarchy_shell
+
+@derive(Copy, Eq)
+pub struct ReloadMask {
+    pub osk_visible: bool = false,
+    pub rotation_lock: bool = false,
+    pub display_state: bool = false,
+    pub nightlight: bool = false,
+    pub apps: bool = false,
+    pub icons: bool = false,
+    pub toggles: bool = false,
+    pub theme: bool = false,
+    pub user_shell: bool = false,
+    pub config: bool = false,
+    priv agents: bool = false, priv weather: bool = false,
+    pub font: bool = false,
+    pub background: bool = false,
+}
+
+pub fn reload_mask_none() -> ReloadMask { ReloadMask {} }
+pub fn reload_mask_all() -> ReloadMask {
+    ReloadMask { osk_visible: true, rotation_lock: true, display_state: true, nightlight: true, apps: true, icons: true, toggles: true, theme: true, user_shell: true, config: true, agents: true, weather: true, font: true, background: true }
+}
+pub fn reload_mask_is_empty(m: ReloadMask) -> bool { m == reload_mask_none() }
+pub fn reload_mask_merge(mut a: ReloadMask, b: ReloadMask) {
+    a.osk_visible = a.osk_visible || b.osk_visible
+    a.rotation_lock = a.rotation_lock || b.rotation_lock
+    a.display_state = a.display_state || b.display_state
+    a.nightlight = a.nightlight || b.nightlight
+    a.apps = a.apps || b.apps
+    a.icons = a.icons || b.icons
+    a.toggles = a.toggles || b.toggles
+    a.theme = a.theme || b.theme
+    a.user_shell = a.user_shell || b.user_shell
+    a.config = a.config || b.config
+    a.agents = a.agents || b.agents
+    a.weather = a.weather || b.weather
+    a.font = a.font || b.font
+    a.background = a.background || b.background
+}
+
+// CREATE, MOVED_TO, DELETE_SELF, MOVE_SELF and ONLYDIR. MASK_ADD preserves
+// CLOSE_WRITE, DELETE and ATTRIB when an ancestor has several roles.
+priv const WATCH_ARRIVAL: u32 = 0x21000d80
+priv const WATCH_CHANGE: u32 = 0x21000f8c
+priv const WATCH_GONE: u32 = 0x8c00
+priv const WATCH_OVERFLOW: u32 = 0x4000
+
+priv struct WatchDir {
+    priv path: str,
+    priv files: Vec<(str, ReloadMask)>,
+    priv wd: i32 = -1,
+    priv missing: str = "",
+}
+
+pub struct Watcher {
+    priv fd: i32,
+    priv dirs: Vec<WatchDir>,
+}
+
+pub fn watcher_fd(w: Watcher) -> i32 { w.fd }
+
+pub fn watcher_close(mut w: Watcher) needs { OsSys } {
+    OsSys.fd_close(w.fd)
+    w.fd = -1
+    w.dirs.clear()
+}
+
+priv fn watch_add_dir(mut w: Watcher, path: str, move files: Vec<(str, ReloadMask)>) {
+    for dir in mut w.dirs {
+        if dir.path == path {
+            for item in move files { dir.files.push(move item) }
+            return
+        }
+    }
+    w.dirs.push(WatchDir { path: path.clone(), files: move files })
+}
+
+pub fn watcher_new() -> Watcher needs { std.sys.Env, OsSys } {
+    let states: Vec<str> = [std.sys.Env.var("XDG_STATE_HOME") ?? ""]
+    let configs: Vec<str> = [std.sys.Env.var("XDG_CONFIG_HOME") ?? ""]
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.is_empty() {
+        states.push("$home/.local/state")
+        configs.push("$home/.config")
+    }
+    if OsSys.is_dir(std.bytes.of_str("/home/tablet")) == 1 {
+        states.push("/home/tablet/.local/state")
+        configs.push("/home/tablet/.config")
+    }
+    let w = watcher_new_for_paths(states, configs,shell_env("XDG_RUNTIME_DIR"))
+    let greeter = shell_env("OMARCHY_GREETER_THEME_DIR")
+    if !greeter.is_empty() {
+        watch_theme_dir(mut w,greeter)
+        watch_add_dir(mut w,greeter,move [("user-shell.toml",ReloadMask { user_shell:true })])
+    }
+    watch_theme_dir(mut w,"/usr/share/omarchy/themes/tokyo-night")
+    let dirs: Vec<str> = ["/usr/share/applications", "/usr/local/share/applications"]
+    if !home.is_empty() { dirs.push("$home/.local/share/applications") }
+    for dir in dirs { watch_app_dir(mut w, dir) }
+    let _ = watch_arm(mut w)
+    move w
+}
+
+priv fn watch_app_dir(mut w: Watcher, dir: str) {
+    watch_add_dir(mut w, dir, move [("*.desktop", ReloadMask { apps: true })])
+}
+
+priv fn watch_current(mut w: Watcher, root: str) {
+    if root.is_empty() { return }
+    let theme = ReloadMask { theme: true }
+    watch_add_dir(mut w, "$root/omarchy/current", move [
+        ("icons.revision", ReloadMask { icons: true }),
+        ("icons", ReloadMask { icons: true }),
+        ("theme", theme), ("theme.name", theme), ("background", ReloadMask { background: true }),
+    ])
+    watch_theme_dir(mut w,"$root/omarchy/current/theme")
+}
+
+priv fn watch_theme_dir(mut w: Watcher, path: str) {
+    let theme = ReloadMask { theme: true }
+    watch_add_dir(mut w, path, move [
+        ("colors.toml", theme), ("shell.toml", theme), ("light.mode", theme), ("hyprland.conf", theme),
+    ])
+}
+
+pub fn watcher_new_for_paths(states: Vec<str>, configs: Vec<str>, runtime: str = "") -> Watcher needs { OsSys } {
+    let w = Watcher { fd: OsSys.inotify_init(), dirs: [] }
+    if !runtime.is_empty() {
+        watch_add_dir(mut w,runtime,move [("omarchy-keyboard-visible",ReloadMask { osk_visible:true })])
+    }
+    for root in states {
+        if root.is_empty() { continue }
+        watch_current(mut w, root)
+        watch_add_dir(mut w,"$root/omarchy",move [
+            ("display",ReloadMask { display_state:true }),("nightlight",ReloadMask { nightlight:true }),
+        ])
+        let toggles = ReloadMask { toggles: true }
+        watch_add_dir(mut w, "$root/omarchy/toggles", move [
+            ("maximize-windows-off", toggles), ("window-titlebars-on", toggles),
+        ])
+    }
+    let config = ReloadMask { config: true }
+    for root in configs {
+        if root.is_empty() { continue }
+        watch_current(mut w, root)
+        watch_add_dir(mut w, "$root/omarchy", move [
+            ("rotation-lock",ReloadMask { rotation_lock:true }),
+            ("shell.toml", ReloadMask { user_shell: true }), ("shell.json", config),
+        ])
+        watch_add_dir(mut w, "$root/omarchy-ipad", move [("shell.json", config)])
+        watch_add_dir(mut w, "$root/fontconfig", move [("fonts.conf", ReloadMask { font: true })])
+    }
+    let _ = watch_arm(mut w)
+    move w
+}
+
+// A path may appear between the failing add_watch and installation of its
+// parent watch. Check again once the parent is covered, with bounded retries.
+// This descriptor exists only while the corresponding cards are visible.
+// Keep usage updates separate from shell.json and wallpaper reloads.
+priv fn watch_today(mut w: Watcher, root: str, ids: Vec<str>) needs { OsSys } {
+    if w.fd >= 0 { watcher_close(mut w) }
+    if ids.contains("omarchy.agents") {
+        let agents = ReloadMask { agents:true }
+        watch_add_dir(mut w,"$root/agents/usage",move [("*.json",agents)])
+        watch_add_dir(mut w,"$root/agents",move [("order.json",agents)])
+        watch_add_dir(mut w,"$root/agent-local",move [("status.json",agents)])
+    }
+    if ids.contains("omarchy.weather") {
+        watch_add_dir(mut w,"$root/settings",move [("weather.json",ReloadMask { weather:true })])
+    }
+    if w.dirs.is_empty() { return }
+    w.fd = OsSys.inotify_init()
+    if w.fd < 0 { w.dirs.clear(); return }
+    let _ = watch_arm(mut w)
+}
+
+priv fn watch_directory(fd: i32, mut dir: WatchDir, mut armed: Vec<i32>) needs { OsSys } {
+    dir.wd = -1
+    dir.missing = ""
+    for _ in 0..3 {
+        let wd = OsSys.inotify_add_watch(fd, std.bytes.of_str(dir.path), WATCH_CHANGE)
+        if wd >= 0 {
+            dir.wd = wd
+            dir.missing = ""
+            return
+        }
+        let path = dir.path.clone()
+        loop {
+            let parent = std.path.parent(path) ?? return
+            let name = std.path.file_name(path) ?? return
+            let base = if parent.is_empty() { "." } else { parent.clone() }
+            let ancestor = OsSys.inotify_add_watch(fd, std.bytes.of_str(base), WATCH_ARRIVAL)
+            if ancestor >= 0 {
+                dir.wd = ancestor
+                dir.missing = move name
+                armed.push(ancestor)
+                if OsSys.is_dir(std.bytes.of_str(path)) == 0 { return }
+                break
+            }
+            path = move parent
+        }
+    }
+}
+
+priv fn watch_present(dir: WatchDir, mut found: ReloadMask) needs { OsSys } {
+    for file in dir.files {
+        let path = std.bytes.of_str(std.path.join(dir.path, file.0))
+        if file.0 == "*.desktop" || file.0 == "*.json" || OsSys.is_file(path) == 1 || OsSys.is_dir(path) == 1 {
+            reload_mask_merge(mut found, file.1)
+        }
+    }
+}
+
+priv fn watch_arm(mut w: Watcher) -> ReloadMask needs { OsSys } {
+    let found = reload_mask_none()
+    if w.fd < 0 { return found }
+    let old: Vec<i32> = []
+    let active: Vec<i32> = []
+    for dir in mut w.dirs {
+        let before = dir.wd
+        let waiting = !dir.missing.is_empty()
+        if before >= 0 { old.push(before) }
+        watch_directory(w.fd, mut dir, mut old)
+        if dir.wd < 0 { continue }
+        active.push(dir.wd)
+        if (waiting || before != dir.wd) && dir.missing.is_empty() {
+            watch_present(dir, mut found)
+        }
+    }
+    for wd in old {
+        if !active.contains(wd) { let _ = OsSys.inotify_rm_watch(w.fd, wd) }
+    }
+    found
+}
+
+priv fn watch_scan(w: Watcher, data: [u8], mut result: ReloadMask) -> bool needs { OsSys } {
+    let pos: u32 = 0
+    let wd: i32 = 0
+    let flags: u32 = 0
+    let name = Vec.filled<u8>(256, 0)
+    let rearm = false
+    loop {
+        let n = OsSys.inotify_next(data, mut pos, mut wd, mut flags, mut name.slice_mut(0, 256))
+        if n < 0 { break }
+        if (flags & WATCH_OVERFLOW) != 0 {
+            result = reload_mask_all()
+            rearm = true
+        }
+        let leaf = std.text.from_utf8_lossy(name.view_of()[0..n.to_u64()])
+        for dir in w.dirs {
+            if dir.wd != wd { continue }
+            if (flags & WATCH_GONE) != 0 { rearm = true }
+            if !dir.missing.is_empty() {
+                if leaf == dir.missing { rearm = true }
+                continue
+            }
+            for file in dir.files {
+                if file.0 != leaf && !(file.0 == "*.desktop" && leaf.ends_with(".desktop"))
+                    && !(file.0 == "*.json" && leaf.ends_with(".json")) && (flags & WATCH_GONE) == 0 { continue }
+                reload_mask_merge(mut result, file.1)
+                if leaf == "theme" { rearm = true }
+            }
+        }
+    }
+    rearm
+}
+
+pub fn watcher_drain(mut w: Watcher) -> ReloadMask needs { OsSys } {
+    let result = reload_mask_none()
+    let data = Vec.filled<u8>(4096, 0)
+    let rearm = false
+    while w.fd >= 0 {
+        let n = OsSys.fd_read(w.fd, mut data.slice_mut(0, 4096))
+        if n == -std.os.EINTR { continue }
+        if n == -std.os.EAGAIN { break }
+        if n <= 0 {
+            watcher_close(mut w)
+            break
+        }
+        if watch_scan(w, data.view_of()[0..n.to_u64()], mut result) { rearm = true }
+    }
+    if rearm { reload_mask_merge(mut result, watch_arm(mut w)) }
+    result
+}
+
+priv fn keyboard_visible(runtime: str) -> bool needs { std.sys.Fs } {
+    if runtime.is_empty() { return false }
+    let value = sysfs_read(runtime,"omarchy-keyboard-visible")
+    value == "1" || value == "true"
+}
+
+priv fn setting_text(root: str, fallback: str, name: str) -> str needs { std.sys.Fs } {
+    if !root.is_empty() {
+        let file = "$root/omarchy/$name"
+        if std.sys.Fs.exists(file) ?? false { return sysfs_read("$root/omarchy",name) }
+    }
+    sysfs_read("$fallback/omarchy",name)
+}
+
+priv fn hw_settings(mut hw: Hardware, home: str, state: str, config: str) needs { std.sys.Fs } {
+    let rotation = setting_text(config,"$home/.config","rotation-lock")
+    hw.rotation_locked = rotation == "on" || rotation == "1" || rotation == "true"
+    hw.night_light = setting_text(state,"$home/.local/state","nightlight") == "1"
+    hw.auto_brightness = false
+    for line in setting_text(state,"$home/.local/state","display").lines() {
+        if line.trim() == "auto_brightness=on" { hw.auto_brightness = true }
+        if line.trim() == "auto_brightness=off" { hw.auto_brightness = false }
+    }
+}

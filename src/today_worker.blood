@@ -1,0 +1,216 @@
+namespace omarchy_shell
+
+priv struct TodaySchedule {
+    priv epoch: u32 = 0,
+    priv visible: bool = false,
+    priv reconfigure: bool = false,
+    priv refresh: bool = false,
+    priv agents_dirty: bool = false,
+    priv monitor_at: u64 = 0,
+    priv weather_at: u64 = 0,
+}
+
+priv struct TodayJob {
+    priv epoch: u32, priv agents: bool = false, priv monitor: bool = false,
+    priv weather: bool = false, priv force: bool = false, priv unit: str = "",
+}
+
+priv struct TodayResult {
+    priv epoch: u32, priv rows: Option<Vec<AgentRow>> = .None,
+    priv sample: Option<MonitorSample> = .None,
+    priv report: Option<Weather> = .None, priv offline: bool = false,
+    priv next_weather: u64 = 0,
+}
+
+priv fn today_root(env: str, subdir: str) -> str needs { std.sys.Env } {
+    let root = shell_env(env)
+    if root.is_empty() { root = "${shell_env("HOME")}/$subdir" }
+    "$root/omarchy"
+}
+
+priv fn today_send(ep: TodayEndpoints, move result: TodayResult) needs { OsSys } {
+    if OsSys.today_current(result.epoch) != 0 && ep.results.try_send(move result).is_ok() {
+        OsSys.wake_signal()
+    }
+}
+
+priv fn weather_cache_read(path: str, key: str) -> Option<WeatherCache> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(path) ?? return .None
+    let cache = std.json.decode<WeatherCache>(raw) ?? return .None
+    if cache.key != key || cache.report.temp.is_empty() || cache.report.forecast.len() > 3 { return .None }
+    .Some(move cache)
+}
+
+priv fn weather_cache_ttl(saved: u64, now: u64) -> u64 {
+    if saved > now || now-saved >= 900 { 0 } else { (900-(now-saved))*1000 }
+}
+
+priv fn weather_refresh(ep: TodayEndpoints, job: TodayJob, state: str) needs { std.sys.Env, std.sys.Fs, OsSys } {
+    let dir = today_root("XDG_CACHE_HOME",".cache")
+    let path = "$dir/weather-cache.json"
+    let raw = std.sys.Fs.read_text("$state/settings/weather.json") ?? ""
+    let settings = today_json(raw)
+    let loc = weather_location(settings)
+    let unit = if job.unit.is_empty() { today_string(settings,"unit") } else { job.unit.clone() }
+    let locale = shell_env("LC_ALL")
+    if locale.is_empty() { locale = shell_env("LC_MEASUREMENT") }
+    if locale.is_empty() { locale = shell_env("LANG") }
+    let fields: Vec<str> = [loc.name.clone(),loc.coords.clone(),loc.country.clone(),unit.clone(),locale.clone()]
+    let key = std.json.encode(fields)
+    let epoch = job.epoch
+    if weather_cache_read(path,key) is .Some(cache) {
+        let ttl = if job.force { 0u64 } else { weather_cache_ttl(cache.saved,OsSys.wall_seconds()) }
+        let WeatherCache { report,.. } = move cache
+        today_send(ep,move TodayResult { epoch,report:.Some(move report),next_weather:ttl })
+        if ttl > 0 { return }
+    } else {
+        today_send(ep,move TodayResult { epoch,report:.Some(Weather { place:loc.name.clone() }) })
+    }
+    let date = TodayState {}
+    let _ = today_read_date(mut date)
+    let today = "${date.year}-${clock_digits(date.month)}-${clock_digits(date.day)}"
+    if OsSys.today_current(epoch) == 0 { return }
+    if weather_download(move loc,unit,locale,today) is .Some(report) {
+        if OsSys.today_current(epoch) == 0 { return }
+        let cache = WeatherCache { key:move key,saved:OsSys.wall_seconds(),report:move report }
+        if (try std.sys.Fs.make_dir_all(dir)).is_ok() {
+            let _ = atomic_write_file(path,std.bytes.of_str(std.json.encode(cache)))
+        }
+        let WeatherCache { report: fresh,.. } = move cache
+        today_send(ep,move TodayResult { epoch,report:.Some(move fresh),next_weather:900000 })
+    } else {
+        today_send(ep,move TodayResult { epoch,offline:true,next_weather:900000 })
+    }
+}
+
+priv fn today_run(ep: TodayEndpoints) needs { std.sys.Env, std.sys.Fs, OsSys } {
+    let state = today_root("XDG_STATE_HOME",".local/state")
+    let previous = (0u64,0u64)
+    let last = 0u32
+    loop {
+        let job = ep.jobs.recv() ?? break
+        if OsSys.today_current(job.epoch) == 0 { continue }
+        if job.weather { weather_refresh(ep,job,state); continue }
+        let result = TodayResult { epoch:job.epoch }
+        if job.monitor {
+            if last != job.epoch { previous = (0u64,0u64) }
+            last = job.epoch
+            result.sample = .Some(monitor_sample(mut previous))
+        }
+        if job.agents && OsSys.today_current(job.epoch) != 0 { result.rows = .Some(agent_discover(state)) }
+        today_send(ep,move result)
+    }
+}
+
+pub linear struct TodayWorker {
+    priv jobs: std.sync.Channel<TodayJob>,
+    priv results: std.sync.Channel<TodayResult>,
+    priv thread: std.sys.Thread<()>,
+}
+
+priv linear struct TodayEndpoints {
+    priv jobs: std.sync.Receiver<TodayJob>,
+    priv results: std.sync.Sink<TodayResult>,
+}
+
+priv fn today_release(move ep: TodayEndpoints) {
+    let TodayEndpoints { jobs, results } = move ep
+    std.sync.Receiver.release(move jobs)
+    std.sync.Sink.release(move results)
+}
+
+priv fn today_thread(move arg: (TodayEndpoints, std.sys.EnvMap)) needs { std.sys.Fs, OsSys } {
+    let (ends, env) = move arg
+    provide { std.sys.Env.Fixed(move env) } { today_run(ends) }
+    today_release(move ends)
+}
+
+pub fn today_worker_start() -> Option<TodayWorker> needs { std.sys.Threads, OsSys, std.sys.Env, std.sys.Fs } {
+    let jobs = std.sync.Channel.new<TodayJob>(0)
+    let results = std.sync.Channel.new<TodayResult>(0)
+    let receiver = jobs.with_receiver { rx => rx.share() }
+    let ep = TodayEndpoints { jobs: move receiver, results: results.sink() }
+    let options = std.sys.Thread.Options { name: .Some("today") }
+    match std.sys.Thread.spawn((move ep, std.sys.Env.snapshot()), options, { move arg =>
+        today_thread(move arg)
+    }) {
+        .Ok(thread) => .Some(TodayWorker { jobs: move jobs, results: move results, thread: move thread }),
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move err
+            let (ends, _) = move arg
+            today_release(move ends)
+            std.sync.Channel.release(move jobs)
+            std.sync.Channel.release(move results)
+            .None
+        },
+    }
+}
+
+pub fn today_worker_stop(move worker: TodayWorker) {
+    let TodayWorker { jobs, results, thread } = move worker
+    jobs.close()
+    results.close()
+    std.sys.Thread.join(move thread)
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move results)
+}
+
+priv fn today_active(s: Shell) -> bool {
+    today_visible(s.model.home) && !s.locked && !s.quit && !s.opts.self_test
+}
+
+priv fn today_deadline(s: Shell, mut deadline: u64) {
+    if !s.today.visible || !today_active(s) { return }
+    if s.today.monitor_at != 0 { deadline = std.num.min(deadline,s.today.monitor_at) }
+    if s.today.weather_at != 0 { deadline = std.num.min(deadline,s.today.weather_at) }
+}
+
+priv fn today_accept(mut s: Shell, move result: TodayResult, now: u64) {
+    if result.epoch != s.today.epoch { return }
+    let TodayResult { rows,sample,report,offline,next_weather,.. } = move result
+    if rows is .Some(items) { s.model.today.agents = move items }
+    if sample is .Some(sampled) { s.model.today.monitor = sampled }
+    if report is .Some(data) { s.model.today.weather = move data }
+    if next_weather > 0 {
+        s.today.weather_at = now+next_weather
+        s.model.today.offline = offline
+        s.model.today.fetching = false
+    }
+    today_bounds(mut s.model)
+    shell_dirty(mut s,.Home)
+}
+
+// A network timeout must never delay a telemetry sample. Both queues sleep
+// in recv until the first visible frame, with no periodic work on Home.
+priv fn today_update(mut s: Shell, local: TodayWorker, network: TodayWorker, now: u64) needs { OsSys } {
+    let active = today_active(s)
+    if !active && !s.today.visible { return }
+    let entering = !s.today.visible || s.today.reconfigure
+    if !active || entering {
+        let epoch = s.today.epoch+1
+        s.today = TodaySchedule { epoch,visible:active }
+        OsSys.today_epoch(if active { epoch } else { 0 })
+        s.model.today.fetching = false
+        if !active { return }
+    }
+    if entering && today_read_date(mut s.model.today) { today_bounds(mut s.model) }
+    while local.results.try_recv() is .Ok(result) { today_accept(mut s,move result,now) }
+    while network.results.try_recv() is .Ok(result) { today_accept(mut s,move result,now) }
+    let epoch = s.today.epoch
+    let agents = (entering || s.today.refresh || s.today.agents_dirty) && s.model.today.ids.contains("omarchy.agents")
+    let monitor = (entering || (s.today.monitor_at != 0 && now >= s.today.monitor_at)) && s.model.today.ids.contains("omarchy.monitor")
+    if agents || monitor {
+        let _ = local.jobs.try_send(move TodayJob { epoch,agents,monitor })
+        if monitor { s.today.monitor_at = now+2000 }
+    }
+    if (entering || s.today.refresh || (s.today.weather_at != 0 && now >= s.today.weather_at))
+        && !s.model.today.fetching && s.model.today.ids.contains("omarchy.weather") {
+        let job = TodayJob { epoch,weather:true,force:s.today.refresh,unit:s.model.today.unit.clone() }
+        s.model.today.fetching = network.jobs.try_send(move job).is_ok()
+        s.model.today.offline = false
+        s.today.weather_at = 0
+        shell_dirty(mut s,.Home)
+    }
+    s.today.agents_dirty = false
+    s.today.refresh = false
+}

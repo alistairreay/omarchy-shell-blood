@@ -1,0 +1,1201 @@
+namespace omarchy_shell
+
+@derive(Copy, Eq)
+pub enum BarBackgroundMode { Opaque, Glassy, Transparent }
+
+pub fn bar_bg_cycle(mode: BarBackgroundMode) -> BarBackgroundMode {
+    match mode {
+        .Opaque => .Glassy,
+        .Glassy => .Transparent,
+        .Transparent => .Opaque,
+    }
+}
+
+pub fn bar_bg_as_str(mode: BarBackgroundMode) -> str {
+    match mode {
+        .Opaque => "opaque",
+        .Glassy => "glassy",
+        .Transparent => "transparent",
+    }
+}
+
+// Straight alpha until the painter converts it to premultiplied ink.
+@derive(Copy, Eq)
+pub struct Swatch {
+    pub rgb: u32,
+    pub alpha: f32,
+}
+
+pub fn swatch(rgb: u32, alpha: f32) -> Swatch { Swatch { rgb, alpha } }
+
+pub fn swatch_over(fg: Swatch, bg_rgb: u32) -> u32 {
+    mix_rgb(bg_rgb, fg.rgb, fg.alpha)
+}
+
+priv fn mix_channel(a: u32, b: u32, t: f64) -> u32 {
+    ((a & 255).to_f64() * (1.0 - t) + (b & 255).to_f64() * t + 0.5).to_u32()
+}
+
+pub fn mix_rgb(a: u32, b: u32, t: f32) -> u32 {
+    let v = std.num.clamp(t, 0.0, 1.0).to_f64()
+    (mix_channel(a >> 16, b >> 16, v) << 16) | (mix_channel(a >> 8, b >> 8, v) << 8) | mix_channel(a, b, v)
+}
+
+priv fn theme_linear(byte: u32) -> f32 {
+    let c = (byte & 255).to_f32() / 255.0
+    if c <= 0.04045 { c / 12.92 } else { std.f32.pow((c + 0.055) / 1.055, 2.4) }
+}
+
+priv fn theme_luminance(rgb: u32) -> f32 {
+    0.2126 * theme_linear(rgb >> 16) + 0.7152 * theme_linear(rgb >> 8) + 0.0722 * theme_linear(rgb)
+}
+
+pub fn theme_contrast(a: u32, b: u32) -> f32 {
+    let x = theme_luminance(a)
+    let y = theme_luminance(b)
+    (std.f32.max(x, y) + 0.05) / (std.f32.min(x, y) + 0.05)
+}
+
+priv fn contrast_ink(bg: u32, dark: u32, light: u32) -> u32 {
+    if theme_contrast(bg, dark) >= theme_contrast(bg, light) { dark } else { light }
+}
+
+priv fn theme_space(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) }
+
+pub fn decode_base64(input: str) -> Option<str> {
+    let out = Vec.with_capacity<u8>(input.len() / 4 * 3)
+    let bits: u32 = 0
+    let digits: u64 = 0
+    let pad: u64 = 0
+    for i in 0..input.len() {
+        let b = input.byte(i)
+        if theme_space(b) { continue }
+        let n: u8 = if b == '=' {
+            pad += 1
+            if pad > 2 || digits < 2 { return .None }
+            0
+        } else if pad > 0 { return .None }
+        else if b >= 'A' && b <= 'Z' { b - 'A' }
+        else if b >= 'a' && b <= 'z' { b - 'a' + 26 }
+        else if b >= '0' && b <= '9' { b - '0' + 52 }
+        else if b == '+' { 62 }
+        else if b == '/' { 63 }
+        else { return .None }
+        bits = (bits << 6) | n.to_u32()
+        digits += 1
+        if digits == 4 {
+            out.push((bits >> 16).to_u8())
+            if pad < 2 { out.push(((bits >> 8) & 255).to_u8()) }
+            if pad == 0 { out.push((bits & 255).to_u8()) }
+            bits = 0
+            digits = 0
+        }
+    }
+    if digits != 0 { return .None }
+    (try std.text.from_utf8_slice(out.view_of())).ok()
+}
+
+priv fn theme_number(s: str) -> Option<f32> {
+    let n = std.num.parse_f64(s) ?? return .None
+    if !std.f64.is_finite(n) || std.f64.abs(n) > 3.4e38 { return .None }
+    .Some(n.to_f32())
+}
+
+priv fn theme_hex(s: str, argb: bool) -> Option<Swatch> {
+    if s.len() != 3 && s.len() != 6 && s.len() != 8 { return .None }
+    let n: u32 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let digit = if b >= '0' && b <= '9' { b - '0' }
+            else if b >= 'a' && b <= 'f' { b - 'a' + 10 }
+            else if b >= 'A' && b <= 'F' { b - 'A' + 10 }
+            else { return .None }
+        n = (n << 4) | digit.to_u32()
+    }
+    if s.len() == 3 {
+        if argb { return .None }
+        n = ((n >> 8) * 17 << 16) | (((n >> 4) & 15) * 17 << 8) | ((n & 15) * 17)
+    }
+    if s.len() != 8 { return .Some(swatch(n, 1.0)) }
+    if argb { return .Some(swatch(n & 0xffffff, (n >> 24).to_f32() / 255.0)) }
+    .Some(swatch(n >> 8, (n & 255).to_f32() / 255.0))
+}
+
+pub fn theme_parse_color(raw: str) -> Option<Swatch> {
+    let s = std.text.lower(raw.trim())
+    if s.starts_with("#") { return theme_hex(s[1..], false) }
+    if s.starts_with("0x") { return theme_hex(s[2..], true) }
+    let i = s.find("(") ?? return .None
+    if !s.ends_with(")") { return .None }
+    let name = s[..i].trim()
+    let rgba = name == "rgba"
+    if !rgba && name != "rgb" { return .None }
+    let body = s[i + 1..s.len() - 1].trim()
+    let count: u64 = if rgba { 4 } else { 3 }
+    if !body.contains(",") {
+        if body.len() != count * 2 { return .None }
+        return theme_hex(body, false)
+    }
+    let values = body.split(",")
+    if values.len() != count { return .None }
+    let rgb: u32 = 0
+    for j in 0..3 {
+        let n = theme_number(values[j].trim())?
+        rgb = (rgb << 8) | std.f32.round(std.num.clamp(n, 0.0, 255.0)).to_u32()
+    }
+    let alpha: f32 = if rgba { std.num.clamp(theme_number(values[3].trim())?, 0.0, 1.0) } else { 1.0 }
+    .Some(swatch(rgb, alpha))
+}
+
+// Omarchy reads flat colors and section.key shell tokens, skipping malformed
+// lines independently. Keep the two shell sources separate across IPC updates.
+priv fn theme_key(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(b >= 'a' && b <= 'z') && !(b >= 'A' && b <= 'Z')
+            && !(b >= '0' && b <= '9') && b != '-' && b != '_' { return false }
+    }
+    !s.is_empty()
+}
+
+priv fn theme_comment(s: str) -> bool {
+    let tail = s.trim()
+    tail.is_empty() || tail.starts_with("#")
+}
+
+priv fn theme_value(s: str, shell: bool) -> Option<str> {
+    if s.is_empty() { return .None }
+    if s.starts_with("\"") || s.starts_with("'") {
+        let end = s.find_from(s[..1], 1) ?? return .None
+        if end == 1 || !theme_comment(s[end + 1..]) { return .None }
+        return .Some(s[1..end].clone())
+    }
+    let start: u64 = if s.starts_with("#") { 1 } else { 0 }
+    let end = s.find_from("#", start) ?? s.len()
+    let value = s[..end].trim()
+    if value.is_empty() { return .None }
+    if !shell || theme_parse_color(first_stop(value)).is_some() { return .Some(move value) }
+    let parts = value.split(".")
+    if parts.len() == 2 && theme_key(parts[0]) && theme_key(parts[1]) { return .Some(move value) }
+    let b = value.byte(0)
+    if theme_key(value) && ((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')) { return .Some(move value) }
+    let count: u64 = 0
+    for n in value.replace("\t", " ").split(" ") {
+        if n.is_empty() { continue }
+        if theme_number(n).is_none() { return .None }
+        count += 1
+        if count > 4 { return .None }
+    }
+    .Some(move value)
+}
+
+priv fn theme_parse_into(mut values: Map<str, str>, raw: str, shell: bool) {
+    let section = ""
+    for row in raw.lines() {
+        let line = row.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        if shell && line.starts_with("[") {
+            section = ""
+            let end = line.find("]") ?? continue
+            if theme_key(line[1..end]) && theme_comment(line[end + 1..]) {
+                section = std.text.lower(line[1..end])
+            }
+            continue
+        }
+        if shell && section.is_empty() { continue }
+        let eq = line.find("=") ?? continue
+        let key = line[..eq].trim()
+        if !shell && key.len() >= 2 && (key.starts_with("\"") || key.starts_with("'")) && key.byte(key.len() - 1) == key.byte(0) {
+            key = key[1..key.len() - 1].clone()
+        }
+        if !theme_key(key) { continue }
+        let .Some(value) = theme_value(line[eq + 1..].trim(), shell) else { continue }
+        let name = if shell { "$section.$key" } else { key.clone() }
+        values.insert(move std.text.lower(name), move value)
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Polarity { Dark, Light }
+
+@derive(Copy, Eq)
+pub struct Palette {
+    pub mode: Polarity,
+    pub background: u32,
+    pub dark_background: u32,
+    pub darker_background: u32,
+    pub lighter_background: u32,
+    pub selection: u32,
+    pub muted: u32,
+    pub foreground: u32,
+    pub dark_foreground: u32,
+    pub light_foreground: u32,
+    pub bright_foreground: u32,
+    pub accent: u32,
+    pub red: u32,
+    pub yellow: u32,
+    pub orange: u32,
+    pub green: u32,
+    pub cyan: u32,
+    pub blue: u32,
+    pub magenta: u32,
+    pub brown: u32,
+    pub bright_red: u32,
+    pub bright_yellow: u32,
+    pub bright_green: u32,
+    pub bright_cyan: u32,
+    pub bright_blue: u32,
+    pub bright_magenta: u32,
+    pub surface: Option<u32> = .None,
+    pub card: Option<u32> = .None,
+    pub elevated: Option<u32> = .None,
+    pub border: Option<u32> = .None,
+}
+
+priv fn tokyo_night() -> Palette {
+    Palette {
+        mode: .Dark, background: 0x1a1b26, dark_background: 0x13141c, darker_background: 0x0e0e14,
+        lighter_background: 0x24283b, selection: 0x292e42, muted: 0x414868, foreground: 0xa9b1d6,
+        dark_foreground: 0x565f89, light_foreground: 0xb4bee6, bright_foreground: 0xc0caf5,
+        accent: 0x7aa2f7, red: 0xf7768e, yellow: 0xe0af68, orange: 0xeb927b, green: 0x9ece6a,
+        cyan: 0x449dab, blue: 0x7aa2f7, magenta: 0xad8ee6, brown: 0x75493d, bright_red: 0xff7a93,
+        bright_yellow: 0xff9e64, bright_green: 0xb9f27c, bright_cyan: 0x0db9d7,
+        bright_blue: 0x7da6ff, bright_magenta: 0xbb9af7,
+    }
+}
+
+priv fn palette_rgb(values: Map<str, u32>, names: str, fallback: u32) -> u32 {
+    for name in names.split(" ") {
+        if values.lookup(name) is .Some(rgb) { return rgb }
+    }
+    fallback
+}
+
+priv fn palette_parse(raw: str, marker: bool) -> Option<Palette> {
+    let values = Map.new<str, str>()
+    theme_parse_into(mut values, raw, false)
+    let colors = Map.new<str, u32>()
+    for k in values.keys_view() {
+        if theme_parse_color(values.lookup(k) ?? "") is .Some(c) { colors.insert(move k.clone(), c.rgb) }
+    }
+    if colors.is_empty() { return .None }
+    let p = tokyo_night()
+    let bg = palette_rgb(colors, "background bg color0", p.background)
+    let fg = palette_rgb(colors, "foreground fg color7", contrast_ink(bg, p.background, p.foreground))
+    let light = marker || ((bg >> 16) + ((bg >> 8) & 255) + (bg & 255) > 382)
+    let modes: Vec<str> = ["mode", "theme_type"]
+    for key in modes {
+        let mode = std.text.lower((values.lookup(key) ?? "").trim())
+        if mode == "light" || mode == "dark" {
+            light = mode == "light"
+            break
+        }
+    }
+    p.mode = if light { .Light } else { .Dark }
+    p.background = bg
+    p.foreground = fg
+    p.dark_background = palette_rgb(colors, "dark_background dark_bg", mix_rgb(bg, 0, if light { 0.08 } else { 0.25 }))
+    p.darker_background = palette_rgb(colors, "darker_background darker_bg", mix_rgb(bg, 0, if light { 0.16 } else { 0.5 }))
+    p.lighter_background = palette_rgb(colors, "lighter_background lighter_bg card surface", bg)
+    if light && p.lighter_background == bg { p.lighter_background = mix_rgb(bg, fg, 0.06) }
+    p.selection = palette_rgb(colors, "selection selection_background selection_bg elevated color8", mix_rgb(bg, fg, 0.12))
+    p.dark_foreground = palette_rgb(colors, "dark_foreground dark_fg color8", fg)
+    p.light_foreground = palette_rgb(colors, "light_foreground light_fg", fg)
+    p.bright_foreground = palette_rgb(colors, "bright_foreground bright_fg color15", fg)
+    p.muted = palette_rgb(colors, "muted color8", p.dark_foreground)
+    p.surface = colors.lookup("surface")
+    p.card = colors.lookup("card")
+    p.elevated = colors.lookup("elevated")
+    p.border = colors.lookup("border")
+    p.blue = palette_rgb(colors, "blue color4 accent", p.blue)
+    p.accent = palette_rgb(colors, "accent color4", p.blue)
+    p.red = palette_rgb(colors, "red color1", p.red)
+    p.green = palette_rgb(colors, "green color2", p.green)
+    p.yellow = palette_rgb(colors, "yellow color3", p.yellow)
+    p.magenta = palette_rgb(colors, "magenta color5 purple", p.magenta)
+    p.cyan = palette_rgb(colors, "cyan color6", p.cyan)
+    p.orange = palette_rgb(colors, "orange", p.yellow)
+    p.brown = palette_rgb(colors, "brown", p.orange)
+    p.bright_red = palette_rgb(colors, "bright_red color9", mix_rgb(p.red, 0xffffff, 0.2))
+    p.bright_green = palette_rgb(colors, "bright_green color10", mix_rgb(p.green, 0xffffff, 0.2))
+    p.bright_yellow = palette_rgb(colors, "bright_yellow color11", mix_rgb(p.yellow, 0xffffff, 0.2))
+    p.bright_blue = palette_rgb(colors, "bright_blue color12", mix_rgb(p.blue, 0xffffff, 0.2))
+    p.bright_magenta = palette_rgb(colors, "bright_magenta color13 bright_purple", mix_rgb(p.magenta, 0xffffff, 0.2))
+    p.bright_cyan = palette_rgb(colors, "bright_cyan color14", mix_rgb(p.cyan, 0xffffff, 0.2))
+    .Some(p)
+}
+
+// Scan delimiters once. A stack of small section tags keeps nested blocks
+// independent without repeatedly copying a path or searching for matching braces.
+@derive(Copy, Eq)
+priv enum HyprSection { Other, General, Decoration }
+
+@derive(Eq)
+priv struct HyprDefaults {
+    priv radius: f32 = 0.0,
+    priv gaps: f32 = 5.0,
+    priv width: f32 = 2.0,
+    priv border: str = "",
+}
+
+priv fn hypr_section(name: str) -> HyprSection {
+    match name {
+        "general" => .General,
+        "decoration" => .Decoration,
+        _ => .Other,
+    }
+}
+
+priv fn hypr_assignment(mut h: HyprDefaults, section: HyprSection, line: str) {
+    let eq = line.find("=") ?? return
+    let name = std.text.lower(line[..eq].trim())
+    let group = section
+    if (try name.find(":")) is .Ok(colon) {
+        group = hypr_section(name[..colon].trim())
+        name = name[colon+1..].trim()
+    }
+    let value = first_stop(line[eq+1..])
+    if group == .General && name == "col.active_border" {
+        if theme_parse_color(value).is_some() { h.border = move value }
+        return
+    }
+    let n = theme_number(value) ?? return
+    if n < 0.0 { return }
+    if group == .Decoration && name == "rounding" { h.radius = n }
+    if group == .General && name == "gaps_out" { h.gaps = std.f32.round(n * 0.5) }
+    if group == .General && name == "border_size" { h.width = n }
+}
+
+priv fn hypr_defaults(raw: str) -> HyprDefaults {
+    let h = HyprDefaults {}
+    let stack: Vec<HyprSection> = []
+    for line in raw.lines() {
+        let end = line.find("#") ?? line.len()
+        let start = 0u64
+        for i in 0..=end {
+            let ch: u8 = if i == end { 10 } else { line.byte(i) }
+            if ch == '{' {
+                stack.push(hypr_section(std.text.lower(line[start..i].trim())))
+            } else if ch == '}' || ch == 10 || ch == ';' {
+                let section: HyprSection = if stack.is_empty() { .Other } else { stack[stack.len()-1] }
+                hypr_assignment(mut h,section,line[start..i])
+                if ch == '}' { let _ = try stack.pop() }
+            } else { continue }
+            start = i+1
+        }
+    }
+    move h
+}
+
+priv struct Tokens {
+    priv values: Map<str, str>,
+    priv palette: Palette,
+}
+
+// Resolve aliases within each source before overlaying the next one. A
+// user [style] rounding must win even over a theme [controls] corner-radius.
+priv fn shell_layer(mut values: Map<str,str>, raw: str) {
+    let layer = Map.new<str,str>()
+    theme_parse_into(mut layer,raw,true)
+    for key in layer.keys_view() {
+        let name = if key.starts_with("style.") { "controls.${key[6..]}" } else { key.clone() }
+        if name != key && layer.contains(name) { continue }
+        values.insert(move name,move (layer.lookup(key) ?? ""))
+    }
+    for key in ["controls.corner-radius","controls.rounding","style.corner-radius","style.rounding","hyprland.rounding","spacing.corner-radius"] {
+        if layer.lookup(key) is .Some(value) {
+            values.insert("controls.corner-radius",move value)
+            break
+        }
+    }
+    for key in ["controls.gaps-out","style.gaps-out","hyprland.gaps-out","spacing.gaps-out"] {
+        if layer.lookup(key) is .Some(value) {
+            values.insert("controls.gaps-out",move value)
+            break
+        }
+    }
+}
+
+priv fn token_get(t: Tokens, key: str) -> Option<str> {
+    if key.starts_with("style.") { return t.values.lookup("controls.${key[6..]}") }
+    t.values.lookup(key)
+}
+
+priv fn token_number(t: Tokens, key: str, fallback: f32) -> f32 {
+    let .Some(value) = token_resolve(t, key) else { return fallback }
+    theme_number(value) ?? fallback
+}
+
+priv fn token_pixels(t: Tokens, key: str, fallback: f32) -> f32 {
+    let n = std.f32.trunc(token_number(t, key, 0.0))
+    if n > 0.0 { std.f32.min(n, 4294967040.0) } else { fallback }
+}
+
+priv fn token_flag(t: Tokens, key: str, fallback: bool) -> bool {
+    match token_resolve(t, key) ?? "" {
+        "true" | "1" | "yes" | "on" => true,
+        "false" | "0" | "no" | "off" => false,
+        _ => fallback,
+    }
+}
+
+// Read one Hyprland stop. Whitespace inside rgb(...) belongs to the stop.
+priv fn first_stop(value: str) -> str {
+    let depth: u64 = 0
+    let start: u64 = 0
+    for i in 0..=value.len() {
+        if i < value.len() {
+            let b = value.byte(i)
+            if b == '(' { depth += 1 }
+            if b == ')' && depth > 0 { depth -= 1 }
+            if depth > 0 || !theme_space(b) { continue }
+        }
+        let part = value[start..i]
+        if !part.is_empty() && !part.ends_with("deg") { return std.text.lower(part) }
+        start = i + 1
+    }
+    ""
+}
+
+// A fixed bound stops cycles without allocating a set per property.
+// The first scalar also handles CSS-style border width lists.
+priv fn token_resolve(t: Tokens, key: str) -> Option<str> {
+    let value = first_stop(token_get(t, key)?)
+    for _ in 0..32 {
+        let .Some(next) = token_get(t, value) else { return .Some(move value) }
+        value = first_stop(next)
+    }
+    .None
+}
+
+priv fn token_color(t: Tokens, key: str) -> Option<Swatch> {
+    let role = token_resolve(t, key)?
+    let p = t.palette
+    let rgb = match role {
+        "foreground" | "fg" | "text" => p.foreground,
+        "background" | "bg" => p.background,
+        "accent" => p.accent,
+        "urgent" | "red" => p.red,
+        "muted" => p.muted,
+        "green" => p.green,
+        "blue" => p.blue,
+        "yellow" => p.yellow,
+        "cyan" => p.cyan,
+        "magenta" | "purple" => p.magenta,
+        "orange" => p.orange,
+        "brown" => p.brown,
+        "bright_red" => p.bright_red,
+        "bright_green" => p.bright_green,
+        "bright_blue" => p.bright_blue,
+        "bright_yellow" => p.bright_yellow,
+        "bright_magenta" | "bright_purple" => p.bright_magenta,
+        "bright_cyan" => p.bright_cyan,
+        "selection" => p.selection,
+        "elevated" => p.elevated ?? p.selection,
+        "surface" => p.surface ?? p.lighter_background,
+        "card" => p.card ?? p.lighter_background,
+        "lighter_background" => p.lighter_background,
+        "dark_background" => p.dark_background,
+        "darker_background" => p.darker_background,
+        "bright_foreground" => p.bright_foreground,
+        "dark_foreground" => p.dark_foreground,
+        "light_foreground" => p.light_foreground,
+        "border" => p.border ?? p.muted,
+        "transparent" => return .Some(swatch(0, 0.0)),
+        _ => return theme_parse_color(role),
+    }
+    .Some(swatch(rgb, 1.0))
+}
+
+priv fn token_text(t: Tokens, key: str, fallback: u32) -> u32 {
+    let .Some(c) = token_color(t, key) else { return fallback }
+    swatch_over(c, t.palette.background)
+}
+
+priv fn token_fade(t: Tokens, c: Swatch, key: str, alpha: f32) -> Swatch {
+    swatch(c.rgb, c.alpha * std.num.clamp(token_number(t, key, alpha), 0.0, 1.0))
+}
+
+priv fn token_tint(t: Tokens, key: str, alpha_key: str, fallback: Swatch) -> Swatch {
+    let c = token_color(t, key)
+    if c.is_none() && token_get(t,key).is_some() && key.ends_with(".border") {
+        return token_fade(t,swatch(t.palette.accent,1.0),alpha_key,1.0)
+    }
+    let inherited = token_get(t,key) == .Some("hyprland.active-border")
+    let alpha = if inherited { token_number(t,"hyprland.active-border-alpha",1.0) } else if c.is_some() && key.ends_with(".border") { 1.0 } else { fallback.alpha }
+    token_fade(t,c ?? swatch(fallback.rgb,1.0),alpha_key,alpha)
+}
+
+priv fn token_swatch(t: Tokens, key: str, fallback: Swatch) -> Swatch {
+    token_tint(t, key, "$key-alpha", fallback)
+}
+
+@derive(Copy, Eq)
+pub struct BarTheme {
+    pub background: Swatch,
+    pub text: u32,
+    pub active: u32,
+    pub size_horizontal: u32,
+    pub size_vertical: u32,
+    pub scale_with_font: bool,
+}
+
+@derive(Copy, Eq)
+pub struct PanelTheme {
+    pub background: Swatch,
+    pub text: u32,
+    pub border: Swatch,
+    pub border_width: f32,
+    pub countdown: u32,
+    pub scrim: Swatch,
+    pub selected_bg: Swatch,
+    pub selected_text: u32,
+    pub selected_border: Swatch,
+}
+
+priv fn panel_tokens(t: Tokens, name: str, base: PanelTheme) -> PanelTheme {
+    PanelTheme {
+        background: token_swatch(t, "$name.background", base.background),
+        text: token_text(t, "$name.text", base.text),
+        border: token_swatch(t, "$name.border", base.border),
+        border_width: std.f32.max(0.0, token_number(t, "$name.border-width", base.border_width)),
+        countdown: token_text(t, "$name.countdown", base.countdown),
+        scrim: token_swatch(t, "$name.scrim", base.scrim),
+        selected_bg: token_swatch(t, "$name.selected-background", base.selected_bg),
+        selected_text: token_text(t, "$name.selected-text", base.selected_text),
+        selected_border: token_swatch(t, "$name.selected-border", base.selected_border),
+    }
+}
+
+@derive(Copy, Eq)
+pub struct LockTheme {
+    pub background: Swatch,
+    pub text: u32,
+    pub placeholder: u32,
+    pub text_error: u32,
+    pub border: Swatch,
+    pub border_active: Swatch,
+    pub border_error: Swatch,
+    pub selection: Swatch,
+    pub scrim: Swatch,
+    pub accent: u32,
+}
+
+priv fn lock_tokens(t: Tokens, name: str, lock: bool) -> LockTheme {
+    let p = t.palette
+    let alpha = "$name.border-alpha"
+    LockTheme {
+        background: token_swatch(t, "$name.background", swatch(p.background, if lock { 0.8 } else { 1.0 })),
+        text: token_text(t, "$name.text", p.foreground),
+        placeholder: token_text(t, "$name.placeholder", mix_rgb(p.background, p.foreground, 0.66)),
+        text_error: token_text(t, "$name.text-error", p.red),
+        border: token_tint(t, "$name.border", alpha, swatch(p.accent, 1.0)),
+        border_active: token_tint(t, "$name.border-active", alpha, swatch(p.accent, 1.0)),
+        border_error: token_tint(t, "$name.border-error", alpha, swatch(p.red, 1.0)),
+        selection: token_swatch(t, "$name.selection", swatch(p.accent, 0.45)),
+        scrim: token_swatch(t, "$name.scrim", swatch(p.background, if lock { 0.7 } else { 0.5 })),
+        accent: token_text(t, "$name.accent", p.accent),
+    }
+}
+
+@derive(Copy, Eq)
+pub struct ControlChrome {
+    pub normal_fill: Swatch,
+    pub normal_border: Swatch,
+    pub hover_fill: Swatch,
+    pub hover_border: Swatch,
+    pub selected_fill: Swatch,
+    pub selected_border: Swatch,
+    pub pressed_fill: Swatch,
+    pub border_width: f32,
+    pub hover_border_width: f32,
+    pub selected_border_width: f32,
+}
+
+priv fn control_state(t: Tokens, name: str, fill: f32, edge: f32) -> (Swatch, Swatch) {
+    let c = token_color(t, "controls.$name-color") ?? swatch(t.palette.foreground, 1.0)
+    let b = token_color(t, "controls.$name-border") ?? c
+    (token_fade(t, c, "controls.$name-fill-alpha", fill), token_fade(t, b, "controls.$name-border-alpha", edge))
+}
+
+priv fn control_width(t: Tokens, name: str, fallback: f32) -> f32 {
+    std.f32.max(0.0, std.f32.round(token_number(t, "controls.$name-border-width", fallback)))
+}
+
+priv fn control_tokens(t: Tokens) -> ControlChrome {
+    let (normal_fill, normal_border) = control_state(t, "normal", 0.04, 0.4)
+    let (hover_fill, hover_border) = control_state(t, "hover-cursor", 0.08, 0.25)
+    let (selected_fill, selected_border) = control_state(t, "selected", 0.18, 1.0)
+    let hover = token_color(t, "controls.hover-cursor-color") ?? swatch(t.palette.foreground, 1.0)
+    let pressed = token_color(t, "controls.pressed-color") ?? hover
+    let border_width = control_width(t, "normal", 1.0)
+    ControlChrome {
+        normal_fill, normal_border, hover_fill, hover_border, selected_fill, selected_border, border_width,
+        pressed_fill: token_fade(t, pressed, "controls.pressed-fill-alpha", 0.22),
+        hover_border_width: control_width(t, "hover-cursor", border_width),
+        selected_border_width: control_width(t, "selected", 0.0),
+    }
+}
+
+@derive(Copy, Eq)
+pub struct TypeScale {
+    pub base_size: f32,
+    pub caption: f32,
+    pub body_small: f32,
+    pub body: f32,
+    pub subtitle: f32,
+    pub title: f32,
+    pub heading: f32,
+    pub display: f32,
+    pub display_large: f32,
+    pub icon_small: f32,
+    pub icon: f32,
+    pub icon_large: f32,
+}
+
+pub fn TypeScale.factor(font: TypeScale) -> f32 { font.base_size / 12.0 }
+pub fn TypeScale.scale(font: TypeScale, px: f32) -> f32 { std.f32.max(1.0, px * font.factor()) }
+
+priv fn type_step(t: Tokens, name: str, base: f32, mult: f32) -> f32 {
+    token_pixels(t, "font.$name", std.f32.max(1.0, std.f32.round(base * mult)))
+}
+
+priv fn type_scale(t: Tokens) -> TypeScale {
+    let base = std.num.clamp(std.f32.trunc(token_number(t, "font.base-size", 12.0)), 1.0, 4294967040.0)
+    let body_small = type_step(t, "body-small", base, 0.917)
+    let title = type_step(t, "title", base, 1.167)
+    TypeScale {
+        base_size: base, body_small, title,
+        caption: type_step(t, "caption", base, 0.833),
+        body: type_step(t, "body", base, 1.0),
+        subtitle: type_step(t, "subtitle", base, 1.083),
+        heading: type_step(t, "heading", base, 1.333),
+        display: type_step(t, "display", base, 2.0),
+        display_large: type_step(t, "display-large", base, 2.333),
+        icon_small: token_pixels(t, "font.icon-small", body_small),
+        icon: token_pixels(t, "font.icon", title),
+        icon_large: type_step(t, "icon-large", base, 1.5),
+    }
+}
+
+@derive(Copy, Eq)
+pub struct Spacing {
+    pub scale: f32,
+    pub scale_with_font: bool,
+    pub effective_scale: f32,
+    pub corner_radius: f32,
+    pub gaps_out: f32,
+}
+
+priv fn spacing_tokens(t: Tokens, font: TypeScale, h: HyprDefaults) -> Spacing {
+    let scale = token_number(t, "spacing.scale", 1.0)
+    if scale < 0.0 { scale = 1.0 }
+    let scale_with_font = token_flag(t, "spacing.scale-with-font", true)
+    let radius = token_number(t, "controls.corner-radius", h.radius)
+    Spacing {
+        scale, scale_with_font,
+        effective_scale: if scale_with_font { scale * font.factor() } else { scale },
+        corner_radius: std.f32.max(radius, 0.0),
+        gaps_out: std.f32.max(0.0, token_number(t, "controls.gaps-out", h.gaps)),
+    }
+}
+
+priv const THEME_FAMILY: str = "JetBrainsMono Nerd Font"
+
+@derive(Eq)
+pub struct FontSpec {
+    pub family: str = THEME_FAMILY,
+    pub regular: Vec<str> = [],
+    pub bold: Vec<str> = [],
+}
+
+@derive(Eq)
+pub struct Theme {
+    pub palette: Palette,
+    pub bar: BarTheme,
+    pub popups: PanelTheme,
+    pub notifications: PanelTheme,
+    pub launcher: PanelTheme,
+    pub menu: PanelTheme,
+    pub tooltip: PanelTheme,
+    pub lock: LockTheme,
+    pub polkit: LockTheme,
+    pub picker_text: u32,
+    pub picker_selected: Swatch,
+    pub picker_unselected: Swatch,
+    pub controls: ControlChrome,
+    pub font: TypeScale,
+    pub spacing: Spacing,
+    pub font_spec: FontSpec = FontSpec {},
+    pub bar_background_mode: BarBackgroundMode = .Opaque,
+    pub dir: str = "",
+    priv priority: u64 = std.u64.MAX,
+    pub popup_control_width: f32,
+    priv hypr: HyprDefaults,
+    priv shell_text: str,
+    priv user_text: str,
+}
+
+priv fn theme_derive(p: Palette, shell: str, user: str, h: HyprDefaults = HyprDefaults {}) -> Theme {
+    let t = Tokens { values: Map.new(), palette: p }
+    if !h.border.is_empty() { t.values.insert("hyprland.active-border",move h.border.clone()) }
+    shell_layer(mut t.values,shell)
+    shell_layer(mut t.values,user)
+    let controls = control_tokens(t)
+    let active = token_swatch(t,"hyprland.active-border",swatch(p.accent,1.0))
+    let foreground = token_swatch(t,"hyprland.active-border-foreground",swatch(p.foreground,1.0))
+    let font = type_scale(t)
+    let base = PanelTheme {
+        background: swatch(p.background, 1.0), text: p.foreground, border: swatch(p.accent, 1.0),
+        border_width: 2.0, countdown: p.accent, scrim: swatch(p.background, 0.5),
+        selected_bg: swatch(p.foreground, 0.08), selected_text: p.accent, selected_border: swatch(p.foreground, 0.25),
+    }
+    let tooltip = base
+    tooltip.background.alpha = 0.97
+    tooltip.border = foreground
+    let menu = base
+    menu.border = foreground
+    menu.selected_border.rgb = foreground.rgb
+    let launcher = menu
+    launcher.background.alpha = 0.95
+    base.border = active
+    base.border_width = std.f32.max(0.0,token_number(t,"hyprland.active-border-width",h.width))
+    Theme {
+        palette: p, font, spacing: spacing_tokens(t, font, h), hypr: h.clone(),
+        popup_control_width: std.f32.max(0.0,token_number(t,"popups.border-width",controls.border_width)),
+        shell_text: shell.clone(), user_text: user.clone(),
+        bar: BarTheme {
+            background: token_swatch(t, "bar.background", swatch(p.background, 1.0)),
+            text: token_text(t, "bar.text", p.foreground),
+            active: token_text(t, "bar.active", p.red),
+            size_horizontal: token_pixels(t, "bar.size-horizontal", 34.0).to_u32(),
+            size_vertical: token_pixels(t, "bar.size-vertical", 28.0).to_u32(),
+            scale_with_font: token_flag(t, "bar.scale-with-font", true),
+        },
+        popups: panel_tokens(t, "popups", base),
+        notifications: panel_tokens(t, "notifications", base),
+        menu: panel_tokens(t, "menu", menu),
+        launcher: panel_tokens(t, "launcher", panel_tokens(t, "menu", launcher)),
+        tooltip: panel_tokens(t, "tooltip", tooltip),
+        lock: lock_tokens(t, "lock", true),
+        polkit: lock_tokens(t, "polkit", false),
+        picker_text: token_text(t, "image-picker.text", p.foreground),
+        picker_selected: token_swatch(t, "image-picker.selected-border", swatch(p.accent, 1.0)),
+        picker_unselected: token_swatch(t, "image-picker.unselected-border", swatch(p.foreground, 0.28)),
+        controls,
+    }
+}
+
+pub fn theme_default() -> Theme { theme_derive(tokyo_night(), "", "") }
+
+priv fn theme_replace(mut t: Theme, move next: Theme) {
+    next.bar_background_mode = t.bar_background_mode
+    next.font_spec = std.mem.replace(mut t.font_spec, move FontSpec {})
+    next.priority = t.priority
+    next.dir = std.mem.take(mut t.dir)
+    t = move next
+}
+
+pub fn theme_apply_toml(mut t: Theme, colors_toml: str, shell_toml: str, is_light_file: bool, user_shell_toml: str) {
+    let palette = palette_parse(colors_toml, is_light_file) ?? t.palette
+    let next = theme_derive(palette, shell_toml, user_shell_toml, t.hypr)
+    theme_replace(mut t, move next)
+}
+
+pub fn theme_reload_user_shell(mut t: Theme, user_shell_toml: str) {
+    let next = theme_derive(t.palette, t.shell_text, user_shell_toml, t.hypr)
+    theme_replace(mut t, move next)
+}
+
+pub fn theme_spacing_radius(t: Theme, cap: f32 = 0.0) -> f32 {
+    let radius = std.f32.max(0.0,t.spacing.corner_radius)
+    if cap > 0.0 { std.f32.min(radius,cap) } else { radius }
+}
+
+pub fn theme_spacing_pad(t: Theme, px: f32) -> f32 {
+    px * std.num.clamp(t.spacing.effective_scale, 0.5, 1.25)
+}
+
+pub fn theme_bar_height(t: Theme) -> u32 {
+    let scale: f32 = if t.bar.scale_with_font { t.font.factor() } else { 1.0 }
+    std.num.clamp(std.f32.round(t.bar.size_horizontal.to_f32() * scale), 32.0, 52.0).to_u32()
+}
+
+// Even arbitrary user swatches may contribute only luminance to this surface.
+priv fn bar_gray(rgb: u32) -> u32 {
+    let luma = (54 * ((rgb >> 16) & 255) + 183 * ((rgb >> 8) & 255) + 19 * (rgb & 255) + 128) >> 8
+    luma * 0x010101
+}
+
+pub fn theme_bar_rgb(t: Theme) -> u32 { bar_gray(swatch_over(t.bar.background, t.palette.background)) }
+
+pub fn theme_bar_clear_rgba(t: Theme) -> (u32, f32) {
+    let bg = t.bar.background
+    match t.bar_background_mode {
+        // Opaque EGL windows have no destination alpha. Resolve the swatch
+        // against the same palette ground used to choose the foreground.
+        .Opaque => (theme_bar_rgb(t), 1.0),
+        .Glassy => (bar_gray(bg.rgb), std.f32.min(bg.alpha, 0.72)),
+        .Transparent => (0, 0.0),
+    }
+}
+
+pub fn theme_bar_transparent(t: Theme) -> bool {
+    t.bar_background_mode != .Opaque
+}
+
+pub fn theme_bar_backing(t: Theme) -> Option<Swatch> {
+    if t.bar_background_mode == .Transparent { .Some(swatch(theme_bar_rgb(t), 0.72)) } else { .None }
+}
+
+pub fn theme_ink_on(t: Theme, bg: u32) -> u32 {
+    let p = t.palette
+    let best = if p.mode == .Light { contrast_ink(bg, p.foreground, p.background) }
+        else { contrast_ink(bg, p.dark_background, p.bright_foreground) }
+    if theme_contrast(bg, best) >= 4.5 { best } else { contrast_ink(bg, 0, 0xffffff) }
+}
+
+pub fn theme_on_accent(t: Theme) -> u32 { theme_ink_on(t, t.palette.accent) }
+
+pub fn theme_text_on(t: Theme, preferred: u32, bg: u32) -> u32 {
+    if theme_contrast(preferred, bg) >= 4.5 { preferred } else { theme_ink_on(t, bg) }
+}
+
+pub fn theme_hue_on(t: Theme, hue: u32, bg: u32) -> u32 {
+    if theme_contrast(hue, bg) >= 4.5 { return hue }
+    let best = theme_ink_on(t, bg)
+    let end: u32 = if theme_luminance(best) > theme_luminance(bg) { 0xffffff } else { 0 }
+    for i in 1..=8 {
+        let color = mix_rgb(hue, end, i.to_f32() / 8.0)
+        if theme_contrast(color, bg) >= 4.5 { return color }
+    }
+    best
+}
+
+pub fn theme_card_rgb(t: Theme) -> u32 {
+    let p = t.palette
+    if p.card is .Some(rgb) { return rgb }
+    if p.lighter_background == p.background { mix_rgb(p.background, p.foreground, 0.06) } else { p.lighter_background }
+}
+
+pub fn theme_elevated_rgb(t: Theme) -> u32 {
+    let p = t.palette
+    if p.elevated is .Some(rgb) { return rgb }
+    let card = theme_card_rgb(t)
+    if p.selection != p.background && p.selection != card && theme_contrast(p.selection, p.foreground) >= 4.5 {
+        p.selection
+    } else {
+        mix_rgb(card, p.foreground, 0.08)
+    }
+}
+
+pub fn theme_border_rgb(t: Theme) -> u32 {
+    let p = t.palette
+    if p.border is .Some(rgb) { return rgb }
+    if p.mode == .Light { return mix_rgb(p.background, p.foreground, 0.18) }
+    let ratio = theme_contrast(p.muted, p.background)
+    if ratio >= 1.3 && ratio <= 4.5 { p.muted } else { mix_rgb(p.background, p.foreground, 0.25) }
+}
+
+pub fn theme_subtext_rgb(t: Theme) -> u32 {
+    let p = t.palette
+    let card = theme_card_rgb(t)
+    for i in 0..5 {
+        let c = mix_rgb(p.dark_foreground, p.foreground, i.to_f32() / 5.0)
+        if theme_contrast(c, p.background) >= 4.5 && theme_contrast(c, card) >= 4.5 { return c }
+    }
+    p.foreground
+}
+
+pub fn theme_subtext_on(t: Theme, preferred: u32, bg: u32) -> u32 {
+    let color = theme_subtext_rgb(t)
+    if theme_contrast(color, bg) >= 4.5 { color } else { theme_hue_on(t, mix_rgb(preferred, bg, 0.25), bg) }
+}
+
+pub fn theme_field_rgb(t: Theme) -> u32 {
+    if t.palette.mode == .Light { t.palette.background } else { t.palette.dark_background }
+}
+
+pub fn theme_osk_background(t: Theme) -> u32 { theme_field_rgb(t) }
+
+pub fn theme_shadow_alpha(t: Theme) -> f32 {
+    if t.palette.mode == .Light { 0.18 } else { 0.48 }
+}
+
+pub fn theme_lock_gradient(t: Theme) -> (u32, u32) {
+    let p = t.palette
+    let top = if p.mode == .Light { mix_rgb(p.background, p.foreground, 0.06) } else { p.darker_background }
+    (top, p.background)
+}
+
+priv fn theme_hex_string(rgb: u32) -> str {
+    let digits = "0123456789abcdef"
+    let result = "#"
+    for i in 0..6 {
+        let d = ((rgb >> (20 - i.to_u32() * 4)) & 15).to_u64()
+        result.push(digits[d..d + 1])
+    }
+    move result
+}
+
+pub fn theme_status_json(t: Theme) -> str {
+    let mode = if t.palette.mode == .Light { "light" } else { "dark" }
+    let bg = theme_hex_string(t.palette.background)
+    let fg = theme_hex_string(t.palette.foreground)
+    let accent = theme_hex_string(t.palette.accent)
+    let family = std.json.encode(t.font_spec.family)
+    let bar = bar_bg_as_str(t.bar_background_mode)
+    "{\"mode\":\"$mode\",\"background\":\"$bg\",\"foreground\":\"$fg\",\"accent\":\"$accent\",\"font\":$family,\"base_size\":${t.font.base_size.to_u32()},\"bar_height\":${theme_bar_height(t)},\"bar_background\":\"$bar\"}"
+}
+
+// Only the non-nesting fontconfig elements that select a family are needed.
+priv fn font_xml_clean(xml: str) -> str {
+    let clean = ""
+    let pos: u64 = 0
+    while (try xml.find_from("<!--", pos)) is .Ok(i) {
+        clean.push(xml[pos..i])
+        let end = xml.find_from("-->", i + 4) ?? return move clean
+        pos = end + 3
+    }
+    clean.push(xml[pos..])
+    move clean
+}
+
+priv fn font_elements(xml: str, tag: str) -> Vec<(str, str)> {
+    let found: Vec<(str, str)> = []
+    let open = "<$tag"
+    let close = "</$tag>"
+    let pos: u64 = 0
+    while (try xml.find_from(open, pos)) is .Ok(i) {
+        pos = i + open.len()
+        if pos == xml.len() { break }
+        if xml.byte(pos) != '>' && !theme_space(xml.byte(pos)) { continue }
+        let end = xml.find_from(">", pos) ?? break
+        let attrs = xml[pos..end].trim()
+        pos = end + 1
+        if attrs.ends_with("/") { continue }
+        let finish = xml.find_from(close, pos) ?? break
+        found.push(move (attrs.clone(), xml[pos..finish].clone()))
+        pos = finish + close.len()
+    }
+    move found
+}
+
+priv fn font_attribute(attributes: str, key: str) -> str {
+    let attrs = " $attributes"
+    let start = attrs.find(" $key=") ?? return ""
+    let pos = start + key.len() + 2
+    if pos >= attrs.len() || (attrs.byte(pos) != 34 && attrs.byte(pos) != 39) { return "" }
+    let end = attrs.find_from(attrs[pos..pos + 1], pos + 1) ?? return ""
+    attrs[pos + 1..end].clone()
+}
+
+priv fn font_xml_text(body: str, tag: str) -> str {
+    let elements = font_elements(body, tag)
+    if elements.is_empty() { return "" }
+    elements[0].1.trim().replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
+}
+
+pub fn theme_font_family(xml: str, menu_font: str) -> str {
+    let menu = menu_font.trim()
+    if !menu.is_empty() { return move menu }
+    let name = theme_preferred_font(xml)
+    if name.is_empty() { THEME_FAMILY } else { move name }
+}
+
+priv fn theme_preferred_font(xml: str) -> str {
+    let clean = font_xml_clean(xml)
+    for rule in font_elements(clean, "match") {
+        let tests = font_elements(rule.1, "test")
+        let applies = !tests.is_empty()
+        for cond in tests {
+            if font_attribute(cond.0, "name") != "family" || font_xml_text(cond.1, "string") != "monospace" {
+                applies = false
+                break
+            }
+        }
+        if !applies { continue }
+        for edit in font_elements(rule.1, "edit") {
+            if font_attribute(edit.0, "name") != "family" || font_attribute(edit.0, "mode").starts_with("append") { continue }
+            let name = font_xml_text(edit.1, "string")
+            if !name.is_empty() { return move name }
+        }
+    }
+    for entry in font_elements(clean, "alias") {
+        let end = entry.1.find("<prefer") ?? continue
+        if font_xml_text(entry.1[..end], "family") != "monospace" { continue }
+        for prefer in font_elements(entry.1, "prefer") {
+            let name = font_xml_text(prefer.1, "family")
+            if !name.is_empty() { return move name }
+        }
+    }
+    ""
+}
+
+priv fn theme_font_paths(family: str, bold: bool, source: FontSource) -> Vec<str> needs { std.sys.Env, std.sys.Fs, GlSys } {
+    let paths: Vec<str> = []
+    if source == .System {
+        let buf = Vec.filled<u8>(4096, 0)
+        let n = GlSys.fc_match_font(std.bytes.of_str(family), if bold { 1 } else { 0 }, mut buf.slice_mut(0, 4096))
+        if n > 0 && n <= 4096 {
+            let path = std.text.from_utf8_slice(buf.view_of()[..n.to_u64()]) ?? ""
+            if !path.is_empty() { paths.push(move path) }
+        }
+    }
+    let dirs: Vec<str> = []
+    let home = shell_env("HOME")
+    if !home.is_empty() { dirs.push("$home/.local/share/fonts") }
+    if source == .System {
+        dirs.push("/usr/local/share/fonts")
+        dirs.push("/usr/share/fonts/TTF")
+        dirs.push("/usr/share/fonts/OTF")
+        dirs.push("/usr/share/fonts")
+    }
+    let style = if bold { "Bold" } else { "Regular" }
+    let names: Vec<str> = [family.replace(" ", ""), "JetBrainsMonoNerdFont", "JetBrainsMono"]
+    let extensions: Vec<str> = ["ttf", "otf"]
+    for name in names {
+        if name.contains("/") || name.contains("\0") { continue }
+        for dir in dirs {
+            for ext in extensions {
+                let path = "$dir/$name-$style.$ext"
+                if !paths.contains(path) && (std.sys.Fs.exists(path) ?? false) { paths.push(move path) }
+            }
+        }
+    }
+    move paths
+}
+
+priv fn theme_config_dirs(xdg_first: bool) -> Vec<str> needs { std.sys.Env } {
+    let dirs: Vec<str> = []
+    let home = shell_env("HOME")
+    let xdg = shell_env("XDG_CONFIG_HOME")
+    if xdg_first && !xdg.is_empty() { dirs.push(xdg.clone()) }
+    if !home.is_empty() && !dirs.contains("$home/.config") { dirs.push("$home/.config") }
+    if !xdg_first && !xdg.is_empty() && !dirs.contains(xdg) { dirs.push(move xdg) }
+    if !dirs.contains("/home/tablet/.config") { dirs.push("/home/tablet/.config") }
+    move dirs
+}
+
+pub fn theme_resolve_fonts() -> FontSpec needs { std.sys.Env, std.sys.Fs, GlSys } {
+    theme_resolve_fonts_from(.System)
+}
+
+priv fn theme_resolve_fonts_from(source: FontSource) -> FontSpec needs { std.sys.Env, std.sys.Fs, GlSys } {
+    let menu = shell_env("OMARCHY_MENU_FONT")
+    let family = menu.trim()
+    if family.is_empty() {
+        for dir in theme_config_dirs(true) {
+            let xml = std.sys.Fs.read_text("$dir/fontconfig/fonts.conf") ?? continue
+            family = theme_preferred_font(xml)
+            if !family.is_empty() { break }
+        }
+        if family.is_empty() { family = THEME_FAMILY }
+    }
+    let regular = theme_font_paths(family, false, source)
+    let bold = theme_font_paths(family, true, source)
+    FontSpec { family: move family, regular: move regular, bold: move bold }
+}
+
+priv fn theme_user_file() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let greeter = shell_env("OMARCHY_GREETER_THEME_DIR")
+    if !greeter.is_empty() {
+        let file: Option<str> = try std.sys.Fs.read_text("$greeter/user-shell.toml")
+        if file is .Some(raw) { return .Some(move raw) }
+    }
+    for dir in theme_config_dirs(false) {
+        let file: Option<str> = try std.sys.Fs.read_text("$dir/omarchy/shell.toml")
+        if file is .Some(raw) { return .Some(move raw) }
+    }
+    .None
+}
+
+pub fn theme_read_user_shell() -> str needs { std.sys.Env, std.sys.Fs } {
+    theme_user_file() ?? ""
+}
+
+priv fn theme_dirs() -> Vec<str> needs { std.sys.Env } {
+    let home = shell_env("HOME")
+    let xdg = shell_env("XDG_STATE_HOME")
+    let dirs: Vec<str> = [shell_env("OMARCHY_GREETER_THEME_DIR")]
+    if !xdg.is_empty() { dirs.push("$xdg/omarchy/current/theme") }
+    if !home.is_empty() {
+        dirs.push("$home/.local/state/omarchy/current/theme")
+        dirs.push("$home/.config/omarchy/current/theme")
+    }
+    dirs.push("/usr/share/omarchy/themes/tokyo-night")
+    move dirs
+}
+
+priv fn theme_light_marker(dir: str) -> bool needs { std.sys.Fs } {
+    !dir.is_empty() && (std.sys.Fs.exists("$dir/light.mode") ?? false)
+}
+
+priv fn theme_hypr_dir(dir: str) -> HyprDefaults needs { std.sys.Fs } {
+    if dir.is_empty() { return HyprDefaults {} }
+    hypr_defaults(std.sys.Fs.read_text("$dir/hyprland.conf") ?? "")
+}
+
+priv fn theme_read_dir(dir: str, colors: str, user: str) -> Theme needs { std.sys.Fs } {
+    let shell = std.sys.Fs.read_text("$dir/shell.toml") ?? ""
+    let p = palette_parse(colors, theme_light_marker(dir)) ?? tokyo_night()
+    let t = theme_derive(p, shell, user, theme_hypr_dir(dir))
+    t.dir = dir.clone()
+    move t
+}
+
+pub fn theme_load_from_dir(dir: str, user_shell_text: str) -> Theme needs { std.sys.Fs } {
+    let colors = std.sys.Fs.read_text("$dir/colors.toml") ?? ""
+    theme_read_dir(dir, colors, user_shell_text)
+}
+
+// Keep the previous palette during the gap in an atomic theme switch.
+priv fn theme_reload_dirs(mut t: Theme, dirs: Vec<str>, user: str) needs { std.sys.Fs } {
+    for i in 0..dirs.len() {
+        if i > t.priority { break }
+        let dir = dirs[i].clone()
+        if dir.is_empty() { continue }
+        let colors = std.sys.Fs.read_text("$dir/colors.toml") ?? continue
+        if colors.trim().is_empty() { continue }
+        let next = theme_read_dir(dir, colors, user)
+        next.priority = i
+        next.bar_background_mode = t.bar_background_mode
+        next.font_spec = std.mem.replace(mut t.font_spec, move FontSpec {})
+        t = move next
+        return
+    }
+    theme_reload_user_shell(mut t, user)
+}
+
+pub fn theme_reload_disk(mut t: Theme) needs { std.sys.Env, std.sys.Fs } {
+    theme_reload_dirs(mut t, theme_dirs(), theme_read_user_shell())
+}
+
+pub fn theme_load_from_disk() -> Theme needs { std.sys.Env, std.sys.Fs, GlSys } {
+    theme_load_from(.System)
+}
+
+priv fn theme_load_from(source: FontSource) -> Theme needs { std.sys.Env, std.sys.Fs, GlSys } {
+    let t = theme_default()
+    theme_reload_disk(mut t)
+    t.font_spec = theme_resolve_fonts_from(source)
+    move t
+}
+
+pub fn theme_apply_payload(mut t: Theme, colors_b64: str, shell_b64: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let colors = decode_base64(colors_b64)
+    let shell = decode_base64(shell_b64)
+    if colors.is_none() && shell.is_none() { return false }
+    let active = t.dir.clone()
+    for dir in theme_dirs() {
+        if dir.is_empty() || !(std.sys.Fs.exists("$dir/colors.toml") ?? false) { continue }
+        active = dir.clone()
+        break
+    }
+    let user = theme_user_file() ?? t.user_text.clone()
+    let palette = palette_parse(colors ?? "",theme_light_marker(active)) ?? t.palette
+    let next = theme_derive(palette,shell ?? "",user,theme_hypr_dir(active))
+    theme_replace(mut t,move next)
+    t.dir = move active
+    true
+}

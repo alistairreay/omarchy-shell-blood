@@ -1,0 +1,146 @@
+namespace omarchy_shell
+
+@derive(Copy, Eq)
+pub enum WindowMode { TabletMaximized, MaximizedTitlebars, Floating }
+
+pub fn window_mode_name(mode: WindowMode) -> str {
+    match mode {
+        .TabletMaximized => "tablet-maximized",
+        .MaximizedTitlebars => "maximized-titlebars",
+        .Floating => "floating",
+    }
+}
+
+pub fn window_mode_label(mode: WindowMode) -> str {
+    match mode {
+        .TabletMaximized => "Tablet Maximized",
+        .MaximizedTitlebars => "Maximized + Titlebars",
+        .Floating => "Floating Desktop",
+    }
+}
+
+priv fn window_mode_parse(name: str) -> Option<WindowMode> {
+    match name {
+        "tablet-maximized" => .Some(.TabletMaximized),
+        "maximized-titlebars" => .Some(.MaximizedTitlebars),
+        "floating" => .Some(.Floating),
+        _ => .None,
+    }
+}
+
+priv fn window_toggles_dir() -> str needs { std.sys.Env } {
+    let root = shell_env("XDG_STATE_HOME")
+    if root.is_empty() { root = "${shell_env("HOME")}/.local/state" }
+    "$root/omarchy/toggles"
+}
+
+priv fn window_flag(dir: str, name: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists("$dir/$name") ?? false
+}
+
+pub fn window_mode_read(toggles_dir: str) -> WindowMode needs { std.sys.Fs } {
+    if window_flag(toggles_dir, "maximize-windows-off") { .Floating }
+    else if window_flag(toggles_dir, "window-titlebars-on") { .MaximizedTitlebars }
+    else { .TabletMaximized }
+}
+
+priv fn window_toggle(dir: str, name: str, script: str, scripts: bool) needs { std.sys.Fs, OsSys } {
+    let path = "$dir/$name"
+    let before = window_flag(dir, name)
+    if scripts {
+        // The timed launcher returns status 127 for exec failure. Do not
+        // overwrite an installed script's decisions on error or timeout.
+        let argv = pack_argv([script.clone()]) ?? return
+        let output = Vec.filled<u8>(1024,0)
+        let code = -1i32
+        let _ = OsSys.run_cmd_capture_any(argv,1,2,mut output.slice_mut(0,1024),mut code)
+        if code != 127 || before != window_flag(dir,name) { return }
+    }
+    if before { let _ = OsSys.unlink(std.bytes.of_str(path)) }
+    else {
+        std.sys.Fs.make_dir_all(dir) ?? return
+        let _ = atomic_write_file(path, [])
+    }
+}
+
+pub fn window_mode_toggle_maximize(dir: str, scripts: bool = true) -> WindowMode needs { std.sys.Fs, OsSys } {
+    window_toggle(dir, "maximize-windows-off", "omarchy-toggle-maximize-windows", scripts)
+    window_mode_read(dir)
+}
+
+pub fn window_mode_toggle_titlebars(dir: str, scripts: bool = true) -> WindowMode needs { std.sys.Fs, OsSys } {
+    window_toggle(dir, "window-titlebars-on", "omarchy-toggle-window-titlebars", scripts)
+    window_mode_read(dir)
+}
+
+priv fn window_mode_set_in(mode: WindowMode, dir: str, scripts: bool) -> WindowMode needs { std.sys.Fs, OsSys } {
+    if window_flag(dir, "maximize-windows-off") != (mode == .Floating) {
+        let _ = window_mode_toggle_maximize(dir, scripts)
+    }
+    if mode != .Floating && window_flag(dir, "window-titlebars-on") != (mode == .MaximizedTitlebars) {
+        let _ = window_mode_toggle_titlebars(dir, scripts)
+    }
+    window_mode_read(dir)
+}
+
+pub fn window_mode_set(mode: WindowMode) -> WindowMode needs { std.sys.Env, std.sys.Fs, OsSys } {
+    window_mode_set_in(mode, window_toggles_dir(), true)
+}
+
+@derive(Copy, Eq)
+pub enum HomeEffect { None, LabwcHome, LabwcOverview, GoHome }
+
+@derive(Copy)
+pub struct HomePressState {
+    pub last_press_ms: u64 = 0,
+    pub pending_home_at: Option<u64> = .None,
+    pub dismissed_center: bool = false,
+}
+
+// Compare the button daemon's timestamps, but schedule on the shell's monotonic clock.
+pub fn home_press(mut state: HomePressState, now: u64, timestamp_ms: u64, locked: bool,
+    dismissed: bool, overview: bool) -> HomeEffect {
+    if locked { return .None }
+    let stamp = if timestamp_ms == 0 { now } else { timestamp_ms }
+    state.dismissed_center = dismissed
+    if overview {
+        state.pending_home_at = .None
+        return .LabwcHome
+    }
+    if state.pending_home_at.is_some() && stamp >= state.last_press_ms && stamp - state.last_press_ms < 300 {
+        state.pending_home_at = .None
+        return .LabwcOverview
+    }
+    state.last_press_ms = stamp
+    state.pending_home_at = .Some(now + 300)
+    .None
+}
+
+pub fn home_expire(mut state: HomePressState, now: u64, locked: bool) -> HomeEffect {
+    if state.pending_home_at is .Some(at) && now >= at {
+        state.pending_home_at = .None
+        if !locked && !state.dismissed_center { return .GoHome }
+    }
+    .None
+}
+
+@derive(Copy)
+pub struct OverviewState {
+    pub overview_open: bool = false,
+    pub empty_deadline: Option<u64> = .None,
+}
+
+pub fn overview_changed(mut state: OverviewState, opened: bool, count: u64, now: u64) {
+    state.overview_open = opened
+    state.empty_deadline = if opened && count == 0 { .Some(now + 2000) } else { .None }
+}
+
+pub fn overview_update(mut state: OverviewState, count: u64, closed: bool, now: u64) -> HomeEffect {
+    if count != 0 { state.empty_deadline = .None }
+    if !state.overview_open || count != 0 { return .None }
+    if closed || (state.empty_deadline is .Some(at) && now >= at) {
+        state.empty_deadline = .None
+        return .LabwcHome
+    }
+    .None
+}

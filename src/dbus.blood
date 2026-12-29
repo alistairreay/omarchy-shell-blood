@@ -1,0 +1,119 @@
+namespace omarchy_shell
+
+pub const DBUS_EVENT_SIZE: u64 = 4236
+pub const DBUS_HW_BLUETOOTH: u32 = 1
+pub const DBUS_HW_NETWORK: u32 = 2
+pub const DBUS_HW_POWER: u32 = 4
+pub const DBUS_HW_POWER_FAST: u32 = 8
+pub const DBUS_HW_POWER_ONLINE: u32 = 16
+pub const DBUS_HW_POWER_OFFLINE: u32 = 32
+pub const DBUS_HW_POWER_PROFILE: u32 = 64
+pub const DBUS_MEDIA_CMD_PLAY_PAUSE: u32 = 1
+pub const DBUS_MEDIA_CMD_NEXT: u32 = 2
+pub const DBUS_MEDIA_CMD_PREV: u32 = 3
+pub const DBUS_MEDIA_CMD_PLAY: u32 = 4
+pub const DBUS_MEDIA_CMD_PAUSE: u32 = 5
+pub const DBUS_NOTIF_CLOSED_EXPIRED: u32 = 1
+pub const DBUS_NOTIF_CLOSED_DISMISSED: u32 = 2
+pub const DBUS_NOTIF_CLOSED_API: u32 = 3
+pub const DBUS_NOTIF_CLOSED_UNDEFINED: u32 = 4
+
+@derive(Copy, Eq)
+pub enum MediaStatus { None, Stopped, Paused, Playing }
+
+@derive(Eq)
+pub struct MediaState {
+    pub status: MediaStatus = .None,
+    pub player: str = "",
+    pub title: str = "",
+    pub artist: str = "",
+    pub album: str = "",
+}
+
+pub struct DbusMedia { pub state: MediaState }
+
+pub struct DbusNotifAction {
+    pub key: str,
+    pub label: str,
+}
+
+pub struct DbusNotif {
+    pub id: u32 = 0,
+    pub replaces_id: u32 = 0,
+    pub expire_timeout: i32 = -1,
+    pub urgency: u8 = 1,
+    pub transient: bool = false,
+    pub resident: bool = false,
+    pub app_name: str = "",
+    pub app_icon: str = "",
+    pub desktop_entry: str = "",
+    pub summary: str = "",
+    pub body: str = "",
+    pub actions: Vec<DbusNotifAction> = [],
+}
+
+pub enum DbusEvent {
+    Notify { note: DbusNotif },
+    Close { id: u32 },
+    HwChanged { mask: u32 },
+    MediaChanged { media: DbusMedia },
+}
+
+// Both supported targets are little endian. Never cast the unaligned byte slice.
+priv fn bus_word(b: [u8], i: u64) -> u32 {
+    b[i].to_u32() | (b[i+1].to_u32() << 8) | (b[i+2].to_u32() << 16) | (b[i+3].to_u32() << 24)
+}
+
+priv fn bus_text(b: [u8], start: u64, length_at: u64, cap: u64) -> str {
+    let n = std.num.min(cap, bus_word(b,length_at).to_u64())
+    std.text.from_utf8_lossy(b[start..start+n])
+}
+
+pub fn dbus_decode(b: [u8]) -> Option<DbusEvent> {
+    if b.len() != DBUS_EVENT_SIZE { return .None }
+    match bus_word(b,0) {
+        1 => {
+            let flags = bus_word(b,20)
+            let timeout = bus_word(b,12)
+            let actions: Vec<DbusNotifAction> = []
+            for i in 0..std.num.min(8u64,bus_word(b,24).to_u64()) {
+                actions.push(move DbusNotifAction {
+                    key: bus_text(b,1724+i*64,2236+i*4,64),
+                    label: bus_text(b,2268+i*128,3292+i*4,128),
+                })
+            }
+            .Some(.Notify(move DbusNotif {
+                id: bus_word(b,4), replaces_id: bus_word(b,8),
+                expire_timeout: if timeout > 2147483647 { -1 - (4294967295u32-timeout).to_i32() } else { timeout.to_i32() },
+                urgency: std.num.min(2u32,bus_word(b,16)).to_u8(),
+                transient: (flags & 1) != 0, resident: (flags & 2) != 0,
+                app_name: bus_text(b,40,168,128), app_icon: bus_text(b,172,300,128),
+                desktop_entry: bus_text(b,304,432,128), summary: bus_text(b,436,692,256),
+                body: bus_text(b,696,1720,1024), actions: move actions,
+            }))
+        },
+        2 => .Some(.Close(bus_word(b,4))),
+        3 => .Some(.HwChanged(bus_word(b,28))),
+        4 => .Some(.MediaChanged(move DbusMedia { state: move MediaState {
+            status: match bus_word(b,32) { 1 => .Stopped, 2 => .Paused, 3 => .Playing, _ => .None },
+            player: bus_text(b,3324,3452,128), title: bus_text(b,3456,3712,256),
+            artist: bus_text(b,3716,3972,256), album: bus_text(b,3976,4232,256),
+        } })),
+        _ => .None,
+    }
+}
+
+pub fn dbus_start() -> bool needs { DbusSys } { DbusSys.start() == 0 }
+pub fn dbus_start_async() -> bool needs { DbusSys } { DbusSys.start_async() == 0 }
+pub fn dbus_stop() needs { DbusSys } { DbusSys.stop() }
+pub fn dbus_fd() -> i32 needs { DbusSys } { DbusSys.fd() }
+pub fn dbus_drain_and_poll() -> Vec<DbusEvent> needs { DbusSys } {
+    let events: Vec<DbusEvent> = []
+    if dbus_fd() < 0 { return move events }
+    DbusSys.drain_fd()
+    let b = Vec.filled<u8>(DBUS_EVENT_SIZE,0)
+    while DbusSys.poll_event_bytes(mut b.slice_mut(0,DBUS_EVENT_SIZE)) == 1 {
+        if dbus_decode(b.view_of()) is .Some(event) { events.push(move event) }
+    }
+    move events
+}

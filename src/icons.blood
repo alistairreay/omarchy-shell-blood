@@ -1,0 +1,156 @@
+namespace omarchy_shell
+
+priv const ICON_PX: u32 = 112
+priv const ICON_BYTES: u64 = 50176
+priv const ICON_CAPACITY: u64 = 81
+
+@derive(Copy)
+pub struct IconSlot {
+    pub x: u32, pub y: u32, pub w: u32, pub h: u32,
+    pub u0: f32, pub v0: f32, pub u1: f32, pub v1: f32,
+}
+
+priv struct IconRecord {
+    priv slot: IconSlot,
+    priv pixels: Vec<u8>,
+}
+
+pub struct IconCache {
+    pub generation: u64 = 1,
+    pub revision: u64 = 0,
+    priv atlas: RgbaAtlas = rgba_atlas_new(1024, 1024),
+    priv slots: Map<str, IconSlot> = Map.new<str, IconSlot>(),
+    priv records: Vec<IconRecord> = [],
+    priv page: u64 = 0,
+    priv queued: bool = false,
+}
+
+priv fn icon_key(app: AppEntry) -> str { "${app.id}|${app.icon}" }
+
+// A pin-only reorder changes indices but leaves all the texture coordinates valid.
+priv fn icon_catalog_changed(before: Catalog, after: Catalog) -> bool {
+    if before.apps.len() != after.apps.len() || after.apps.len() > ICON_CAPACITY { return true }
+    let keys = std.Set.new<str>()
+    for app in before.apps { let _ = keys.insert(icon_key(app)) }
+    after.apps.any { app => !keys.contains(icon_key(app)) }
+}
+
+priv fn icon_invalidate(mut cache: IconCache) {
+    cache = IconCache { generation: cache.generation + 1 }
+}
+
+priv struct IconJob {
+    priv generation: u64,
+    priv requests: Vec<(str, str)>,
+    priv theme_dir: str = "",
+    priv cache_dir: str = "",
+}
+
+priv struct IconResult {
+    priv generation: u64,
+    priv key: str,
+    priv pixels: Vec<u8>,
+}
+
+priv fn icon_accept(mut cache: IconCache, move result: IconResult) -> bool {
+    if result.generation != cache.generation || result.pixels.len() != ICON_BYTES
+        || cache.slots.contains(result.key) { return false }
+    let (x, y) = rgba_atlas_pack(mut cache.atlas, ICON_PX, ICON_PX) ?? return false
+    // Sample texel centres so linear filtering never reaches the uninitialised gutter.
+    let slot = IconSlot { x, y, w: ICON_PX, h: ICON_PX,
+        u0: (x.to_f32()+0.5)/1024.0, v0: (y.to_f32()+0.5)/1024.0,
+        u1: ((x+ICON_PX).to_f32()-0.5)/1024.0, v1: ((y+ICON_PX).to_f32()-0.5)/1024.0 }
+    let IconResult { key, pixels, .. } = move result
+    cache.slots.insert(move key, slot)
+    cache.records.push(move IconRecord { slot, pixels: move pixels })
+    cache.revision += 1
+    true
+}
+
+priv fn icon_wake_due(i: u64, count: u64, loaded: u64, pending: u64) -> bool {
+    pending > 0 && (i <= 24 || i >= count || loaded >= ICON_CAPACITY || pending >= 4)
+}
+
+priv fn icon_run(ep: IconEndpoints) needs { IconSys, OsSys } {
+    loop {
+        let job = ep.jobs.recv() ?? break
+        let i = 0u64
+        let loaded = 0u64
+        let pending = 0u64
+        loop {
+            while ep.jobs.try_recv() is .Ok(next) {
+                job = move next
+                i = 0
+                loaded = 0
+                pending = 0
+            }
+            if i >= job.requests.len() || loaded >= ICON_CAPACITY { break }
+            let (id, name) = job.requests[i].clone()
+            i += 1
+            let pixels = Vec.filled<u8>(ICON_BYTES, 0)
+            let info = OmarchyIconInfo {}
+            if IconSys.load_rgba(std.bytes.of_str(name), std.bytes.of_str(id), ICON_PX,
+                std.bytes.of_str(job.theme_dir), std.bytes.of_str(job.cache_dir),
+                mut pixels.slice_mut(0, ICON_BYTES), mut info) == 1 {
+                let result = IconResult { generation: job.generation, key: "$id|$name", pixels: move pixels }
+                if ep.results.try_send(move result).is_err() { return }
+                loaded += 1
+                pending += 1
+            }
+            // A failed final lookup must still wake a partial batch.
+            if icon_wake_due(i, job.requests.len(), loaded, pending) {
+                OsSys.wake_signal()
+                pending = 0
+            }
+        }
+    }
+}
+
+pub linear struct IconWorker {
+    priv jobs: std.sync.Channel<IconJob>,
+    priv results: std.sync.Channel<IconResult>,
+    priv thread: std.sys.Thread<()>,
+}
+
+priv linear struct IconEndpoints {
+    priv jobs: std.sync.Receiver<IconJob>,
+    priv results: std.sync.Sink<IconResult>,
+}
+
+priv fn icon_release(move ep: IconEndpoints) {
+    let IconEndpoints { jobs, results } = move ep
+    std.sync.Receiver.release(move jobs)
+    std.sync.Sink.release(move results)
+}
+
+pub fn icon_worker_start() -> Option<IconWorker> needs { std.sys.Threads, OsSys, IconSys } {
+    let jobs = std.sync.Channel.new<IconJob>(0)
+    let results = std.sync.Channel.new<IconResult>(0)
+    let receiver = jobs.with_receiver { rx => rx.share() }
+    let ep = IconEndpoints { jobs: move receiver, results: results.sink() }
+    let options = std.sys.Thread.Options { name: .Some("icon") }
+    match std.sys.Thread.spawn(move ep, options, { move arg =>
+        let ends = move arg
+        icon_run(ends)
+        icon_release(move ends)
+    }) {
+        .Ok(thread) => .Some(IconWorker { jobs: move jobs, results: move results, thread: move thread }),
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move err
+            let ends = move arg
+            icon_release(move ends)
+            std.sync.Channel.release(move jobs)
+            std.sync.Channel.release(move results)
+            .None
+        },
+    }
+}
+
+pub fn icon_worker_stop(move worker: IconWorker) {
+    let IconWorker { jobs, results, thread } = move worker
+    jobs.close()
+    results.close()
+    std.sys.Thread.join(move thread)
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move results)
+}

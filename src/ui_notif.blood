@@ -1,0 +1,173 @@
+namespace omarchy_shell
+
+pub struct NotifCenter {
+    pub reveal: Spring = spring_start(SPRING_OPEN,1.0,1.0,0.0),
+    pub pulling: bool = false,
+    pub close_by: u64 = 0,
+    pub last: u64 = 0,
+    pub scroll: f32 = 0.0,
+    pub swipe: CardSwipe = CardSwipe {},
+}
+
+@derive(Copy)
+pub struct NotifLayout {
+    pub two: bool,
+    pub today: Rect,
+    pub list: Rect,
+}
+
+pub fn notif_layout(w: f32, h: f32, reveal: f32) -> NotifLayout {
+    let two = w > h && h >= 600.0
+    let margin: f32 = if w < 600.0 { 12.0 } else { 32.0 }
+    let extra: f32 = if two { 320.0 } else { 0.0 }
+    let width = std.f32.min(548.0,w-2.0*margin-extra)
+    let x = (w-width-extra)*0.5
+    let y = margin+(reveal-1.0)*h
+    let head: f32 = if two { 56.0 } else { 112.0 }
+    NotifLayout { two, today: rect(x,y,if two { 300.0 } else { width },if two { 140.0 } else { 52.0 }),
+        list: rect(x+extra,y+head,width,std.f32.max(0.0,h-margin-head-32.0)) }
+}
+
+pub fn notif_pull(from: f32, dy: f32, span: f32) -> f32 {
+    let r = from + dy/std.f32.max(1.0,span)
+    if r > 1.0 { 1.0 + (1.0-1.0/(1.0+(r-1.0)*2.0))*0.08 } else { std.f32.max(0.0,r) }
+}
+
+priv fn center_snap(mut c: NotifCenter, keep: bool, velocity: f32, now: u64) {
+    c.last = now
+    c.close_by = if keep { 0 } else { now+1100 }
+    c.pulling = false
+    c.reveal = spring_start(if keep { SPRING_OPEN } else { SPRING_CLOSE },c.reveal.pos,if keep { 1.0 } else { 0.0 },velocity)
+}
+
+priv fn center_lift(mut c: NotifCenter, vy: f32, span: f32, now: u64) {
+    let keep = vy > 400.0 || (vy > -400.0 && c.reveal.pos > 0.4)
+    center_snap(mut c,keep,vy/std.f32.max(1.0,span),now)
+}
+
+priv fn peek_count(count: u64) -> u64 { std.num.min(2u64,std.num.max(count,1u64)-1) }
+
+priv fn group_height(store: NotifStore, g: NotifGroup) -> f32 {
+    let first = true
+    let height: f32 = 0.0
+    for index in g.indices {
+        let n: view NotifItem = store.items[index]
+        height += (card_height(n)+8.0)*if first { 1.0 } else { g.expand_track.value }
+        first = false
+    }
+    if g.count > 1 { height += 52.0+6.0*peek_count(g.count).to_f32()*(1.0-g.expand_track.value) }
+    height
+}
+
+priv fn notif_max_scroll(store: NotifStore, h: f32) -> f32 {
+    let height: f32 = 0.0
+    for g in store.groups { height += group_height(store,g) }
+    std.f32.max(0.0,height-h)
+}
+
+priv fn draw_group(mut p: Painter, m: Model, g: NotifGroup, r: Rect, pressed: Option<UiAction>, mut hits: Vec<Hit>) needs { GlSys } {
+    let swipe: view CardSwipe = m.notes.center.swipe
+    let a = g.expand_track.value
+    let y = r.y
+    let first = 0u64
+    let base = ground_panel(.Notif,m.theme).base
+    let offset: f32 = 0.0
+    for index in g.indices {
+        let n: view NotifItem = m.notes.items[index]
+        let h = card_height(n)
+        let top = first == 0
+        let x = r.x
+        if top { first = n.id }
+        if !top && a == 0.0 { break }
+        if n.id == swipe.id || (first == swipe.id && !g.expanded) {
+            offset = swipe.x.pos
+            x += offset
+            p.opacity *= swipe_fade(swipe)
+        }
+        if top && a < 1.0 {
+            let depth = peek_count(g.count)
+            while depth > 0 {
+                let d = depth.to_f32()*(1.0-a)
+                painter_rect_rgba(mut p,rect(x+8.0*d,y+6.0*d,r.w-16.0*d,h),ui_rounded(m.theme,r,16.0),base,if depth == 2 { 0.55 } else { 0.8 })
+                depth -= 1
+            }
+        }
+        let step = (h+8.0)*if top { 1.0 } else { a }
+        if y+step > 0.0 && y < p.h {
+            let before = hits.len()
+            if !top && a < 1.0 {
+                painter_push_clip(mut p,rect(x,y,r.w,step))
+                p.opacity *= a
+            }
+            notif_card(mut p,m,n,rect(x,y,r.w,h),pressed,mut hits)
+            if !top && a < 1.0 {
+                painter_pop_clip(mut p)
+                hits.truncate(before)
+            }
+        }
+        y += step
+        p.opacity = 1.0
+    }
+    if g.count > 1 {
+        let label = if g.expanded { "Show less" } else { "${g.count-1} more" }
+        let x = r.x+(r.w-116.0)*0.5 + if g.expanded { 0.0 } else { offset }
+        card_button(mut p,m.theme,mut hits,pressed,rect(x,r.y+r.h-52.0,116.0,44.0),.Expand(first),label,true)
+    }
+}
+
+pub fn notif_scrim_swatch(t: Theme) -> Swatch {
+    let s = lock_scrim_swatch(t)
+    if theme_is_light(t) { s } else { swatch(s.rgb, std.f32.max(0.76, s.alpha)) }
+}
+
+priv fn notif_dim(reveal: f32) -> f32 {
+    let dim = 1.0-std.num.clamp(reveal,0.0,1.0)
+    1.0-dim*dim*std.f32.sqrt(dim)
+}
+
+pub fn ui_notif_draw(mut p: Painter, m: Model, pressed: Option<UiAction>, mut hits: Vec<Hit>) needs { GlSys } {
+    let c: view NotifCenter = m.notes.center
+    let reveal = if p.canonical { 1.0f32 } else { c.reveal.pos }
+    let t: view Theme = m.theme
+    let scrim = notif_scrim_swatch(t)
+    let screen = rect(0.0,0.0,p.w,p.h)
+    if !p.separate_scrim { painter_rect_rgba(mut p,screen,0.0,scrim.rgb,scrim.alpha*notif_dim(reveal)) }
+    ui_hit(mut hits,screen,.Close)
+    let full = if p.separate_scrim && m.home.w > 0.0 { m.home.w } else { p.w }
+    let layout = notif_layout(full,p.h,reveal)
+    layout.today.x -= (full-p.w)*0.5
+    layout.list.x -= (full-p.w)*0.5
+    let list = layout.list
+    if m.osk.visible && m.notes.reply_id != 0 { list.h = std.f32.max(1.0,list.h-OSK_HEIGHT) }
+    let today = layout.today
+    let ink = t.lock.text
+    if layout.two {
+        painter_center(mut p,rect(today.x,today.y,300.0,88.0),m.clock,72.0,ink)
+        painter_center(mut p,rect(today.x,today.y+90.0,300.0,32.0),m.date,18.0,ink)
+    } else {
+        painter_draw_text(mut p,rect(today.x,today.y,128.0,52.0),m.clock,40.0,ink,false,true)
+        ui_caption(mut p,rect(today.x+130.0,today.y,today.w-130.0,52.0),m.date,16.0,ink)
+    }
+    let y = list.y-52.0
+    ui_caption(mut p,rect(list.x,y,list.w-154.0,44.0),"Notifications",22.0,ink)
+    card_button(mut p,t,mut hits,pressed,rect(list.x+list.w-150.0,y,62.0,44.0),.Dnd,"DND",m.dnd)
+    card_button(mut p,t,mut hits,pressed,rect(list.x+list.w-82.0,y,82.0,44.0),.Clear,"Clear all",false)
+    painter_push_clip(mut p,list)
+    let top = list.y-std.f32.min(c.scroll,notif_max_scroll(m.notes,list.h))
+    if m.notes.groups.is_empty() { painter_center(mut p,rect(list.x,top+24.0,list.w,44.0),"No notifications",17.0,ink) }
+    let start = hits.len()
+    for g in m.notes.groups {
+        if top >= list.y+list.h { break }
+        let h = group_height(m.notes,g)
+        if top+h > list.y { draw_group(mut p,m,g,rect(list.x,top,list.w,h),pressed,mut hits) }
+        top += h
+    }
+    painter_pop_clip(mut p)
+    for i in start..hits.len() {
+        let r = hits[i].bounds
+        let y0 = std.f32.max(r.y,list.y)
+        hits[i].bounds = rect(r.x,y0,r.w,std.f32.max(0.0,std.f32.min(r.y+r.h,list.y+list.h)-y0))
+    }
+    hits.retain { hit => hit.bounds.h >= 44.0 && hit.bounds.w >= 44.0 }
+    painter_rect(mut p,rect((p.w-134.0)*0.5,p.h*reveal-16.0,134.0,5.0),ui_rounded(t,screen,2.5),ink)
+}

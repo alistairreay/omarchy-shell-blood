@@ -1,0 +1,90 @@
+namespace omarchy_shell
+
+priv fn power_page_summary(hw: Hardware) -> str {
+    let summary = hardware_battery_summary(hw)
+    if !hw.plugged { return "On battery · $summary" }
+    if hw.status == "Charging" || hw.status == "Full" { return "Plugged in · $summary" }
+    move summary
+}
+
+priv fn profile_name(index: u64) -> str {
+    if index == 1 { "power-saver" } else if index == 2 { "performance" } else { "balanced" }
+}
+
+priv fn page_choice(mut p: Painter, m: Model, mut hits: Vec<Hit>, r: Rect, action: UiAction, label: str, selected: bool) needs { GlSys } {
+    let t: view Theme = m.theme
+    if selected { ui_primary(mut p,t,r,label) }
+    else { ui_pill(mut p,t,r,label,theme_card_rgb(t),t.palette.foreground,false) }
+    ui_hit(mut hits,r,action)
+}
+
+priv fn audio_list(mut p: Painter, m: Model, mut hits: Vec<Hit>, devices: Vec<(str,str,bool)>, input: bool) needs { GlSys } {
+    let wide = control_columns(p)
+    let x = if wide && input { p.w*0.5+12.0 } else { 12.0f32 }
+    let width = if wide { p.w*0.5-24.0 } else { p.w-24.0 }
+    let y: f32 = if input && !wide { 224.0 } else { 54.0 }
+    let g = ground_panel(.Control,m.theme)
+    ui_caption(mut p,rect(x+4.0,y,width-8.0,26.0),if input { "Input" } else { "Output" },m.theme.font.subtitle,g.text)
+    control_level(mut p,m,mut hits,y+28.0,if input { .MicVolume } else { .Volume },false,x,width)
+    let start = m.page*2
+    for i in 0..2u64 {
+        let index = start+i
+        if index >= devices.len() { break }
+        let action: UiAction = if input { .SetSource(index) } else { .SetSink(index) }
+        page_choice(mut p,m,mut hits,rect(x,y+76.0+i.to_f32()*46.0,width,44.0),action,devices[index].1,devices[index].2)
+    }
+}
+
+pub fn ui_subpage_draw(mut p: Painter, m: Model, mut hits: Vec<Hit>) needs { GlSys } {
+    let t: view Theme = m.theme
+    let g = ground_panel(.Control,t)
+    let wide = control_columns(p)
+    let w = if wide { p.w*0.5-24.0 } else { p.w-24.0 }
+    let x = if wide { p.w*0.5+12.0 } else { 12.0f32 }
+    let hw: view Hardware = m.hw
+    match m.control.page {
+        "network" => ui_wifi_modal_draw(mut p,m,mut hits),
+        "bluetooth" => ui_bt_modal_draw(mut p,m,mut hits),
+        "audio" => {
+            ui_header(mut p,t,g,mut hits,"Audio",.ControlBack)
+            audio_list(mut p,m,mut hits,hw.audio_sinks,false)
+            audio_list(mut p,m,mut hits,hw.audio_sources,true)
+            let pages = model_pages(m,.Control)
+            if pages > 1 { ui_pager(mut p,t,g,mut hits,m.page,pages) }
+        },
+        "monitor" => {
+            ui_header(mut p,t,g,mut hits,"Display",.ControlBack)
+            control_level(mut p,m,mut hits,60.0,.Brightness,false,12.0,w)
+            page_choice(mut p,m,mut hits,rect(12.0,112.0,w,44.0),.AutoBrightness,
+                "Auto-Brightness · ${ui_toggle_state(hw.auto_brightness)}",hw.auto_brightness)
+            ui_caption(mut p,rect(16.0,158.0,w-8.0,28.0),"Text size",t.font.subtitle,g.text)
+            let sizes: Vec<u8> = [9,10,11,12,14,16,20]
+            let step = std.f32.max(44.0,(w+12.0)/7.0)
+            for i in 0..sizes.len() {
+                let r = rect(6.0+step*i.to_f32(),188.0,step,44.0)
+                page_choice(mut p,m,mut hits,r,.TextSize(sizes[i]),"${sizes[i]}",hw.text_size == sizes[i])
+            }
+            let y = if wide { 54.0f32 } else { 232.0f32 }
+            ui_caption(mut p,rect(x+4.0,y,w-8.0,26.0),"Window mode",t.font.subtitle,g.text)
+            let modes: Vec<(WindowMode,str)> = [(.TabletMaximized,"Tablet Maximized"),(.MaximizedTitlebars,"Maximized + Titlebars"),(.Floating,"Floating")]
+            for i in 0..modes.len() {
+                page_choice(mut p,m,mut hits,rect(x,y+26.0+i.to_f32()*46.0,w,44.0),.SetMode(modes[i].0),modes[i].1,m.window_mode == modes[i].0)
+            }
+            page_choice(mut p,m,mut hits,rect(x,y+165.0,w,44.0),.System(.Overview),"Overview",false)
+        },
+        "power" => {
+            ui_header(mut p,t,g,mut hits,"Power",.ControlBack)
+            control_level(mut p,m,mut hits,62.0,.OpenPower,false,12.0,w)
+            ui_centered(mut p,rect(16.0,112.0,w-8.0,32.0),power_page_summary(hw),t.font.body,g.text)
+            page_choice(mut p,m,mut hits,rect(12.0,148.0,w,44.0),.ToggleBatteryPercentage,
+                "Battery percentage · ${ui_toggle_state(m.battery_percentage)}",m.battery_percentage)
+            let y = if wide { 54.0f32 } else { 196.0f32 }
+            ui_caption(mut p,rect(x+4.0,y,w-8.0,32.0),"Power profile",t.font.subtitle,g.text)
+            for i in 0..3u64 {
+                let profile = profile_name(i)
+                page_choice(mut p,m,mut hits,rect(x,y+38.0+56.0*i.to_f32(),w,50.0),.Profile(i),profile,profile == hw.power_profile)
+            }
+        },
+        _ => (),
+    }
+}

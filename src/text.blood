@@ -1,0 +1,525 @@
+namespace omarchy_shell
+
+pub const ATLAS_W: u32 = 2048
+pub const ATLAS_INITIAL_H: u32 = 256
+pub const ATLAS_MAX_H: u32 = 1024
+
+// Cache UV edges in texels. Appending shelves never moves a cached glyph.
+@derive(Copy)
+pub struct CachedGlyph {
+    pub u0: f32,
+    pub v0: f32,
+    pub u1: f32,
+    pub v1: f32,
+    pub w: f32,
+    pub h: f32,
+    pub bearing_x: f32,
+    pub bearing_y: f32,
+    pub advance: f32,
+    pub ascender: f32,
+    pub line_height: f32,
+}
+
+// Local fonts never invoke Fontconfig or probe system fallback directories.
+@derive(Copy, Eq)
+priv enum FontSource { System, Local }
+
+pub struct TextEngine {
+    priv source: FontSource,
+    priv ft: u64,
+    priv regular: u64,
+    priv bold_face: u64,
+    priv cache: Map<u64, CachedGlyph>,
+    priv scratch: Vec<u8>,
+    priv pixels: Vec<u8>,
+    priv height: u32,
+    priv quad_height: u32,
+    priv shelf_x: u32,
+    priv shelf_y: u32,
+    priv shelf_h: u32,
+    priv exhausted: bool,
+    priv dirty_y0: u32,
+    priv dirty_y1: u32,
+    priv row_rev: Vec<u64>,
+    priv rev: u64,
+    priv reset_gen: u64,
+}
+
+priv fn text_probe_face(ft: u64, paths: [str]) -> u64 needs { GlSys } {
+    for path in paths {
+        let bytes = std.bytes.of_str(path)
+        let face = GlSys.ft_load_face(ft, bytes)
+        if face != 0 { return face }
+    }
+    0
+}
+
+priv fn text_system_face(ft: u64, bold: i32) -> u64 needs { GlSys } {
+    let path = Vec.filled<u8>(4096, 0)
+    let n = GlSys.fc_match_font(std.bytes.of_str("sans-serif"), bold, mut path.slice_mut(0, 4096))
+    if n <= 0 { return 0 }
+    GlSys.ft_load_face(ft, path.view_of()[0..n.to_u64()])
+}
+
+priv fn text_faces(source: FontSource, ft: u64, regular_paths: [str], bold_paths: [str]) -> (u64, u64) needs { GlSys } {
+    if ft == 0 { return (0, 0) }
+    let regular = text_probe_face(ft, regular_paths)
+    let bold_face = text_probe_face(ft, bold_paths)
+    if source == .Local { return (regular, bold_face) }
+    if regular == 0 { regular = text_system_face(ft, 0) }
+    if bold_face == 0 { bold_face = text_system_face(ft, 1) }
+    if regular == 0 {
+        regular = text_probe_face(ft, [
+            "/usr/share/fonts/TTF/DejaVuSans.ttf",
+            "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Regular.ttf",
+            "/usr/share/fonts/TTF/JetBrainsMonoNLNerdFont-Regular.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ])
+    }
+    if bold_face == 0 {
+        bold_face = text_probe_face(ft, [
+            "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/noto/NotoSans-Bold.ttf",
+            "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Bold.ttf",
+            "/usr/share/fonts/TTF/JetBrainsMonoNLNerdFont-SemiBold.ttf",
+            "/usr/share/fonts/TTF/JetBrainsMonoNLNerdFont-Bold.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        ])
+    }
+    (regular, bold_face)
+}
+
+pub fn text_engine_reload_fonts(
+    mut te: TextEngine, regular_paths: Vec<str>, bold_paths: Vec<str>,
+) -> bool needs { GlSys } {
+    if te.ft == 0 { te.ft = GlSys.ft_init() }
+    let (regular, bold_face) = text_faces(te.source, te.ft, regular_paths, bold_paths)
+    if te.bold_face != 0 { GlSys.ft_done_face(te.bold_face) }
+    if te.regular != 0 { GlSys.ft_done_face(te.regular) }
+    te.regular = regular
+    te.bold_face = bold_face
+    text_engine_reset_atlas(mut te)
+    // The embedded face also constitutes a usable, freshly reset engine.
+    true
+}
+
+pub fn text_engine_width(mut te: TextEngine, text: str, pixel_size: u32, bold: bool) -> f32 needs { GlSys } {
+    text_engine_measure(mut te, text, pixel_size, bold).0
+}
+
+pub fn text_engine_new() -> TextEngine needs { GlSys } {
+    text_engine_from(.System)
+}
+
+priv fn text_engine_from(source: FontSource) -> TextEngine needs { GlSys } {
+    text_engine_init(source, [], [])
+}
+
+pub fn text_engine_new_with_fonts(regular_paths: [str], bold_paths: [str]) -> TextEngine needs { GlSys } {
+    text_engine_init(.System, regular_paths, bold_paths)
+}
+
+priv fn text_engine_init(source: FontSource, regular_paths: [str], bold_paths: [str]) -> TextEngine needs { GlSys } {
+    let ft = GlSys.ft_init()
+    let (regular, bold_face) = text_faces(source, ft, regular_paths, bold_paths)
+    TextEngine {
+        source, ft, regular, bold_face,
+        cache: Map.new(),
+        scratch: [],
+        pixels: [],
+        height: ATLAS_INITIAL_H,
+        quad_height: ATLAS_INITIAL_H,
+        shelf_x: 2, shelf_y: 1, shelf_h: 0,
+        exhausted: false,
+        dirty_y0: 0, dirty_y1: 0,
+        row_rev: Vec.filled(ATLAS_MAX_H.to_u64(), 0),
+        rev: 0, reset_gen: 1,
+    }
+}
+
+pub fn text_engine_destroy(mut te: TextEngine) needs { GlSys } {
+    if te.bold_face != 0 { GlSys.ft_done_face(te.bold_face) }
+    if te.regular != 0 { GlSys.ft_done_face(te.regular) }
+    if te.ft != 0 { GlSys.ft_done(te.ft) }
+    te.bold_face = 0
+    te.regular = 0
+    te.ft = 0
+    text_engine_reset_atlas(mut te)
+}
+
+pub fn text_engine_reset_atlas(mut te: TextEngine) {
+    te.reset_gen += 1
+    te.rev = 0
+    te.cache = Map.new()
+    te.scratch = []
+    te.pixels = []
+    te.height = ATLAS_INITIAL_H
+    te.quad_height = ATLAS_INITIAL_H
+    te.shelf_x = 2
+    te.shelf_y = 1
+    te.shelf_h = 0
+    te.exhausted = false
+    te.dirty_y0 = 0
+    te.dirty_y1 = 0
+    for rev in mut te.row_rev { rev = 0 }
+}
+
+pub fn text_atlas_gen(te: TextEngine) -> u64 { te.reset_gen }
+pub fn text_atlas_rev(te: TextEngine) -> u64 { te.rev }
+pub fn text_atlas_height(te: TextEngine) -> u32 { te.height }
+pub fn text_atlas_dirty_y0(te: TextEngine) -> u32 { te.dirty_y0 }
+pub fn text_atlas_dirty_y1(te: TextEngine) -> u32 { te.dirty_y1 }
+pub fn text_atlas_pixels_view(te: TextEngine) -> [u8] { te.pixels.view_of() }
+
+priv fn text_ensure_pixels(mut te: TextEngine) {
+    let len = ATLAS_W.to_u64() * te.height.to_u64()
+    if te.pixels.len() < len {
+        te.pixels.resize_u8(len, 0)
+        // The shelf starts at (2,1). Reserve its outer corner for solid
+        // vector strokes in the lock and keyboard text pass.
+        te.pixels[0] = 255
+    }
+}
+
+// A window can sleep through any number of uploads to other GL contexts.
+// Reconstruct its exact enclosing row interval without consuming their dirt.
+priv fn text_dirty_since(mut te: TextEngine, synced_rev: u64) {
+    let lo: u32 = 0
+    let hi = te.height
+    while lo < hi && te.row_rev[lo.to_u64()] <= synced_rev { lo += 1 }
+    while hi > lo && te.row_rev[(hi - 1).to_u64()] <= synced_rev { hi -= 1 }
+    te.dirty_y0 = lo
+    te.dirty_y1 = hi
+}
+
+priv fn text_begin_frame(mut te: TextEngine) {
+    // Never evict masks referenced by earlier draws in the current frame.
+    if te.exhausted { text_engine_reset_atlas(mut te) }
+}
+
+priv fn text_pack_mask(mut te: TextEngine, w: u32, h: u32) -> Option<(u32, u32)> {
+    if w > ATLAS_W - 2 || h > ATLAS_MAX_H - 2 { return .None }
+    let x = te.shelf_x
+    let y = te.shelf_y
+    let shelf_h = te.shelf_h
+    if x + w >= ATLAS_W {
+        x = 1
+        y += shelf_h + 1
+        shelf_h = 0
+    }
+    let end_y = y + h
+    if end_y >= ATLAS_MAX_H {
+        te.exhausted = true
+        return .None
+    }
+    while end_y >= te.height { te.height *= 2 }
+    text_ensure_pixels(mut te)
+    te.shelf_x = x + w + 1
+    te.shelf_y = y
+    te.shelf_h = std.num.max(shelf_h, h)
+    te.rev += 1
+    if te.dirty_y1 <= te.dirty_y0 || y < te.dirty_y0 { te.dirty_y0 = y }
+    te.dirty_y1 = std.num.max(te.dirty_y1, end_y)
+    let stride = ATLAS_W.to_u64()
+    let width = w.to_u64()
+    for row in 0..h.to_u64() {
+        let dst = y.to_u64() + row
+        te.pixels.copy_from_slice(dst * stride + x.to_u64(), te.scratch, row * width, width)
+        te.row_rev[dst] = te.rev
+    }
+    .Some((x, y))
+}
+
+// Original 8x8 masks. The high byte is the top row, bit 7 the left edge.
+// Lowercase descenders use the eighth row below the common baseline.
+priv fn bitmap_rows(cp: u32) -> u64 {
+    match cp {
+        ' ' => 0,
+        '!' => 0x1010101010001000,
+        '"' => 0x2828280000000000,
+        '#' => 0x28287c287c282800,
+        '$' => 0x103c503814781000,
+        '%' => 0x6264081020464600,
+        '&' => 0x3048483054483400,
+        '\'' => 0x1010200000000000,
+        '(' => 0x0810202020100800,
+        ')' => 0x2010080808102000,
+        '*' => 0x0010543854100000,
+        '+' => 0x0010107c10100000,
+        ',' => 0x0000000000101020,
+        '-' => 0x0000007c00000000,
+        '.' => 0x0000000000181800,
+        '/' => 0x0404081020404000,
+        '0' => 0x38444c5464443800,
+        '1' => 0x1030501010107c00,
+        '2' => 0x3844040810207c00,
+        '3' => 0x7804043804047800,
+        '4' => 0x081828487c080800,
+        '5' => 0x7c40407804047800,
+        '6' => 0x3840407844443800,
+        '7' => 0x7c04081020202000,
+        '8' => 0x3844443844443800,
+        '9' => 0x3844443c04043800,
+        ':' => 0x0018180018180000,
+        ';' => 0x0018180018102000,
+        '<' => 0x0408102010080400,
+        '=' => 0x00007c007c000000,
+        '>' => 0x4020100810204000,
+        '?' => 0x3844040810001000,
+        '@' => 0x38445c545c403800,
+        'A' => 0x3844447c44444400,
+        'B' => 0x7844447844447800,
+        'C' => 0x3844404040443800,
+        'D' => 0x7844444444447800,
+        'E' => 0x7c40407840407c00,
+        'F' => 0x7c40407840404000,
+        'G' => 0x3844405c44443800,
+        'H' => 0x4444447c44444400,
+        'I' => 0x3810101010103800,
+        'J' => 0x1c08080808483000,
+        'K' => 0x4448506050484400,
+        'L' => 0x4040404040407c00,
+        'M' => 0x446c545444444400,
+        'N' => 0x446464544c4c4400,
+        'O' => 0x3844444444443800,
+        'P' => 0x7844447840404000,
+        'Q' => 0x3844444454483400,
+        'R' => 0x7844447850484400,
+        'S' => 0x3c40403804047800,
+        'T' => 0x7c10101010101000,
+        'U' => 0x4444444444443800,
+        'V' => 0x4444444428281000,
+        'W' => 0x4444445454542800,
+        'X' => 0x4444281028444400,
+        'Y' => 0x4444281010101000,
+        'Z' => 0x7c04081020407c00,
+        '[' => 0x3820202020203800,
+        '\\' => 0x4040201008040400,
+        ']' => 0x3808080808083800,
+        '^' => 0x1028440000000000,
+        '_' => 0x000000000000007c,
+        '`' => 0x2010080000000000,
+        'a' => 0x000038043c443c00,
+        'b' => 0x4040784444447800,
+        'c' => 0x0000384440443800,
+        'd' => 0x04043c4444443c00,
+        'e' => 0x000038447c403800,
+        'f' => 0x0c10103c10101000,
+        'g' => 0x00003c44443c0438,
+        'h' => 0x4040784444444400,
+        'i' => 0x1000301010103800,
+        'j' => 0x0800180808084830,
+        'k' => 0x4040485060504800,
+        'l' => 0x3010101010103800,
+        'm' => 0x0000685454545400,
+        'n' => 0x0000784444444400,
+        'o' => 0x0000384444443800,
+        'p' => 0x0000784444784040,
+        'q' => 0x00003c44443c0404,
+        'r' => 0x0000586440404000,
+        's' => 0x00003c4038047800,
+        't' => 0x2020782020241800,
+        'u' => 0x0000444444443c00,
+        'v' => 0x0000444444281000,
+        'w' => 0x0000444454542800,
+        'x' => 0x0000442810284400,
+        'y' => 0x00004444443c0438,
+        'z' => 0x00007c0810207c00,
+        '{' => 0x0c10102010100c00,
+        '|' => 0x1010101010101000,
+        '}' => 0x6010100810106000,
+        '~' => 0x0000245408000000,
+        0x2026 => 0x0000000000005400,
+        0x00d7 => 0x0044281028440000,
+        0x00b7 => 0x0000001818000000,
+        0x2014 => 0x000000ff00000000,
+        0x2019 => 0x1818102000000000,
+        _ => 0x3844040810001000,
+    }
+}
+
+// Exact box filter in eighths of a destination pixel. Integrate only
+// intersecting source cells, including fractional edges at odd UI sizes.
+priv fn bitmap_coverage(rows: u64, bold: bool, x: u64, y: u64, w: u64, h: u64) -> u8 {
+    let x0 = x * 8
+    let y0 = y * 8
+    let x1 = x0 + 8
+    let y1 = y0 + 8
+    let sum: u64 = 0
+    for j in (y0 / h)..=((y1 - 1) / h) {
+        let bits = (rows >> ((7 - j) * 8)) & 255
+        let dy = std.num.min(y1, (j + 1) * h) - std.num.max(y0, j * h)
+        for i in (x0 / w)..=((x1 - 1) / w) {
+            let dx = std.num.min(x1, (i + 1) * w) - std.num.max(x0, i * w)
+            let mask: u64 = 128 >> i
+            if (bits & mask) != 0 {
+                sum += dx * dy * 255
+            } else if bold && ((bits >> 1) & mask) != 0 {
+                sum += dx * dy * 96
+            }
+        }
+    }
+    ((sum + 32) / 64).to_u8()
+}
+
+priv fn text_bitmap(mut scratch: Vec<u8>, cp: u32, size: u32, bold: bool) -> FtMetrics {
+    let rows = bitmap_rows(cp)
+    let w = std.num.max((size * 5 + 4) / 8, 1)
+    let top = (size * 7 + 4) / 8
+    let metrics = ft_metrics_zero()
+    metrics.advance = w.to_f32()
+    metrics.ascender = top.to_f32()
+    metrics.line_height = size.to_f32()
+    if rows == 0 { return metrics }
+    metrics.width = w
+    metrics.height = size
+    metrics.top = top.to_i32()
+    let width = w.to_u64()
+    let height = size.to_u64()
+    if scratch.len() < width * height { scratch.resize_u8(width * height, 0) }
+    for y in 0..height {
+        for x in 0..width {
+            scratch[y * width + x] = bitmap_coverage(rows, bold, x, y, width, height)
+        }
+    }
+    metrics
+}
+
+priv fn text_rasterize(mut te: TextEngine, cp: u32, size: u32, bold: bool) -> FtMetrics needs { GlSys } {
+    let face = if bold && te.bold_face != 0 { te.bold_face } else { te.regular }
+    if face != 0 {
+        // Reuse the same buffer across glyphs, allowing for overhangs.
+        let side = size.to_u64() * 2 + 8
+        let len = std.num.min(side * side, ATLAS_W.to_u64() * ATLAS_MAX_H.to_u64())
+        if te.scratch.len() < len { te.scratch.resize_u8(len, 0) }
+        let metrics = ft_metrics_zero()
+        let status = GlSys.ft_rasterize(face, cp, size, mut te.scratch.slice_mut(0, len), mut metrics)
+        if status == 0 && face != te.regular && te.regular != 0 {
+            status = GlSys.ft_rasterize(te.regular, cp, size, mut te.scratch.slice_mut(0, len), mut metrics)
+        }
+        if status != 0 && metrics.width.to_u64() * metrics.height.to_u64() <= len {
+            return metrics
+        }
+    }
+    text_bitmap(mut te.scratch, cp, size, bold)
+}
+
+pub fn text_measure_advance_only(mut te: TextEngine, text: str, pixel_size: u32, bold: bool) -> f32 needs { GlSys } {
+    if pixel_size == 0 { return 0.0 }
+    let size = std.num.min(pixel_size, ATLAS_MAX_H - 2)
+    let face = if bold && te.bold_face != 0 { te.bold_face } else { te.regular }
+    let width: f32 = 0.0
+    let weight: u64 = if bold { 1 } else { 0 }
+    for cp in text.chars() {
+        let key = (cp.to_u64() << 24) | (size.to_u64() << 1) | weight
+        if te.cache.lookup(key) is .Some(glyph) {
+            width += glyph.advance
+            continue
+        }
+        let advance: f32 = 0.0
+        if (face != 0 && GlSys.ft_measure_advance(face, cp, size, mut advance) != 0)
+            || (face != te.regular && te.regular != 0 && GlSys.ft_measure_advance(te.regular, cp, size, mut advance) != 0) {
+            width += advance
+        } else {
+            width += std.num.max((size * 5 + 4) / 8, 1).to_f32()
+        }
+    }
+    width
+}
+
+priv fn text_cached(mut te: TextEngine, cp: u32, pixel_size: u32, bold: bool) -> CachedGlyph needs { GlSys } {
+    let size = std.num.clamp(pixel_size, 1, ATLAS_MAX_H - 2)
+    let weight: u64 = if bold { 1 } else { 0 }
+    let key = (cp.to_u64() << 24) | (size.to_u64() << 1) | weight
+    if te.cache.lookup(key) is .Some(glyph) { return glyph }
+    let m = text_rasterize(mut te, cp, size, bold)
+    let glyph = CachedGlyph {
+        u0: 0.0, v0: 0.0, u1: 0.0, v1: 0.0,
+        w: 0.0, h: 0.0,
+        bearing_x: m.left.to_f32(), bearing_y: m.top.to_f32(),
+        advance: m.advance, ascender: m.ascender, line_height: m.line_height,
+    }
+    if m.width > 0 && m.height > 0 {
+        let .Some((x, y)) = text_pack_mask(mut te, m.width, m.height) else { return glyph }
+        glyph.u0 = x.to_f32()
+        glyph.v0 = y.to_f32()
+        glyph.u1 = (x + m.width).to_f32()
+        glyph.v1 = (y + m.height).to_f32()
+        glyph.w = m.width.to_f32()
+        glyph.h = m.height.to_f32()
+    }
+    te.cache.insert(key, glyph)
+    glyph
+}
+
+// Labels can stop at the first overflowing glyph, even for very long input.
+priv fn text_measure_to(
+    mut te: TextEngine, text: str, pixel_size: u32, bold: bool, limit: f32,
+) -> (f32, f32) needs { GlSys } {
+    let width: f32 = 0.0
+    let height: f32 = 0.0
+    if pixel_size > 0 {
+        for cp in text.chars() {
+            let glyph = text_cached(mut te, cp, pixel_size, bold)
+            width += glyph.advance
+            height = std.f32.max(height, glyph.line_height)
+            if limit > 0.0 && width > limit { break }
+        }
+    }
+    (width, height)
+}
+
+pub fn text_engine_measure(
+    mut te: TextEngine, text: str, pixel_size: u32, bold: bool,
+) -> (f32, f32) needs { GlSys } {
+    text_measure_to(mut te, text, pixel_size, bold, 0.0)
+}
+
+// One painter appends into one frame buffer. A later measure or emission
+// can double the atlas, so adjust even the quads already in earlier batches.
+priv fn text_sync_quad_height(mut te: TextEngine, mut out: Vec<GlyphQuad>) {
+    if te.quad_height == te.height { return }
+    let ratio = te.quad_height.to_f32() / te.height.to_f32()
+    for q in mut out {
+        q.v0 *= ratio
+        q.v1 *= ratio
+    }
+    te.quad_height = te.height
+}
+
+pub fn text_engine_emit_quads(
+    mut te: TextEngine, text: str, pixel_size: u32, bold: bool,
+    origin_x: f32, origin_y: f32,
+    clip_x0: f32, clip_y0: f32, clip_x1: f32, clip_y1: f32,
+    r: f32, g: f32, b: f32, a: f32, mut out: Vec<GlyphQuad>,
+) needs { GlSys } {
+    if pixel_size == 0 || clip_x0 >= clip_x1 || clip_y0 >= clip_y1 { return }
+    let inv_w: f32 = 1.0 / ATLAS_W.to_f32()
+    let inv_h: f32 = 1.0 / te.quad_height.to_f32()
+    let pen = origin_x
+    for cp in text.chars() {
+        let glyph = text_cached(mut te, cp, pixel_size, bold)
+        let left = std.f32.round(pen + glyph.bearing_x)
+        let top = std.f32.round(origin_y + glyph.ascender - glyph.bearing_y)
+        pen += glyph.advance
+        if glyph.w <= 0.0 || glyph.h <= 0.0 { continue }
+        let right = left + glyph.w
+        let bottom = top + glyph.h
+        let x0 = std.f32.max(left, clip_x0)
+        let y0 = std.f32.max(top, clip_y0)
+        let x1 = std.f32.min(right, clip_x1)
+        let y1 = std.f32.min(bottom, clip_y1)
+        if x0 >= x1 || y0 >= y1 { continue }
+        // One atlas texel per physical pixel, including fractional clipping.
+        out.push(GlyphQuad {
+            x: x0, y: y0, w: x1 - x0, h: y1 - y0,
+            u0: (glyph.u0 + (x0 - left)) * inv_w,
+            v0: (glyph.v0 + (y0 - top)) * inv_h,
+            u1: (glyph.u1 - (right - x1)) * inv_w,
+            v1: (glyph.v1 - (bottom - y1)) * inv_h,
+            r, g, b, a,
+        })
+    }
+    text_sync_quad_height(mut te, mut out)
+}

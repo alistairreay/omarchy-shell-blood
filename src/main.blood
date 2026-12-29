@@ -1,0 +1,26 @@
+namespace omarchy_shell
+
+priv fn run_chime_test() -> u8 needs { OsSys, std.sys.Stdio } {
+    let start = OsSys.monotonic_ms()
+    let result = OsSys.chime_play_sync()
+    let elapsed = OsSys.monotonic_ms() - start
+    let status = if result == 0 { "ok" } else { "error $result" }
+    let _ = try std.sys.Stdio.write_out("chime-test $status ($elapsed ms)\n")
+    OsSys.chime_shutdown()
+    if result == 0 { 0 } else { 1 }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Threads } {
+    provide { WlSys, GlSys, OsSys, DbusSys, ImgSys, IconSys } {
+        let opts = parse_options()
+        if opts.exit_early {
+            opts.exit_code
+        } else if opts.self_test {
+            run_self_tests()
+        } else if opts.chime_test {
+            run_chime_test()
+        } else {
+            run_shell(opts)
+        }
+    }
+}

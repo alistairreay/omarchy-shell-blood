@@ -1,0 +1,106 @@
+namespace omarchy_shell
+
+priv fn control_clear_hits(mut s: Shell) {
+    for h in mut s.hosts {
+        if h.kind == .Control {
+            h.hits.clear()
+            h.dirty = true
+        }
+    }
+    for contact in mut s.input.contacts {
+        if contact.kind == .Control { contact.cancelled = true }
+    }
+}
+
+priv fn control_close(mut s: Shell) needs { OsSys } {
+    control_snap(mut s.model.control,false,0.0,OsSys.monotonic_ms())
+    control_clear_hits(mut s)
+}
+
+// Power menus are centred within their own surface. Hit testing, pull
+// distance and release velocity must all use that same local frame.
+priv fn control_canvas(h: Host, m: Model) -> Rect {
+    let (w,height) = h.configured ?? (0,0)
+    rect(0.0,0.0,if w == 0 { m.home.w } else { w.to_f32() },
+        if height == 0 { m.home.h } else { height.to_f32() })
+}
+
+priv fn control_pull_span(s: Shell) -> f32 {
+    for h in s.hosts {
+        if h.kind == .Control {
+            let area = control_canvas(h,s.model)
+            return control_layout(s.model,area.w,area.h).span
+        }
+    }
+    control_layout(s.model,s.model.home.w,s.model.home.h).span
+}
+
+priv fn control_motion(mut s: Shell, mut p: Press, dx: f32, dy: f32)
+    needs { std.sys.Fs, WlSys, GlSys, OsSys } {
+    if p.hit is .Some(hit) && (hit.action is .Brightness | .Volume | .MicVolume) { return }
+    if p.drag == .Idle {
+        if std.f32.abs(dx) > std.f32.abs(dy) || s.model.control.pulling { return }
+        if p.kind == .Bar {
+            if dy < 1.0 { return }
+            panel_mode(mut s,.Control,.Open)
+            p.origin = 0.0
+        } else {
+            if dy >= -6.0 { return }
+            p.origin = s.model.control.reveal.pos
+        }
+        p.drag = .Control
+    }
+    let span = control_pull_span(s)
+    s.model.control.pulling = true
+    s.model.control.close_by = 0
+    s.model.control.reveal.active = false
+    s.model.control.reveal.pos = notif_pull(p.origin,dy,span)
+    shell_dirty(mut s,.Control)
+}
+
+priv fn control_change(mut s: Shell, mut worker: HwWorker, action: UiAction) needs { WlSys, OsSys } {
+    match action {
+        .MicMute => {
+            s.model.hw.mic_muted = !s.model.hw.mic_muted
+            hw_worker_update(mut worker,move HwChange.MicMute)
+        },
+        .RotationLock => {
+            s.model.rotation_locked = !s.model.hw.rotation_locked
+            s.model.hw.rotation_locked = s.model.rotation_locked
+            hw_worker_update(mut worker,move HwChange.RotationLock(s.model.rotation_locked))
+        },
+        .NightLight => {
+            s.model.hw.night_light = !s.model.hw.night_light
+            nightlight_apply(s,s.model.hw.night_light)
+            hw_worker_update(mut worker,move HwChange.NightLight(s.model.hw.night_light))
+        },
+        .Media => { let _ = media_command(mut s.model,"playPause") },
+        .CycleProfile | .Profile(_) => {
+            let index = if action is .Profile(i) { i } else {
+                match s.model.hw.power_profile { "balanced" => 1u64, "power-saver" => 2u64, _ => 0u64 }
+            }
+            s.model.hw.power_profile = profile_name(index)
+            hw_worker_update(mut worker,move HwChange.PowerProfile(s.model.hw.power_profile.clone()))
+        },
+        .AutoBrightness => {
+            power_poll_soon(mut s,OsSys.monotonic_ms())
+            s.model.hw.auto_brightness = !s.model.hw.auto_brightness
+            hw_worker_update(mut worker,move HwChange.AutoBrightness(s.model.hw.auto_brightness))
+        },
+        .TextSize(size) => {
+            s.model.hw.text_size = size
+            hw_worker_update(mut worker,move HwChange.TextSize(size))
+        },
+        .SetSink(i) => if i < s.model.hw.audio_sinks.len() {
+            hw_worker_update(mut worker,move HwChange.SetSink(s.model.hw.audio_sinks[i].0.clone()))
+        },
+        .SetSource(i) => if i < s.model.hw.audio_sources.len() {
+            hw_worker_update(mut worker,move HwChange.SetSource(s.model.hw.audio_sources[i].0.clone()))
+        },
+        _ => return,
+    }
+    shell_dirty(mut s,.Control)
+    shell_dirty(mut s,.Bar)
+    shell_dirty(mut s,.Lock)
+    shell_dirty(mut s,.Settings)
+}
