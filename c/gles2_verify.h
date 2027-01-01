@@ -2,12 +2,13 @@
 // Programs and textures stand in for an already-warm context. Everything
 // from begin_frame through expansion, ring upload and replay runs normally.
 static struct {
-    int arrays, elements, draws, polls, scissors, full, damage, allocs, regions;
+    int transparent, opaque, translated, deck, arrays, elements, draws, polls, scissors, full, damage, allocs, regions;
     GLuint vbo, ibo, texture;
-    int wall, uploads, blend, program, panel, deleted, host, unbinds, drops;
+    int wall_live, filters, clamps, binds, wall, uploads, blend, program, panel, deleted, host, unbinds, drops;
     float dx, dy, scale, alpha;
     Clip box;
     uintptr_t vertex[5], index[5];
+    int thumb_gen, thumb_deleted, thumb_draws, thumb_mask;
     int clipped, clip_mask, invalid;
 } trace;
 
@@ -16,7 +17,14 @@ static void trace_gen(int n, GLuint *id)
     for (int i = 0; i < n; ++i) id[i] = 10 + i;
 }
 static void trace_program(GLuint id) { trace.program = id; }
-static void trace_param(GLenum target, GLenum param, int value) { (void)target; (void)param; (void)value; }
+static void trace_param(GLenum target, GLenum param, int value) {
+    (void)target;
+    if (!trace.wall) return;
+    if ((param == GL_TEXTURE_MIN_FILTER || param == GL_TEXTURE_MAG_FILTER) && value == GL_NEAREST)
+        trace.filters |= param == GL_TEXTURE_MIN_FILTER ? 1 : 2;
+    if ((param == GL_TEXTURE_WRAP_S || param == GL_TEXTURE_WRAP_T) && value == GL_CLAMP_TO_EDGE)
+        trace.clamps |= param == GL_TEXTURE_WRAP_S ? 1 : 2;
+}
 static void trace_store(GLenum key, int value) { (void)key; (void)value; }
 static void trace_image(GLenum target, int level, int format, int w, int h, int border,
                         GLenum type, GLenum element, const void *data)
@@ -43,7 +51,11 @@ static void trace_region(GLenum target, int level, int x, int y, int w, int h,
 }
 static void trace_view(int x, int y, int w, int h) { (void)x; (void)y; (void)w; (void)h; }
 static void trace_mask(GLboolean r, GLboolean g, GLboolean b, GLboolean a) { (void)r; (void)g; (void)b; (void)a; }
-static void trace_color(float r, float g, float b, float a) { (void)r; (void)g; (void)b; (void)a; }
+static void trace_color(float r, float g, float b, float a) {
+    (void)r; (void)g; (void)b;
+    if (a == 0.f) ++trace.transparent;
+    if (a == 1.f) ++trace.opaque;
+}
 static void trace_uint(unsigned value) { (void)value; }
 static void trace_projection(int loc, float x, float y, float w, float h) { (void)loc; (void)x; (void)y; (void)w; (void)h; }
 static void trace_offset(int loc, float x, float y)
@@ -60,7 +72,7 @@ static void trace_float(int loc, float x)
 }
 static void trace_delete(int n, const GLuint *ids)
 {
-    if (n != 2 || ids[0] != 10 || ids[1] != 11) trace.invalid = 1;
+    if (n != RING_SIZE * 2 || ids[0] != 10 || ids[1] != 11) trace.invalid = 1;
     trace.deleted += n;
 }
 static void trace_sampler(int loc, int unit) { (void)loc; (void)unit; }
@@ -118,7 +130,16 @@ static void trace_attribute(GLuint index, int n, GLenum type, GLboolean norm, in
 static void trace_draw(GLenum mode, int count, GLenum type, const void *offset)
 {
     int i = trace.draws++;
-    if (trace.host) return;
+    if (trace.host) {
+        if (trace.dy > 0 && !trace.dx && trace.alpha == 1 && trace.scale == 1) ++trace.translated;
+        if (trace.program == OPAQUE+1 && !trace.blend) ++trace.deck;
+        if (trace.texture > 100 && (trace.program == TEXTURED_FLAT+1 || trace.program == TEXTURED_RGBA+1)) {
+            ++trace.thumb_draws;
+            trace.thumb_mask |= trace.program == TEXTURED_FLAT+1 ? 1 : 2;
+            if (!trace.clipped || count != 6) trace.invalid = 1;
+        }
+        return;
+    }
     if (trace.panel) {
         const int shader[] = {OPAQUE,OPAQUE,ROUNDED_FILL,TEXTURED_FLAT};
         int k = i % 4;
@@ -158,12 +179,22 @@ static EGLBoolean trace_damage(void *d, void *surface, const int *rects, int cou
     return 1;
 }
 
-// Synthetic handles distinguish the retired and replacement native windows.
+// Synthetic handles distinguish in-place resizes from fallback swapchain recreations.
 static struct {
-    int step, width, height;
+    int step, width, height, in_place;
+    int unbinds, destroy_surfaces, destroy_windows;
     char old_win, old_surface, new_win, new_surface;
+    void *expected_win;
     Window *owner;
 } resize_trace;
+
+static void trace_resize_window(void *win, int width, int height, int dx, int dy)
+{
+    if (trace.host) { trace.invalid = 1; return; }
+    if (win != resize_trace.expected_win || width != resize_trace.width ||
+        height != resize_trace.height || dx != 0 || dy != 0) trace.invalid = 1;
+    resize_trace.in_place++;
+}
 
 static EGLBoolean trace_current(void *d, void *draw, void *read, void *context)
 {
@@ -171,50 +202,63 @@ static EGLBoolean trace_current(void *d, void *draw, void *read, void *context)
     if (d != w->display->egl || read != draw) trace.invalid = 1;
     if (!context) {
         if (resize_trace.step != 0 || draw || current != w) trace.invalid = 1;
-    } else if (resize_trace.step != 5 || draw != &resize_trace.new_surface ||
-               context != w->shared->context || current == w) trace.invalid = 1;
-    resize_trace.step++;
+        resize_trace.unbinds++;
+        resize_trace.step = 1;
+    } else {
+        if (resize_trace.step != 5 || draw != &resize_trace.new_surface ||
+            context != w->shared->context || current == w) trace.invalid = 1;
+        resize_trace.step = 6;
+    }
     return 1;
 }
 
 static EGLBoolean trace_destroy_surface(void *d, void *surface)
 {
-    if (resize_trace.step++ != 1 || current == resize_trace.owner ||
+    if (resize_trace.step > 1 || current == resize_trace.owner ||
         d != resize_trace.owner->display->egl || surface != &resize_trace.old_surface) trace.invalid = 1;
+    resize_trace.destroy_surfaces++;
+    resize_trace.step = 2;
     return 1;
 }
 
 static void trace_destroy_window(void *win)
 {
-    if (resize_trace.step++ != 2 || win != &resize_trace.old_win) trace.invalid = 1;
+    if (resize_trace.step > 2 || win != &resize_trace.old_win) trace.invalid = 1;
+    resize_trace.destroy_windows++;
+    resize_trace.step = 3;
 }
 
 static void *trace_create_window(void *surface, int width, int height)
 {
-    if (resize_trace.step++ != 3 || surface != &resize_trace ||
+    if (resize_trace.step > 3 || surface != &resize_trace ||
         width != resize_trace.width || height != resize_trace.height) trace.invalid = 1;
+    resize_trace.step = 4;
     return &resize_trace.new_win;
 }
 
 static void *trace_create_surface(void *d, void *config, void *win, const int *attrs)
 {
     Window *w = resize_trace.owner;
-    if (resize_trace.step++ != 4 || d != w->display->egl || config != w->shared->config ||
+    if (resize_trace.step != 4 || d != w->display->egl || config != w->shared->config ||
         win != &resize_trace.new_win || attrs) trace.invalid = 1;
+    resize_trace.step = 5;
     return &resize_trace.new_surface;
 }
 
 static EGLBoolean trace_interval(void *d, int interval)
 {
-    if (resize_trace.step++ != 6 || current != resize_trace.owner ||
+    if (resize_trace.step != 6 || current != resize_trace.owner ||
         d != resize_trace.owner->display->egl || interval != 0) trace.invalid = 1;
+    resize_trace.step = 7;
     return 1;
 }
 
-static int trace_resize(Window *w, int width, int height)
+static int trace_resize_inplace(Window *w, int width, int height)
 {
+    Window *prev = current;
+    memset(&resize_trace, 0, sizeof(resize_trace));
     resize_trace.owner = w;
-    resize_trace.step = current == w ? 0 : 1;
+    resize_trace.expected_win = &resize_trace.old_win;
     resize_trace.width = width;
     resize_trace.height = height;
     w->wl_surface = &resize_trace;
@@ -224,9 +268,37 @@ static int trace_resize(Window *w, int width, int height)
     Shared before;
     memcpy(&before, shared, sizeof(before));
     return omarchy_gl_resize_window(HANDLE(w), width, height) &&
-           resize_trace.step == 7 && current == w && w->window == &resize_trace.new_win &&
-           w->surface == &resize_trace.new_surface && shared == w->shared &&
-           !memcmp(&before, shared, sizeof(before)) && !trace.invalid;
+           resize_trace.in_place == 1 && resize_trace.step == 0 &&
+           !resize_trace.unbinds && !resize_trace.destroy_surfaces && !resize_trace.destroy_windows &&
+           current == prev && w->window == &resize_trace.old_win &&
+           w->surface == &resize_trace.old_surface &&
+           w->width == (uint32_t)width && w->height == (uint32_t)height &&
+           !w->cached && !w->count &&
+           shared == w->shared && !memcmp(&before, shared, sizeof(before)) && !trace.invalid;
+}
+
+static int trace_resize_fallback(Window *w, int has_win, int has_surface, int width, int height)
+{
+    int was_current = current == w;
+    memset(&resize_trace, 0, sizeof(resize_trace));
+    resize_trace.owner = w;
+    resize_trace.width = width;
+    resize_trace.height = height;
+    w->wl_surface = &resize_trace;
+    w->window = has_win ? &resize_trace.old_win : NULL;
+    w->surface = has_surface ? &resize_trace.old_surface : NULL;
+    Shared *shared = w->shared;
+    Shared before;
+    memcpy(&before, shared, sizeof(before));
+    return omarchy_gl_resize_window(HANDLE(w), width, height) &&
+           resize_trace.in_place == 0 && resize_trace.step == 7 &&
+           resize_trace.unbinds == was_current &&
+           resize_trace.destroy_surfaces == has_surface &&
+           resize_trace.destroy_windows == has_win &&
+           current == w && w->window == &resize_trace.new_win &&
+           w->surface == &resize_trace.new_surface &&
+           w->width == (uint32_t)width && w->height == (uint32_t)height &&
+           shared == w->shared && !memcmp(&before, shared, sizeof(before)) && !trace.invalid;
 }
 
 int32_t omarchy_gl_verify_buffers(void)
@@ -270,9 +342,23 @@ static int verify_panel_replay(Window *w)
              omarchy_gl_present_panel(win,0,4,-12,.5f,.25f,12,80,40,20);
     release_snapshot(w);
     return ok && !trace.invalid && trace.arrays == 1 && trace.elements == 1 &&
-           trace.draws == 52 && trace.full == 13 && !w->shared->count && trace.deleted == 2;
+           trace.draws == 52 && trace.full == 13 && !w->shared->count && trace.deleted == RING_SIZE * 2;
 }
 
+static void trace_tex_gen(int n, GLuint *ids)
+{
+    if (trace.wall) trace.wall_live += n;
+    if (!trace.host) { trace_gen(n, ids); return; }
+    for (int i = 0; i < n; ++i) ids[i] = 100 + ++trace.thumb_gen;
+}
+static void trace_tex_delete(int n, const GLuint *ids)
+{
+    for (int i = 0; i < n; ++i) {
+        if (trace.wall && ids[i] == 10) { --trace.wall_live; continue; }
+        if (ids[i] <= 100) trace.invalid = 1;
+        ++trace.thumb_deleted;
+    }
+}
 static void install_trace(void)
 {
     gl = (Graphics){
@@ -280,14 +366,15 @@ static void install_trace(void)
         .glTexImage2D = trace_image, .glTexSubImage2D = trace_region,
         .glGetError = trace_error, .glViewport = trace_view, .glColorMask = trace_mask,
         .glClearColor = trace_color, .glClear = trace_uint, .glEnable = trace_enable,
-        .glDisable = trace_disable, .glScissor = trace_scissor, .glUseProgram = trace_program, .glGenTextures = trace_gen,
+        .glDisable = trace_disable, .glScissor = trace_scissor, .glUseProgram = trace_program, .glGenTextures = trace_tex_gen, .glDeleteTextures = trace_tex_delete,
         .glGenBuffers = trace_gen, .glDeleteBuffers = trace_delete, .glBindBuffer = trace_bind, .glBufferData = trace_data, .glBindTexture = trace_bind,
         .glUniform4f = trace_projection, .glUniform2f = trace_offset, .glUniform1f = trace_float, .glUniform1i = trace_sampler,
         .glVertexAttribPointer = trace_attribute, .glDrawElements = trace_draw,
         .glEnableVertexAttribArray = trace_uint, .glDisableVertexAttribArray = trace_uint,
         .eglMakeCurrent = trace_current, .eglSwapInterval = trace_interval,
         .eglDestroySurface = trace_destroy_surface, .eglCreateWindowSurface = trace_create_surface,
-        .wl_egl_window_create = trace_create_window, .wl_egl_window_destroy = trace_destroy_window,
+        .wl_egl_window_create = trace_create_window, .wl_egl_window_resize = trace_resize_window,
+        .wl_egl_window_destroy = trace_destroy_window,
         .eglSwapBuffers = trace_full
     };
 }
@@ -297,6 +384,7 @@ static EGLBoolean host_current(void *d, void *draw, void *read, void *context)
 {
     (void)d;
     if (!context) ++trace.unbinds;
+    else ++trace.binds;
     return draw == read;
 }
 static EGLBoolean host_destroy(void *d, void *surface)
@@ -326,16 +414,56 @@ uint64_t omarchy_gl_trace_window(void)
     w->shared = &host_display.classes[0];
     w->shared->context = w->shared;
     w->shared->quad_ebo = 7;
+    w->shared->atlas_filter = GL_NEAREST;
     for (int i = 0; i < PROGRAM_COUNT; ++i)
         w->shared->programs[i] = (Program){i+1,0,textured(i) ? 1 : -1,generation,2,3,4};
     return HANDLE(w);
 }
 
+int32_t omarchy_gl_trace_thumb_end(void)
+{
+    Shared *s = &host_display.classes[0];
+    int ok = trace.host && !current && trace.drops == 2 && !trace.invalid &&
+             trace.thumb_gen >= 2 && trace.thumb_deleted == trace.thumb_gen &&
+             !s->thumb_live_count && trace.thumb_mask == 3 && trace.thumb_draws >= 2;
+    free(s->draws);
+    free(s->vbuf);
+    free(s->ibuf);
+    host_display = (Display){0};
+    gl = (Graphics){0};
+    trace.host = 0;
+    return ok;
+}
+
+int32_t omarchy_gl_trace_deck_end(int32_t wall)
+{
+    Shared *s = &host_display.classes[0];
+    int ok = trace.host && !current && !trace.invalid && !trace.polls && trace.drops == 2 &&
+        trace.binds == 1 && trace.unbinds == 1 && !s->pending;
+    if (wall)
+        ok = ok && trace.thumb_gen == 1 && trace.thumb_deleted == 1 &&
+            !s->wall_tex && !s->wall_w && !s->wall_h && !s->wall_rev;
+    else
+        ok = ok && trace.full > 20 && trace.arrays == 1 && trace.deleted == RING_SIZE * 2 &&
+            trace.translated && trace.deck && trace.transparent > 20 && trace.opaque == 1 &&
+            !s->rgba_atlas && !s->wall_tex && !s->thumb_live_count && trace.thumb_gen <= 1;
+    free(s->draws);
+    free(s->vbuf);
+    free(s->ibuf);
+    host_display = (Display){0};
+    gl = (Graphics){0};
+    trace.host = 0;
+    return ok;
+}
+
 int32_t omarchy_gl_trace_window_end(void)
 {
     Shared *s = &host_display.classes[0];
-    int ok = trace.host && !current && trace.drops == 2 && trace.unbinds >= 2 &&
-             trace.full == 2 && trace.arrays == 1 && trace.deleted == 2 && !trace.invalid;
+    // Simulate the next mapped window on this context, never rebind the parked one.
+    int pending = host_display.classes[0].pending != NULL;
+    drain_buffers(&host_display.classes[0], 1);
+    int ok = pending && trace.binds == 2 && trace.host && !current && trace.drops == 2 && trace.unbinds == 2 &&
+             trace.full == 2 && trace.arrays == 1 && trace.deleted == RING_SIZE * 2 && !trace.invalid;
     free(s->draws);
     free(s->vbuf);
     free(s->ibuf);
@@ -352,7 +480,7 @@ int32_t omarchy_gl_verify_stream(void)
     Display display = { .egl = &display, .damage = trace_damage };
     Shared *s = &display.classes[0];
     *s = (Shared){ .config = &display.classes[1], .context = s, .ring_vbo = {1,2,3}, .ring_ibo = {4,5,6}, .quad_ebo = 7,
-        .atlas = 8, .atlas_gen = 2, .atlas_rev = 5, .atlas_h = 256, .rgba_atlas = 9, .rgba_h = 128 };
+        .atlas = 8, .atlas_filter = GL_NEAREST, .atlas_gen = 2, .atlas_rev = 5, .atlas_h = 256, .rgba_atlas = 9, .rgba_h = 128 };
     for (int i = 0; i < PROGRAM_COUNT; ++i)
         s->programs[i] = (Program){ i + 1, 0, textured(i) ? 1 : -1, generation, 2, 3, 4 };
     Window windows[2] = {0};
@@ -425,11 +553,29 @@ int32_t omarchy_gl_verify_stream(void)
         omarchy_gl_draw_rounded(win,&(RoundedQuad){0},1,128,128);
         omarchy_gl_draw_glyphs(win,&(GlyphQuad){0},1,128,128);
         ok = ok && omarchy_gl_end_frame(win) && !trace.invalid && trace.draws == 3 &&
-            trace.arrays == 1 && !trace.polls;
+            trace.arrays == 1 && !trace.polls && trace.filters == 3 && trace.clamps == 3 && trace.wall_live == 1;
+        omarchy_gl_destroy_wallpaper(win);
+        omarchy_gl_destroy_wallpaper(win);
+        ok = ok && !trace.wall_live && omarchy_gl_wallpaper_revision(win) == UINT64_MAX;
     }
     if (ok) ok = verify_panel_replay(current);
-    if (ok) ok = trace_resize(&windows[1], 1536, 2048) && trace_resize(&windows[0], 1536, 64) &&
-                 trace_resize(&windows[1], 2048, 1536) && trace_resize(&windows[0], 2048, 64);
+    if (ok) {
+        windows[1].cached = calloc(1, sizeof(Draw));
+        windows[1].capacity = sizeof(Draw);
+        windows[1].count = 1;
+        ok = windows[1].cached &&
+             trace_resize_inplace(&windows[1], 1536, 2048) && trace_resize_inplace(&windows[0], 1536, 64) &&
+             trace_resize_inplace(&windows[1], 2048, 1536) && trace_resize_inplace(&windows[0], 2048, 64) &&
+             trace_resize_fallback(&windows[1], 0, 0, 1536, 2048) &&
+             trace_resize_fallback(&windows[0], 1, 0, 2048, 64) &&
+             trace_resize_fallback(&windows[0], 0, 1, 1536, 64) &&
+             !omarchy_gl_resize_window(HANDLE(&windows[0]), 0, 64) &&
+             !omarchy_gl_resize_window(HANDLE(&windows[0]), 64, 0);
+        if (ok) {
+            windows[0].wl_surface = windows[0].window = windows[0].surface = NULL;
+            ok = !omarchy_gl_resize_window(HANDLE(&windows[0]), 64, 64);
+        }
+    }
     free(s->vbuf);
     free(s->ibuf);
     free(s->draws);

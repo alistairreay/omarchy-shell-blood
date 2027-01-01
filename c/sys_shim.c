@@ -18,6 +18,7 @@
 #include <time.h>
 #include <sys/types.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -144,14 +145,58 @@ uint64_t omarchy_os_wall_seconds(void)
     return now > 0 ? (uint64_t)now : 0;
 }
 
+static pthread_mutex_t localtime_mu = PTHREAD_MUTEX_INITIALIZER;
+static int64_t tz_mtime_sec = -1;
+static int64_t tz_mtime_nsec = -1;
+static int tz_initialized = 0;
+static char tz_env_cached[128];
+static int tz_env_set = 0;
+
 int32_t omarchy_os_localtime(OsLocalTime *out)
 {
     if (!out) return -EINVAL;
+    pthread_mutex_lock(&localtime_mu);
+    const char *tz_env = getenv("TZ");
+    int env_changed = (tz_env != NULL) != tz_env_set ||
+                      (tz_env && strncmp(tz_env, tz_env_cached, sizeof(tz_env_cached) - 1) != 0);
+    struct stat st;
+    int have_stat = stat("/etc/localtime", &st) == 0;
+    int mtime_changed = have_stat && ((int64_t)st.st_mtim.tv_sec != tz_mtime_sec ||
+                                      (int64_t)st.st_mtim.tv_nsec != tz_mtime_nsec);
+    if (!tz_initialized || env_changed || mtime_changed) {
+        tzset();
+        tz_initialized = 1;
+        if (have_stat) {
+            tz_mtime_sec = (int64_t)st.st_mtim.tv_sec;
+            tz_mtime_nsec = (int64_t)st.st_mtim.tv_nsec;
+        }
+        if (tz_env) {
+            strncpy(tz_env_cached, tz_env, sizeof(tz_env_cached) - 1);
+            tz_env_cached[sizeof(tz_env_cached) - 1] = 0;
+            tz_env_set = 1;
+        } else {
+            tz_env_cached[0] = 0;
+            tz_env_set = 0;
+        }
+    }
     time_t now = time(NULL);
     struct tm tm;
-    if (now == (time_t)-1 || !localtime_r(&now, &tm)) return -1;
+    int ok = (now != (time_t)-1 && localtime_r(&now, &tm) != NULL);
+    pthread_mutex_unlock(&localtime_mu);
+    if (!ok) return -1;
     *out = (OsLocalTime){ tm.tm_hour, tm.tm_min, tm.tm_wday, tm.tm_mon, tm.tm_mday, tm.tm_sec, tm.tm_year + 1900 };
     return 0;
+}
+
+void omarchy_os_keyboard_notify(const uint8_t *path, size_t n, const uint8_t *data, size_t len)
+{
+    struct sockaddr_un addr = { .sun_family = AF_UNIX };
+    if (!n || n >= sizeof(addr.sun_path) || memchr(path, 0, n)) return;
+    memcpy(addr.sun_path, path, n);
+    int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) return;
+    (void)sendto(fd, data, len, MSG_NOSIGNAL, (struct sockaddr *)&addr, sizeof(addr));
+    close(fd);
 }
 
 uint64_t omarchy_os_monotonic_ms(void)
@@ -298,6 +343,20 @@ static int follow_stat(const uint8_t *path, size_t len, struct stat *st)
     int rc = stat(s, st) < 0 ? -errno : 0;
     free(s);
     return rc;
+}
+
+int32_t omarchy_os_statvfs(const uint8_t *path, size_t len, uint64_t *total, uint64_t *avail)
+{
+    if (!path || !len || !total || !avail || memchr(path, 0, len)) return 0;
+    char *name = strndup((const char *)path, len);
+    if (!name) return 0;
+    struct statvfs st;
+    int rc = statvfs(name, &st);
+    free(name);
+    if (rc) return 0;
+    *total = (uint64_t)st.f_blocks * st.f_frsize;
+    *avail = (uint64_t)st.f_bavail * st.f_frsize;
+    return 1;
 }
 
 int32_t omarchy_os_stat_mtime_size(const uint8_t *path, size_t len, int64_t *pair, size_t n)
@@ -587,7 +646,22 @@ static int exec_child(char *const argv[], char *const env[], const char *path, c
     }
 }
 
-static pid_t launch(char *const argv[], const char *cwd, int input, int output, int timed, int merge)
+static char **override_environment(char *const inherited[], char *entry, size_t key_len)
+{
+    size_t count = 0;
+    while (inherited[count]) ++count;
+    char **env = calloc(count + 2, sizeof(*env));
+    if (!env) return NULL;
+    size_t n = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (strncmp(inherited[i], entry, key_len + 1) != 0) env[n++] = inherited[i];
+    }
+    env[n++] = entry;
+    return env;
+}
+
+static pid_t launch_with_env(char *const argv[], const char *cwd, int input, int output,
+                             int timed, int merge, char *env_entry, size_t env_key_len)
 {
     int ack[2] = { -1, -1 };
     int null_fd = -1;
@@ -595,7 +669,14 @@ static pid_t launch(char *const argv[], const char *cwd, int input, int output, 
     char *candidate = NULL;
     char *empty[] = { NULL };
     char **env = environ ? environ : empty;
-    if (timed) env = command_environment(env);
+    int free_env = 0;
+    if (timed) {
+        env = command_environment(env);
+        free_env = 1;
+    } else if (env_entry) {
+        env = override_environment(env, env_entry, env_key_len);
+        free_env = 1;
+    }
     if (!env) return -ENOMEM;
     pid_t pid = -ENOMEM;
     if (!strchr(argv[0], '/')) {
@@ -662,8 +743,13 @@ static pid_t launch(char *const argv[], const char *cwd, int input, int output, 
 done:
     if (null_fd >= 0) close(null_fd);
     free(candidate);
-    if (timed) free(env);
+    if (free_env) free(env);
     return pid;
+}
+
+static pid_t launch(char *const argv[], const char *cwd, int input, int output, int timed, int merge)
+{
+    return launch_with_env(argv, cwd, input, output, timed, merge, NULL, 0);
 }
 
 // Only detached applications belong to the hardware worker's reaper.
@@ -852,10 +938,51 @@ int32_t omarchy_os_child_alive(int32_t pid)
     return pid > 0 && wait_for(pid, NULL, WNOHANG) == 0;
 }
 
+int32_t omarchy_os_powerd_send(const uint8_t *cmd, size_t len)
+{
+    if (!cmd || len == 0 || len > 120) return -EINVAL;
+    const char *sock_path = getenv("OMARCHY_POWERD_SOCK");
+    if (!sock_path || !*sock_path) sock_path = "/run/omarchy-powerd.sock";
+    struct sockaddr_un addr;
+    int size = unix_address(&addr, (const uint8_t *)sock_path, strlen(sock_path));
+    if (size < 0) return size;
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -errno;
+    struct timeval tv = { .tv_sec = 0, .tv_usec = 250000 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    if (connect(fd, (struct sockaddr *)&addr, (socklen_t)size) < 0)
+        return close_error(fd);
+    char buf[128];
+    memcpy(buf, cmd, len);
+    size_t total = len;
+    if (buf[total - 1] != '\n') buf[total++] = '\n';
+    size_t sent = 0;
+    while (sent < total) {
+        ssize_t n = send(fd, buf + sent, total - sent, MSG_NOSIGNAL);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return close_error(fd);
+        }
+        if (n == 0) return close_error(fd);
+        sent += (size_t)n;
+    }
+    char reply[64];
+    ssize_t rn;
+    do {
+        rn = recv(fd, reply, sizeof(reply) - 1, 0);
+    } while (rn < 0 && errno == EINTR);
+    int err = (rn < 0) ? -errno : 0;
+    close(fd);
+    if (rn < 0) return err;
+    reply[rn] = '\0';
+    return strncmp(reply, "ok", 2) == 0 ? 0 : -EIO;
+}
+
 int32_t omarchy_os_inhibit_start(int32_t *pair, size_t len)
 {
     if (!pair || len < 2) return -EINVAL;
-    char *argv[] = { "systemd-inhibit", "--what=idle", "--mode=block",
+    char *argv[] = { "systemd-inhibit", "--what=idle:sleep", "--mode=block",
                      "--why=Omarchy Stay Awake", "cat", NULL };
     int ends[2];
     int rc = make_pipe(ends);
@@ -984,6 +1111,146 @@ void omarchy_os_stream_close(int32_t pid, int32_t fd)
     omarchy_os_inhibit_stop(pid, fd);
 }
 
+int32_t omarchy_os_pid(void)
+{
+    return (int32_t)getpid();
+}
+
+int32_t omarchy_os_is_executable(const uint8_t *path, size_t len)
+{
+    char *s = path_string(path, len);
+    if (!s) return 0;
+    struct stat st;
+    int ok = stat(s, &st) == 0 && S_ISREG(st.st_mode) && access(s, X_OK) == 0;
+    free(s);
+    return ok ? 1 : 0;
+}
+
+int32_t omarchy_os_spawn_pipe(const uint8_t *packed, size_t len, int32_t argc,
+                              const uint8_t *env_key, size_t key_len,
+                              const uint8_t *env_val, size_t val_len,
+                              int32_t capture_stdout, int32_t *pair, size_t pair_len)
+{
+    if (!pair || pair_len < 2) return -EINVAL;
+    pair[0] = -1;
+    pair[1] = -1;
+    char **argv = unpack_argv(packed, len, argc);
+    if (!argv) return -EINVAL;
+    char *env_entry = NULL;
+    if (key_len > 0) {
+        if (!env_key || memchr(env_key, 0, key_len) || memchr(env_key, '=', key_len) ||
+            (val_len > 0 && (!env_val || memchr(env_val, 0, val_len))) ||
+            key_len > SIZE_MAX - 2 || val_len > SIZE_MAX - 2 - key_len) {
+            free_argv(argv);
+            return -EINVAL;
+        }
+        env_entry = malloc(key_len + val_len + 2);
+        if (!env_entry) {
+            free_argv(argv);
+            return -ENOMEM;
+        }
+        memcpy(env_entry, env_key, key_len);
+        env_entry[key_len] = '=';
+        if (val_len > 0) memcpy(env_entry + key_len + 1, env_val, val_len);
+        env_entry[key_len + 1 + val_len] = '\0';
+    }
+    int ends[2] = { -1, -1 };
+    if (capture_stdout) {
+        int rc = make_pipe(ends);
+        if (rc < 0) {
+            free(env_entry);
+            free_argv(argv);
+            return rc;
+        }
+        int flags = fcntl(ends[0], F_GETFL);
+        if (flags < 0 || fcntl(ends[0], F_SETFL, flags | O_NONBLOCK) < 0) {
+            int err = errno;
+            close(ends[0]);
+            close(ends[1]);
+            free(env_entry);
+            free_argv(argv);
+            return -err;
+        }
+    }
+    pid_t pid = launch_with_env(argv, NULL, -1, capture_stdout ? ends[1] : -1, 0, 0, env_entry, key_len);
+    free(env_entry);
+    free_argv(argv);
+    if (capture_stdout) close(ends[1]);
+    if (pid < 0) {
+        if (capture_stdout) close(ends[0]);
+        return pid;
+    }
+    pair[0] = (int32_t)pid;
+    pair[1] = capture_stdout ? (int32_t)ends[0] : -1;
+    return 0;
+}
+
+int32_t omarchy_os_child_signal(int32_t pid, int32_t signo)
+{
+    if (pid <= 1) return -EINVAL;
+    int sig;
+    if (signo == 2) sig = SIGINT;
+    else if (signo == 9) sig = SIGKILL;
+    else if (signo == 15) sig = SIGTERM;
+    else return -EINVAL;
+    if (sig == SIGINT) {
+        return kill((pid_t)pid, sig) < 0 ? -errno : 0;
+    }
+    int rc_pg = kill(-(pid_t)pid, sig);
+    int rc_p = kill((pid_t)pid, sig);
+    if (rc_pg < 0 && rc_p < 0) return -errno;
+    return 0;
+}
+
+int32_t omarchy_os_child_try_wait(int32_t pid, int32_t *exit_code, size_t len)
+{
+    if (pid <= 1 || !exit_code || len < 1) return -EINVAL;
+    int status = 0;
+    pid_t rc = wait_for((pid_t)pid, &status, WNOHANG);
+    if (rc == 0) return 0;
+    if (rc == (pid_t)pid) {
+        *exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+        return 1;
+    }
+    return -errno;
+}
+
+int32_t omarchy_os_read_wav_tail(const uint8_t *path, size_t len, uint8_t *out, size_t cap)
+{
+    if (!out || cap < 2) return -EINVAL;
+    if (cap > INT32_MAX) cap = INT32_MAX;
+    char *s = path_string(path, len);
+    if (!s) return -errno;
+    int fd = open(s, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    free(s);
+    if (fd < 0) return -errno;
+    struct stat st;
+    if (fstat(fd, &st) < 0) {
+        int err = errno;
+        close(fd);
+        return -err;
+    }
+    if (st.st_size <= 44) {
+        close(fd);
+        return 0;
+    }
+    off_t pcm_bytes = (st.st_size - 44) & ~(off_t)1;
+    size_t want = (uint64_t)pcm_bytes < (uint64_t)cap ? (size_t)pcm_bytes : cap;
+    want &= ~(size_t)1;
+    if (want == 0) {
+        close(fd);
+        return 0;
+    }
+    off_t offset = 44 + pcm_bytes - (off_t)want;
+    ssize_t n;
+    do {
+        n = pread(fd, out, want, offset);
+    } while (n < 0 && errno == EINTR);
+    int err = errno;
+    close(fd);
+    return n < 0 ? -err : (int32_t)n;
+}
+
 // Native integration fixture. Always use a private session bus, even if the
 // test runner inherited the address of a real desktop session.
 static char *saved_session;
@@ -1022,4 +1289,91 @@ int32_t omarchy_os_test_bus_start(void)
     }
     omarchy_os_test_bus_stop();
     return 0;
+}
+
+static void put_le32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xffu);
+    p[1] = (uint8_t)((v >> 8) & 0xffu);
+    p[2] = (uint8_t)((v >> 16) & 0xffu);
+    p[3] = (uint8_t)((v >> 24) & 0xffu);
+}
+
+int32_t omarchy_os_snapshot_wav(const uint8_t *src_path, size_t src_len,
+                                const uint8_t *dst_path, size_t dst_len)
+{
+    char *src = path_string(src_path, src_len);
+    if (!src) return -errno;
+    char *dst = path_string(dst_path, dst_len);
+    if (!dst) { free(src); return -errno; }
+    int sfd = open(src, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    free(src);
+    if (sfd < 0) { free(dst); return -errno; }
+    struct stat st;
+    if (fstat(sfd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_size <= 44) {
+        close(sfd); free(dst); return 0;
+    }
+    /* Cap at 4 MiB (~2 min of 16 kHz mono s16le) */
+    size_t want = (size_t)st.st_size;
+    if (want > 4u * 1024u * 1024u) want = 4u * 1024u * 1024u;
+    want &= ~(size_t)1;
+    uint8_t *buf = malloc(want);
+    if (!buf) { close(sfd); free(dst); return -ENOMEM; }
+    size_t got = 0;
+    while (got < want) {
+        ssize_t n = read(sfd, buf + got, want - got);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        got += (size_t)n;
+    }
+    close(sfd);
+    got &= ~(size_t)1;
+    if (got <= 44 || memcmp(buf, "RIFF", 4) != 0 || memcmp(buf + 8, "WAVE", 4) != 0) {
+        free(buf); free(dst); return 0;
+    }
+    /* Patch RIFF total size and locate the 'data' chunk header to patch its size. */
+    put_le32(buf + 4, (uint32_t)(got - 8));
+    size_t off = 12;
+    int patched = 0;
+    while (off + 8 <= got && off < 512) {
+        if (memcmp(buf + off, "data", 4) == 0) {
+            put_le32(buf + off + 4, (uint32_t)(got - (off + 8)));
+            patched = 1;
+            break;
+        }
+        uint32_t csz = (uint32_t)buf[off + 4] | ((uint32_t)buf[off + 5] << 8)
+                     | ((uint32_t)buf[off + 6] << 16) | ((uint32_t)buf[off + 7] << 24);
+        if (csz > got || off + 8 + csz > got) break;
+        off += 8 + csz + (csz & 1u);
+    }
+    if (!patched && got > 44) {
+        put_le32(buf + 40, (uint32_t)(got - 44));
+    }
+    char tmp[4096];
+    int tn = snprintf(tmp, sizeof(tmp), "%s.tmp", dst);
+    if (tn <= 0 || (size_t)tn >= sizeof(tmp)) {
+        free(buf); free(dst); return -ENAMETOOLONG;
+    }
+    int dfd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (dfd < 0) {
+        int err = errno;
+        free(buf); free(dst); return -err;
+    }
+    size_t pos = 0;
+    int good = 1;
+    while (pos < got) {
+        ssize_t wr = write(dfd, buf + pos, got - pos);
+        if (wr < 0 && errno == EINTR) continue;
+        if (wr <= 0) { good = 0; break; }
+        pos += (size_t)wr;
+    }
+    if (close(dfd) != 0) good = 0;
+    free(buf);
+    if (!good || rename(tmp, dst) != 0) {
+        unlink(tmp);
+        free(dst);
+        return -EIO;
+    }
+    free(dst);
+    return (int32_t)got;
 }

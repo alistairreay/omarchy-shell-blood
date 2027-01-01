@@ -1,0 +1,276 @@
+namespace omarchy_shell
+
+priv fn settings_meter(mut p: Painter,t: Theme,g: Ground,b: Rect,fraction: f32,color: u32) {
+    ui_block(mut p,t,b,0.0,mix_rgb(g.base,g.text,0.15))
+    if fraction > 0.0 { ui_block(mut p,t,rect(b.x,b.y,b.w*std.f32.min(fraction,1.0),b.h),0.0,color) }
+}
+
+priv fn settings_pair(mut p: Painter,m: Model,b: Rect,label: str,value: str,badge: bool = false) needs { GlSys } {
+    let t: view Theme = m.theme
+    let g = settings_frame(mut p,t,b,false)
+    let left = rect(b.x+12.0,b.y,b.w*0.45-12.0,b.h)
+    let right = rect(b.x+b.w*0.46,b.y,b.w*0.54-12.0,b.h)
+    if badge {
+        // Wave 13.8: fixed cached font sizes avoid per-row painter_fitted FreeType loops
+        // and glyph-atlas exhaustion that throttled Shortcuts scrolling to ~3 FPS.
+        ui_block(mut p,t,rect_inset(left,6.0),0.0,theme_elevated_rgb(t))
+        ui_clipped(mut p,rect_inset(left,9.0),label,t.font.body_small,theme_hue_on(t,t.palette.accent,theme_elevated_rgb(t)))
+        ui_clipped(mut p,right,value,t.font.body,g.text)
+    } else {
+        ui_clipped(mut p,left,label,t.font.body,g.subtext(t))
+        let size = painter_fitted(mut p,right.w,value,t.font.body)
+        today_right(mut p,right,value,size,g.text)
+    }
+}
+
+priv fn settings_display(mut p: Painter,m: Model,mut hits: Vec<Hit>,body: Rect) needs { GlSys } {
+    let t: view Theme = m.theme
+    let hw: view Hardware = m.hw
+    let b = body
+    settings_section(mut p,m,b,"Brightness")
+    b.y += 28.0
+    control_level(mut p,m,mut hits,b.y,.Brightness,false,b.x,b.w)
+    b.y += 54.0
+    let grp = rect(b.x, b.y, b.w, 138.0)
+    let dg = settings_group_bg(mut p, t, grp)
+    settings_group_toggle_row(mut p, m, mut hits, rect(b.x, b.y, b.w, 46.0), dg, "Auto-Brightness", .AutoBrightness, hw.auto_brightness, false)
+    settings_group_toggle_row(mut p, m, mut hits, rect(b.x, b.y + 46.0, b.w, 46.0), dg, "Rotation Lock", .RotationLock, m.rotation_locked, true)
+    settings_group_toggle_row(mut p, m, mut hits, rect(b.x, b.y + 92.0, b.w, 46.0), dg, "Night Light", .NightLight, hw.night_light, true)
+    b.y += 150.0
+    settings_section(mut p,m,b,"Text Size")
+    b.y += 28.0
+    let sizes: Vec<u8> = [9,10,11,12,14,16,20]
+    let cols = if b.w < 332.0 { 4u64 } else { 7u64 }
+    for i in 0..sizes.len() {
+        if i == cols { b.y += 50.0 }
+        page_choice(mut p,m,mut hits,settings_segment(b,cols,i%cols),.TextSize(sizes[i]),"${sizes[i]}",hw.text_size == sizes[i])
+    }
+    b.y += 54.0
+    b.h = 84.0
+    let g = settings_frame(mut p,t,b,false)
+    let size = hw.text_size.to_f32()
+    ui_centered(mut p,rect(b.x+10.0,b.y+6.0,b.w-20.0,38.0),"Aa Bb 0123",size*1.4,g.hue(t,t.palette.accent))
+    ui_centered(mut p,rect(b.x+10.0,b.y+44.0,b.w-20.0,30.0),"The quick brown fox jumps over the lazy dog",size,g.text)
+    b.y += 94.0
+    let _ = settings_frame(mut p,t,b,false)
+    let orientation = if m.home.w > m.home.h { "Landscape" } else { "Portrait" }
+    let info: Vec<(str,str)> = [("Resolution","${m.home.w.to_u32()*2} × ${m.home.h.to_u32()*2}"),("Scale","2× Retina"),("Refresh","60 Hz"),("Orientation",move orientation)]
+    for i in 0..4 {
+        let x = b.x+(i%2).to_f32()*b.w*0.5
+        let y = b.y+6.0+(i/2).to_f32()*36.0
+        ui_caption(mut p,rect(x+12.0,y,b.w*0.5-24.0,15.0),info[i].0,t.font.caption,g.subtext(t))
+        ui_caption(mut p,rect(x+12.0,y+15.0,b.w*0.5-24.0,19.0),info[i].1,t.font.body,g.text)
+    }
+}
+
+priv fn settings_duration(seconds: u32,with_lock: bool) -> str {
+    if seconds == 0 { return if with_lock { "With lock" } else { "Never" } }
+    if seconds%60 == 0 { "${seconds/60} min" } else { "$seconds sec" }
+}
+
+priv fn settings_idle(mut p: Painter,m: Model,mut hits: Vec<Hit>,r: Rect,lock: bool) needs { GlSys } {
+    let t: view Theme = m.theme
+    let a: view SettingsState = m.settings
+    let b = rect(r.x,r.y,r.w,58.0)
+    let g = settings_frame(mut p,t,b,false)
+    let value = settings_duration(if lock { a.lock } else { a.blank },!lock && a.lock > 0)
+    let ink = if m.awake { g.subtext(t) } else { g.text }
+    ui_caption(mut p,rect(b.x+14.0,b.y+4.0,b.w-116.0,if m.awake { 26.0 } else { 50.0 }),
+        if lock { "Auto-Lock After" } else { "Screen Off After" },t.font.body,ink)
+    if m.awake { ui_caption(mut p,rect(b.x+14.0,b.y+30.0,b.w-116.0,20.0),"Ignored while Stay Awake is on",t.font.caption,ink) }
+    today_right(mut p,rect(b.x+b.w-104.0,b.y,90.0,b.h),value,t.font.body_small,if m.awake { ink } else { g.hue(t,t.palette.accent) })
+    ui_hit(mut hits,b,if lock { .SettingsCycleLock } else { .SettingsCycleBlank })
+}
+
+priv fn settings_watts(hw: Hardware) -> str {
+    let n = (hw.power_mw.to_u64()+50)/100
+    "${n/10}.${n%10}W"
+}
+
+priv fn settings_lp_group_row(mut p: Painter, m: Model, mut hits: Vec<Hit>, pane: Rect, row: Rect, g: Ground,
+    title: str, subtitle: str, action: UiAction, on: bool, divider: bool) needs { GlSys } {
+    if !intersects(pane, row) { return }
+    if divider { settings_group_divider(mut p, g, row.x, row.y, row.w) }
+    let t: view Theme = m.theme
+    ui_clipped(mut p, rect(row.x + 16.0, row.y + 7.0, row.w - 82.0, 23.0), title, t.font.body, g.text)
+    ui_clipped(mut p, rect(row.x + 16.0, row.y + 30.0, row.w - 82.0, 20.0), subtitle, t.font.caption, g.subtext(t))
+    settings_draw_switch(mut p, t, g, row.x + row.w - 54.0, row.y + row.h * 0.5, on, false)
+    ui_hit(mut hits, row, action)
+}
+
+priv fn settings_lp_toggle(mut p: Painter, m: Model, mut hits: Vec<Hit>, pane: Rect, row: Rect,
+    title: str, subtitle: str, action: UiAction, on: bool, amber: bool = false) needs { GlSys } {
+    if !intersects(pane, row) { return }
+    let t: view Theme = m.theme
+    let g = settings_frame(mut p, t, row, amber && on)
+    ui_clipped(mut p, rect(row.x + 16.0, row.y + 7.0, row.w - 82.0, 23.0), title, t.font.body, g.text)
+    ui_clipped(mut p, rect(row.x + 16.0, row.y + 30.0, row.w - 82.0, 20.0), subtitle, t.font.caption, g.subtext(t))
+    settings_draw_switch(mut p, t, g, row.x + row.w - 54.0, row.y + row.h * 0.5, on, amber)
+    ui_hit(mut hits, row, action)
+}
+
+priv fn settings_power(mut p: Painter,m: Model,mut hits: Vec<Hit>,pane: Rect) needs { GlSys } {
+    let t: view Theme = m.theme
+    let hw: view Hardware = m.hw
+    let lp = m.low_power
+    let b = settings_body(m,pane)
+    b.h = 154.0
+    let g = settings_frame(mut p,t,b,false)
+    let color = g.hue(t,t.palette.accent)
+    let status = if hw.status == "Full" { "Full" }
+        else if hw.plugged && hw.plugged_draining { "Plugged in (draining)" }
+        else if hw.plugged && hw.status == "Charging" { "Charging" }
+        else if hw.plugged { "Plugged in" } else if hw.battery.is_some() { "Discharging" } else { "Unavailable" }
+    painter_draw_text(mut p,rect(b.x+16.0,b.y+8.0,100.0,42.0),hardware_battery_label(hw),30.0,g.text,false,true)
+    today_right(mut p,rect(b.x+112.0,b.y+8.0,b.w-128.0,42.0),"$status · ${settings_watts(hw)}",t.font.body,color)
+    settings_meter(mut p,t,g,rect(b.x+16.0,b.y+56.0,b.w-32.0,14.0),(hw.battery ?? 0).to_f32()/100.0,if lp.enabled { LOW_POWER_AMBER_RGB } else { t.palette.accent })
+    let v = (hw.voltage_mv+5)/10
+    let volts = if v > 0 { "${v/100}.${clock_digits((v%100).to_i32())} V" } else { "—" }
+    let items: Vec<(str,str)> = [("Voltage",move volts),("Current","${hw.current_ma} mA")]
+    if hw.cycle_count is .Some(count) { items.push(("Cycles","$count")) }
+    if hw.battery_health_pct is .Some(health) { items.push(("Health","$health%")) }
+    for i in 0..items.len() {
+        let cell = grid_cell(rect(b.x+12.0,b.y+84.0,b.w-24.0,56.0),items.len(),i,56.0)
+        ui_block(mut p,t,cell,0.0,theme_elevated_rgb(t))
+        let ink = theme_text_on(t,g.text,theme_elevated_rgb(t))
+        ui_centered(mut p,rect(cell.x+3.0,cell.y+5.0,cell.w-6.0,21.0),items[i].0,t.font.caption,ink)
+        ui_centered(mut p,rect(cell.x+3.0,cell.y+26.0,cell.w-6.0,24.0),items[i].1,t.font.body,ink)
+    }
+    b.h = 46.0
+    b.y += 164.0
+    if intersects(pane, b) {
+        settings_toggle(mut p,m,mut hits,b,"Battery percentage in bar",.ToggleBatteryPercentage,m.battery_percentage)
+        ui_battery(mut p,g,hw,b.x+b.w-124.0,b.y+23.0,1.25,m.battery_percentage,m.low_power.enabled)
+    }
+    b.y += 54.0
+    settings_section(mut p,m,b,"Power Profile")
+    b.y += 34.0
+    let order = [1u64,0u64,2u64]
+    let names = ["Power Saver","Balanced","Performance"]
+    for i in 0..3 {
+        let cell = settings_segment(b,3,i)
+        cell.h = 62.0
+        if intersects(pane, cell) {
+            let active = hw.power_profile == profile_name(order[i])
+            let tile = settings_frame(mut p,t,cell,active)
+            let action = UiAction.Profile(order[i])
+            control_icon(mut p,m,action,cell.x+cell.w*0.5,cell.y+17.0,if active { color } else { tile.text },tile.base)
+            ui_centered(mut p,rect(cell.x+4.0,cell.y+31.0,cell.w-8.0,24.0),names[i],t.font.body_small,tile.text)
+            ui_hit(mut hits,cell,action)
+        }
+    }
+    b.y += 72.0
+    if intersects(pane, rect(b.x, b.y, b.w, 46.0)) {
+        settings_toggle(mut p,m,mut hits,rect(b.x,b.y,b.w,46.0),"Stay Awake",.Awake,m.awake)
+    }
+    b.y += 54.0
+    if intersects(pane, rect(b.x, b.y, b.w, 58.0)) {
+        settings_idle(mut p,m,mut hits,rect(b.x,b.y,b.w,46.0),false)
+    }
+    b.y += 68.0
+    settings_section(mut p,m,b,"Low Power Mode")
+    b.y += 28.0
+    let active_count = lowpower_active_levers(lp)
+    let master_sub = if lp.enabled { "Active · $active_count/6 power savers enabled" } else { "Off · $active_count/6 power savers configured" }
+    settings_lp_toggle(mut p, m, mut hits, pane, rect(b.x, b.y, b.w, 60.0), "Low Power Mode", master_sub, .LowPower, lp.enabled, true)
+    b.y += 70.0
+    settings_lp_toggle(mut p, m, mut hits, pane, rect(b.x, b.y, b.w, 56.0),
+        "Cap Brightness at ${lp.brightness_cap_pct}%", "Limits display peak brightness when active", .LowPowerCapBrightness, lp.cap_brightness)
+    b.y += 62.0
+    let presets: Vec<u8> = [40, 50, 60]
+    let cap_row = rect(b.x, b.y, b.w, 44.0)
+    if intersects(pane, cap_row) {
+        for i in 0..presets.len() {
+            let pct = presets[i]
+            let seg = settings_segment(cap_row, 3, i)
+            page_choice(mut p, m, mut hits, seg, .LowPowerBrightnessCap(pct), "$pct%", lp.brightness_cap_pct == pct)
+        }
+    }
+    b.y += 54.0
+    let levers_grp = rect(b.x, b.y, b.w, 56.0 * 5.0)
+    if intersects(pane, levers_grp) {
+        let lg = settings_group_bg(mut p, t, levers_grp)
+        settings_lp_group_row(mut p, m, mut hits, pane, rect(b.x, b.y, b.w, 56.0), lg,
+            "Pause Background Daemons", "Omaweb, Cast bridge, rotation sensor", .LowPowerPauseDaemons, lp.pause_daemons, false)
+        settings_lp_group_row(mut p, m, mut hits, pane, rect(b.x, b.y + 56.0, b.w, 56.0), lg,
+            "Disable Idle Bluetooth", "Keeps active BT audio & keyboard connected", .LowPowerDisableBtIdle, lp.disable_bt_idle, true)
+        settings_lp_group_row(mut p, m, mut hits, pane, rect(b.x, b.y + 112.0, b.w, 56.0), lg,
+            "OmaTube Eco Playback (720p30 + Burst Wi-Fi)", "Caps video stream & batches Wi-Fi radio", .LowPowerOmatubeEco, lp.omatube_eco, true)
+        settings_lp_group_row(mut p, m, mut hits, pane, rect(b.x, b.y + 168.0, b.w, 56.0), lg,
+            "Reduce Motion & Shell Animations", "Shortens & snaps spring & drawer animations", .LowPowerReduceMotion, lp.reduce_motion, true)
+        settings_lp_group_row(mut p, m, mut hits, pane, rect(b.x, b.y + 224.0, b.w, 56.0), lg,
+            "Faster Screen Off & Sleep (90s)", "Locks & turns screen off after 90s idle", .LowPowerAggressiveSleep, lp.aggressive_sleep, true)
+    }
+}
+
+priv fn settings_radios(mut p: Painter,m: Model,mut hits: Vec<Hit>,pane: Rect,wifi: bool) needs { GlSys } {
+    let b = settings_body(m,pane)
+    let t: view Theme = m.theme
+    let hw: view Hardware = m.hw
+    let bt: view BtModalState = m.bt_modal
+    let net: view WifiModalState = m.wifi_modal
+    if wifi { settings_toggle(mut p,m,mut hits,b,"Wi-Fi",.Wifi,hw.wifi) }
+    else { settings_toggle(mut p,m,mut hits,b,"Bluetooth",.Bluetooth,hw.bluetooth) }
+    b.y += 54.0
+    let scanning = if wifi { net.scanning } else { bt.scanning }
+    page_choice(mut p,m,mut hits,settings_segment(b,2,0),if wifi { .WifiRescan } else { .BtToggleScan },
+        if scanning { if wifi { "Scanning…" } else { "Stop" } } else { "Scan" },scanning)
+    page_choice(mut p,m,mut hits,settings_segment(b,2,1),if wifi { .SettingsOpenWifi } else { .SettingsOpenBt },"Full Modal",false)
+    b.y += 54.0
+    let error = if wifi { net.error.clone() } else { bt.error.clone() }
+    if error is .Some(msg) { settings_section(mut p,m,b,msg); b.y += 34.0 }
+    b.h = 50.0
+    if wifi {
+        if !hw.wifi { return }
+        if !hw.ssid.is_empty() {
+            let g = settings_frame(mut p,t,b,true)
+            icon_signal(mut p,b.x+24.0,b.y+25.0,g.hue(t,t.palette.accent),g.base,hw.signal)
+            ui_caption(mut p,rect(b.x+46.0,b.y,b.w-152.0,b.h),"${hw.ssid} · ${hw.signal}%",t.font.body,g.text)
+            let index = net.networks.len()
+            for i in 0..net.networks.len() { if net.networks[i].ssid == hw.ssid { index = i } }
+            let button = rect(b.x+b.w-102.0,b.y+3.0,98.0,44.0)
+            ui_centered(mut p,button,"Disconnect",t.font.body_small,g.hue(t,t.palette.red))
+            ui_hit(mut hits,button,.WifiDisconnect(index))
+            b.y += 56.0
+        }
+        settings_section(mut p,m,b,"Networks")
+        b.y += 34.0
+        for i in 0..net.networks.len() {
+            let n: view WifiNetwork = net.networks[i]
+            if intersects(pane,b) {
+                let g = settings_frame(mut p,t,b,false)
+                let secure = wifi_net_is_secured(n)
+                let active = n.active || n.ssid == hw.ssid
+                icon_signal(mut p,b.x+24.0,b.y+25.0,g.text,g.base,n.signal)
+                if secure { icon_lock(mut p,b.x+b.w-24.0,b.y+25.0,g.subtext(t),g.base) }
+                let status = if net.busy_ssid == .Some(n.ssid.clone()) { "Working…" } else if active { "Connected" }
+                    else if net.saved_ssids.contains(n.ssid) { "Saved" } else if secure { n.security.clone() } else { "Open" }
+                ui_clipped(mut p,rect(b.x+46.0,b.y+3.0,b.w-94.0,24.0),n.ssid,t.font.body,g.text)
+                ui_caption(mut p,rect(b.x+46.0,b.y+26.0,b.w-94.0,20.0),"$status · ${n.signal}%",t.font.caption,g.subtext(t))
+                ui_hit(mut hits,b,if active { .WifiDisconnect(i) } else { .WifiSelect(i) })
+            }
+            b.y += 56.0
+        }
+    } else if hw.bluetooth {
+        for paired in [true,false] {
+            settings_section(mut p,m,b,if paired { "My Devices" } else { "Other Devices" })
+            b.y += 34.0
+            for i in 0..bt.devices.len() {
+                let d: view BtDevice = bt.devices[i]
+                if (d.connected || d.paired) != paired { continue }
+                if intersects(pane,b) {
+                    let g = settings_frame(mut p,t,b,false)
+                    icon_device(mut p,d.icon,b.x+24.0,b.y+25.0,g.text)
+                    ui_clipped(mut p,rect(b.x+46.0,b.y+3.0,b.w-152.0,24.0),bt_device_title(d),t.font.body,g.text)
+                    let state = if d.connected { "Connected" } else if d.paired { "Paired" } else { "Available" }
+                    if d.battery is .Some(level) { state.push(" · $level%") }
+                    ui_caption(mut p,rect(b.x+46.0,b.y+26.0,b.w-152.0,20.0),state,t.font.caption,g.subtext(t))
+                    let action = if bt.busy_mac == .Some(d.mac.clone()) { "Working…" } else if d.connected { "Disconnect" } else if d.paired { "Connect" } else { "Pair" }
+                    today_right(mut p,rect(b.x+b.w-100.0,b.y,84.0,b.h),action,t.font.body_small,g.hue(t,t.palette.accent))
+                    ui_hit(mut hits,b,.BtToggleDevice(i))
+                }
+                b.y += 56.0
+            }
+        }
+    }
+}

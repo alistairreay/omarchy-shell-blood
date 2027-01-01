@@ -73,13 +73,13 @@ priv fn card_icon(mut p: Painter, m: Model, n: NotifItem, r: Rect, g: Ground) {
         if (!n.app_icon.is_empty() && (app.icon == n.app_icon || app.id == n.app_icon))
             || (!n.desktop_entry.is_empty() && (app.id == n.desktop_entry || app.desktop_id == n.desktop_entry))
             || app.name == n.app_name || app.id == n.app_name {
-            if m.icons.slots.lookup(icon_key(app)) is .Some(slot) {
-                painter_rgba_icon(mut p,r,slot.u0,slot.v0,slot.u1,slot.v1,0xffffff,1.0,0.0)
+            if icon_slot(m.icons,icon_key(app)) is .Some(slot) {
+                painter_rgba_icon(mut p,r,slot.u0,slot.v0,slot.u1,slot.v1,0xffffff,1.0,ui_rounded(m.theme,r))
                 return
             }
         }
     }
-    painter_rect_rgba(mut p,r,ui_rounded(m.theme,r,11.0),g.text,0.08)
+    painter_rect_rgba(mut p,r,ui_rounded(m.theme,r),g.text,0.08)
     painter_rect(mut p,rect(r.x+12.0,r.y+9.0,16.0,17.0),ui_rounded(m.theme,r,8.0),g.text)
     painter_rect(mut p,rect(r.x+12.0,r.y+18.0,16.0,8.0),0.0,g.text)
     painter_rect(mut p,rect(r.x+9.0,r.y+24.0,22.0,3.0),ui_rounded(m.theme,r,1.5),g.text)
@@ -104,7 +104,7 @@ priv fn card_button(mut p: Painter, t: Theme, mut hits: Vec<Hit>, pressed: Optio
     r: Rect, action: UiAction, label: str, primary: bool) needs { GlSys } {
     let box = if pressed == .Some(action) { rect_inset(r,2.0) } else { r }
     if primary { ui_primary(mut p,t,box,label) }
-    else { ui_pill(mut p,t,box,label,theme_elevated_rgb(t),t.palette.foreground,true) }
+    else { ui_pill(mut p,t,box,label,theme_elevated_rgb(t),t.notifications.text,false) }
     ui_hit(mut hits,r,action)
 }
 
@@ -112,7 +112,9 @@ priv fn notif_card(mut p: Painter, m: Model, n: NotifItem, r: Rect, pressed: Opt
     let t: view Theme = m.theme
     let g = ground_panel(.Notif,t)
     let edge = t.controls.normal_border
-    painter_border_rgba(mut p,r,ui_rounded(t,r,16.0),g.base,1.0,edge.rgb,edge.alpha,1.0/p.scale)
+    let bg = t.notifications.background
+    let hairline = if t.controls.border_width > 0.0 { 1.0/p.scale } else { 0.0 }
+    painter_border_rgba(mut p,r,ui_rounded(t,r),bg.rgb,bg.alpha,edge.rgb,edge.alpha,hairline)
     ui_hit(mut hits,r,.Card(n.id))
     card_icon(mut p,m,n,rect(r.x+12.0,r.y+12.0,40.0,40.0),g)
     let x = r.x+62.0
@@ -124,7 +126,10 @@ priv fn notif_card(mut p: Painter, m: Model, n: NotifItem, r: Rect, pressed: Opt
     painter_center(mut p,rect(r.x+r.w-99.0,y,54.0,20.0),stamp,11.0,hue)
     painter_draw_text(mut p,rect(x,y+16.0,r.w-108.0,22.0),n.summary,16.0,g.text,false,true)
     let dismiss = rect(r.x+r.w-44.0,r.y,44.0,44.0)
-    if pressed == .Some(.Dismiss(n.id)) { painter_rect_rgba(mut p,rect_inset(dismiss,6.0),16.0,g.text,0.16) }
+    if pressed == .Some(.Dismiss(n.id)) {
+        let box = rect_inset(dismiss,6.0)
+        painter_rect_rgba(mut p,box,ui_rounded(t,box),g.text,0.16)
+    }
     painter_center(mut p,dismiss,"×",22.0,g.text)
     ui_hit(mut hits,dismiss,.Dismiss(n.id))
     if !n.body.is_empty() { card_body(mut p,n.body,rect(x,y+38.0,r.w-74.0,54.0),hue) }
@@ -145,7 +150,7 @@ priv fn notif_card(mut p: Painter, m: Model, n: NotifItem, r: Rect, pressed: Opt
     if n.inline_reply {
         let active = m.notes.reply_id == n.id
         let box = rect(r.x+12.0,row,r.w-96.0,44.0)
-        ui_outlined(mut p,t,box,11.0,theme_elevated_rgb(t),if active { t.palette.accent } else { hue })
+        ui_outlined(mut p,t,box,theme_elevated_rgb(t),if active { t.palette.accent } else { edge.rgb })
         painter_label(mut p,rect_inset(box,9.0),if active { "${m.notes.reply}|" } else { "Reply…" },14.0,g.text)
         ui_hit(mut hits,box,.ReplyFocus(n.id))
         card_button(mut p,t,mut hits,pressed,rect(r.x+r.w-80.0,row,68.0,44.0),.ReplySend(n.id),"Send",true)
@@ -162,13 +167,14 @@ pub fn ui_toast_draw(mut p: Painter, m: Model, pressed: Option<UiAction>, mut hi
         let w = (p.w-8.0)*scale
         let r = rect((p.w-w)*0.5+store.swipe.x.pos,4.0+dy*(1.0-a)+store.swipe.y.pos,w,card_height(n)*scale)
         p.opacity = a*swipe_fade(store.swipe)
-        painter_shadow_alpha(mut p,rect(r.x,r.y+7.0,r.w,r.h),16.0,8.0,0,0.35)
+        painter_shadow_alpha(mut p,rect(r.x,r.y+7.0,r.w,r.h),ui_rounded(m.theme,r),8.0,0,0.35)
         if store.stack {
             let depth = 0u32
             for old in store.items {
                 if !old.banner || old.id == n.id { continue }
                 depth += 1
-                painter_rect_rgba(mut p,rect(r.x+8.0*depth.to_f32(),r.y+r.h-12.0, r.w-16.0*depth.to_f32(),18.0),9.0,
+                let peek = rect(r.x+8.0*depth.to_f32(),r.y+r.h-12.0,r.w-16.0*depth.to_f32(),18.0)
+                painter_rect_rgba(mut p,peek,ui_rounded(m.theme,peek),
                     ground_panel(.Notif,m.theme).base,0.8)
                 if depth == 2 { break }
             }

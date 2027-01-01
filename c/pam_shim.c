@@ -4,6 +4,7 @@
 #include <string.h>
 #include <errno.h>
 #include <unistd.h>
+#include <fcntl.h>
 #include <pwd.h>
 #include <dlfcn.h>
 #include <spawn.h>
@@ -124,10 +125,21 @@ int32_t omarchy_pam_helper(const uint8_t *secret, size_t n)
     if (socketpair(AF_UNIX,SOCK_STREAM | SOCK_CLOEXEC,0,fd)) return -1;
     pid_t pid;
     posix_spawn_file_actions_t acts;
+    posix_spawnattr_t attr;
     int rc = posix_spawn_file_actions_init(&acts);
     if (!rc) {
-        rc = posix_spawn_file_actions_adddup2(&acts,fd[1],STDIN_FILENO);
-        if (!rc) rc = posix_spawn(&pid,args[0],&acts,NULL,args,environ);
+        int attr_rc = posix_spawnattr_init(&attr);
+        if (attr_rc) {
+            rc = attr_rc;
+        } else {
+            rc = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
+            if (!rc) rc = posix_spawnattr_setpgroup(&attr, 0);
+            if (!rc) rc = posix_spawn_file_actions_adddup2(&acts, fd[1], STDIN_FILENO);
+            if (!rc) rc = posix_spawn_file_actions_addopen(&acts, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+            if (!rc) rc = posix_spawn_file_actions_addopen(&acts, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+            if (!rc) rc = posix_spawn(&pid, args[0], &acts, &attr, args, environ);
+            posix_spawnattr_destroy(&attr);
+        }
         posix_spawn_file_actions_destroy(&acts);
     }
     close(fd[1]);
@@ -142,7 +154,7 @@ int32_t omarchy_pam_helper(const uint8_t *secret, size_t n)
         if (child < 0 && errno != EINTR) return -1;
         nanosleep(&(struct timespec){.tv_nsec=10000000},NULL);
     }
-    kill(pid,SIGKILL);
+    kill(-pid,SIGKILL);
     while (waitpid(pid,&status,0) < 0 && errno == EINTR) {}
     return -1;
 }

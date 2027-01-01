@@ -4,7 +4,8 @@
 static struct {
     uint32_t version, id;
     int pools, regions, buffers, commits, damage[4], invalid;
-    int margins, bottom, sizes;
+    int margins, bottom, sizes, zone;
+    uint32_t layer_height;
     int panel, roles, nulls, flushes, acks, scale, width, height, kb_off, attaches;
     void *vp, *scrim, *layers[2];
     void *callback, *front, *retired;
@@ -76,7 +77,16 @@ static void *trace_request(void *parent, uint32_t opcode, const Interface *type,
     }
     // Synthetic layer 4 belongs to surface 3.
     if (parent == PTR(4)) {
-        if (opcode == 0) wall_trace.sizes++;
+        if (opcode == 0 || opcode == 2) {
+            va_list args;
+            va_start(args, flags);
+            if (opcode == 0) {
+                wall_trace.sizes++;
+                (void)va_arg(args, unsigned);
+                wall_trace.layer_height = va_arg(args, unsigned);
+            } else wall_trace.zone = va_arg(args, int);
+            va_end(args);
+        }
         if (opcode == 3) {
             va_list args;
             va_start(args, flags);
@@ -110,7 +120,7 @@ static void *trace_request(void *parent, uint32_t opcode, const Interface *type,
 
 int32_t omarchy_wl_trace_begin(uint32_t version)
 {
-    static Interface types[4];
+    static Interface types[5];
     if (wl.lib || wl.proxy_marshal_flags || proxies || pending) return 0;
     memset(&wall_trace, 0, sizeof(wall_trace));
     wall_trace.version = version;
@@ -124,6 +134,7 @@ int32_t omarchy_wl_trace_begin(uint32_t version)
     wl.shm_pool_interface = types+1;
     wl.buffer_interface = types+2;
     wl.region_interface = types+3;
+    wl.surface_interface = types+4;
     return 1;
 }
 
@@ -154,6 +165,11 @@ int32_t omarchy_wl_trace_frame(int32_t frame, const int32_t *damage, size_t n)
     }
     memset(wall_trace.damage,0,sizeof(wall_trace.damage));
     return 1;
+}
+
+int32_t omarchy_wl_trace_zone(uint32_t height, int32_t zone)
+{
+    return !wall_trace.invalid && wall_trace.layer_height == height && wall_trace.zone == zone;
 }
 
 int32_t omarchy_wl_trace_layer(int32_t commits, int32_t sizes, int32_t bottom)
@@ -198,6 +214,13 @@ int32_t omarchy_wl_trace_panel_end(void)
     return ok;
 }
 
+int32_t omarchy_wl_trace_scrim_commits(void)
+{
+    if (wl.proxy_marshal_flags != trace_request || !wall_trace.panel || wall_trace.invalid ||
+        wall_trace.attaches != wall_trace.commits) return -1;
+    return wall_trace.commits;
+}
+
 int32_t omarchy_wl_verify_scrim(void)
 {
     if (!omarchy_wl_trace_panel_begin()) return 0;
@@ -206,8 +229,9 @@ int32_t omarchy_wl_verify_scrim(void)
     int ok = s && global_type(11) == &viewporter_interface &&
         omarchy_wl_scrim_present(id,3,1024,768,0xff8040,.5f) &&
         *s->pixels[0] == 0x80804020u &&
-        omarchy_wl_scrim_present(id,3,1024,768,0xff8040,.5f) && wall_trace.attaches == 1 &&
-        omarchy_wl_scrim_present(id,3,1024,768,0,.3f) &&
+        omarchy_wl_scrim_present(id,3,1024,768,0xff8040,.5f) &&
+        omarchy_wl_scrim_present(id,3,1024,768,0xff8040,.5004f) && omarchy_wl_trace_scrim_commits() == 1 &&
+        omarchy_wl_scrim_present(id,3,1024,768,0,.3f) && omarchy_wl_trace_scrim_commits() == 2 &&
         omarchy_wl_scrim_present(id,3,1024,768,0,.4f) &&
         !omarchy_wl_scrim_present(id,3,1024,768,0,.6f) && *s->pixels[0] == 0x80804020u;
     if (ok) {

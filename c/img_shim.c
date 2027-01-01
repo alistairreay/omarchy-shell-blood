@@ -4,9 +4,13 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <math.h>
+#include <pthread.h>
 #include <setjmp.h>
+#include <stdatomic.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -16,6 +20,7 @@
 typedef uint8_t byte;
 typedef uint32_t u32;
 extern int32_t omarchy_os_memfd_create(const byte *, size_t);
+extern int32_t omarchy_icon_sha256_hex(const uint8_t *, size_t, uint8_t *, size_t);
 
 static size_t pixels(u32 w, u32 h)
 {
@@ -404,25 +409,41 @@ done:
     return ok;
 }
 
+/* Static lazy dlopen handles (loaded once per process, never dlclosed) */
+
+typedef struct {
+    void *lib;
+    int (*begin)(void *, const void *, size_t);
+    int (*finish)(void *, const void *, void *, int, void *);
+    void (*release)(void *);
+} PngLib;
+
+static PngLib g_png;
+static pthread_once_t g_png_once = PTHREAD_ONCE_INIT;
+static void png_lib_init(void)
+{
+    g_png.lib = dlopen("libpng16.so.16", RTLD_LAZY | RTLD_LOCAL);
+    if (!g_png.lib) return;
+    g_png.begin = dlsym(g_png.lib, "png_image_begin_read_from_memory");
+    g_png.finish = dlsym(g_png.lib, "png_image_finish_read");
+    g_png.release = dlsym(g_png.lib, "png_image_free");
+}
+
 static int png_decode(Image *im, const byte *p, size_t n)
 {
-    void *lib = dlopen("libpng16.so.16", RTLD_LAZY | RTLD_LOCAL);
-    if (lib) {
+    pthread_once(&g_png_once, png_lib_init);
+    if (g_png.begin && g_png.finish && g_png.release) {
         struct {
             void *opaque;
             u32 version, w, h, format, flags, colors, error;
             char message[64];
         } png = { .version = 1 };
-        int (*begin)(void *, const void *, size_t) = dlsym(lib, "png_image_begin_read_from_memory");
-        int (*finish)(void *, const void *, void *, int, void *) = dlsym(lib, "png_image_finish_read");
-        void (*release)(void *) = dlsym(lib, "png_image_free");
         int ok = 0;
-        if (begin && finish && release && begin(&png, p, n)) {
+        if (g_png.begin(&png, p, n)) {
             png.format = 3; // PNG_FORMAT_RGBA
-            if (alloc_image(im, png.w, png.h)) ok = finish(&png, NULL, im->rgba, 0, NULL);
-            release(&png);
+            if (alloc_image(im, png.w, png.h)) ok = g_png.finish(&png, NULL, im->rgba, 0, NULL);
+            g_png.release(&png);
         }
-        dlclose(lib);
         if (ok) return 1;
         free(im->rgba); im->rgba = NULL;
     }
@@ -471,102 +492,549 @@ typedef struct {
 } Jpeg;
 static void jpeg_error(Jpeg *j) { longjmp(*j->jump, 1); }
 
-static int jpeg_read(void *lib, int version, Image *im, const byte *data, size_t n, Jpeg *j)
+typedef struct {
+    void *err, *mem, *progress;
+    jmp_buf *jump;
+    int decompress, state;
+    void *dest;
+    u32 w, h;
+    int components, color;
+    uint64_t tail[96];
+} JpegComp;
+static void jpeg_comp_error(JpegComp *j) { longjmp(*j->jump, 1); }
+
+typedef struct { int num, denom; } TjScalingFactor;
+enum { TJPF_RGBA = 7, TJPF_BGRA = 8, TJSAMP_420 = 2, TJFLAG_FASTDCT = 2048 };
+
+typedef struct {
+    void *lib;
+    void *(*init_dec)(void);
+    int (*header3)(void *, const byte *, unsigned long, int *, int *, int *, int *);
+    int (*decomp2)(void *, const byte *, unsigned long, byte *, int, int, int, int, int);
+    TjScalingFactor *(*scaling_factors)(int *);
+    int (*destroy)(void *);
+    void *(*init_comp)(void);
+    int (*comp2)(void *, const byte *, int, int, int, int, byte **, unsigned long *, int, int, int);
+    void (*tj_free)(byte *);
+} TurboLib;
+
+static TurboLib g_tj;
+static pthread_once_t g_tj_once = PTHREAD_ONCE_INIT;
+static void tj_lib_init(void)
 {
-    void *(*errors)(void *) = dlsym(lib, "jpeg_std_error");
-    void (*create)(Jpeg *, int, size_t) = dlsym(lib, "jpeg_CreateDecompress");
-    void (*source)(Jpeg *, const byte *, unsigned long) = dlsym(lib, "jpeg_mem_src");
-    int (*header)(Jpeg *, int) = dlsym(lib, "jpeg_read_header");
-    int (*start)(Jpeg *) = dlsym(lib, "jpeg_start_decompress");
-    u32 (*read_row)(Jpeg *, byte **, u32) = dlsym(lib, "jpeg_read_scanlines");
-    void (*destroy)(Jpeg *) = dlsym(lib, "jpeg_destroy_decompress");
-    if (!errors || !create || !source || !header || !start || !read_row || !destroy) return 0;
+    g_tj.lib = dlopen("libturbojpeg.so.0", RTLD_LAZY | RTLD_LOCAL);
+    if (!g_tj.lib) return;
+    g_tj.init_dec = dlsym(g_tj.lib, "tjInitDecompress");
+    g_tj.header3 = dlsym(g_tj.lib, "tjDecompressHeader3");
+    g_tj.decomp2 = dlsym(g_tj.lib, "tjDecompress2");
+    g_tj.scaling_factors = dlsym(g_tj.lib, "tjGetScalingFactors");
+    g_tj.destroy = dlsym(g_tj.lib, "tjDestroy");
+    g_tj.init_comp = dlsym(g_tj.lib, "tjInitCompress");
+    g_tj.comp2 = dlsym(g_tj.lib, "tjCompress2");
+    g_tj.tj_free = dlsym(g_tj.lib, "tjFree");
+}
+
+typedef struct {
+    void *lib;
+    int version;
+    int try_both;
+    void *(*errors)(void *);
+    void (*create_dec)(Jpeg *, int, size_t);
+    void (*mem_src)(Jpeg *, const byte *, unsigned long);
+    int (*read_header)(Jpeg *, int);
+    int (*start_dec)(Jpeg *);
+    u32 (*read_scanlines)(Jpeg *, byte **, u32);
+    void (*destroy_dec)(Jpeg *);
+    void (*create_comp)(JpegComp *, int, size_t);
+    void (*mem_dest)(JpegComp *, byte **, unsigned long *);
+    void (*set_defaults)(JpegComp *);
+    void (*set_quality)(JpegComp *, int, int);
+    void (*start_comp)(JpegComp *, int);
+    u32 (*write_scanlines)(JpegComp *, byte **, u32);
+    void (*finish_comp)(JpegComp *);
+    void (*destroy_comp)(JpegComp *);
+} JpegLib;
+
+static JpegLib g_jpeg;
+static pthread_once_t g_jpeg_once = PTHREAD_ONCE_INIT;
+static void jpeg_lib_init(void)
+{
+    const char *names[] = { "libjpeg.so.8", "libjpeg.so.62", "libjpeg.so" };
+    for (int i = 0; i < 3 && !g_jpeg.lib; i++) {
+        g_jpeg.lib = dlopen(names[i], RTLD_LAZY | RTLD_LOCAL);
+        if (g_jpeg.lib) {
+            g_jpeg.version = i ? 62 : 80;
+            g_jpeg.try_both = (i == 2);
+        }
+    }
+    if (!g_jpeg.lib) return;
+    g_jpeg.errors = dlsym(g_jpeg.lib, "jpeg_std_error");
+    g_jpeg.create_dec = dlsym(g_jpeg.lib, "jpeg_CreateDecompress");
+    g_jpeg.mem_src = dlsym(g_jpeg.lib, "jpeg_mem_src");
+    g_jpeg.read_header = dlsym(g_jpeg.lib, "jpeg_read_header");
+    g_jpeg.start_dec = dlsym(g_jpeg.lib, "jpeg_start_decompress");
+    g_jpeg.read_scanlines = dlsym(g_jpeg.lib, "jpeg_read_scanlines");
+    g_jpeg.destroy_dec = dlsym(g_jpeg.lib, "jpeg_destroy_decompress");
+    g_jpeg.create_comp = dlsym(g_jpeg.lib, "jpeg_CreateCompress");
+    g_jpeg.mem_dest = dlsym(g_jpeg.lib, "jpeg_mem_dest");
+    g_jpeg.set_defaults = dlsym(g_jpeg.lib, "jpeg_set_defaults");
+    g_jpeg.set_quality = dlsym(g_jpeg.lib, "jpeg_set_quality");
+    g_jpeg.start_comp = dlsym(g_jpeg.lib, "jpeg_start_compress");
+    g_jpeg.write_scanlines = dlsym(g_jpeg.lib, "jpeg_write_scanlines");
+    g_jpeg.finish_comp = dlsym(g_jpeg.lib, "jpeg_finish_compress");
+    g_jpeg.destroy_comp = dlsym(g_jpeg.lib, "jpeg_destroy_compress");
+}
+
+/* libwebp ABI v0x0209 structs (matches <webp/decode.h> on x86_64 & ARMv7) */
+#define OMARCHY_WEBP_ABI 0x0209
+typedef struct {
+    int width, height, has_alpha, has_animation, format;
+    uint32_t pad[5];
+} WebpFeatures;
+typedef struct { byte *rgba; int stride; size_t size; } WebpRgbaBuf;
+typedef struct {
+    byte *y, *u, *v, *a;
+    int y_stride, u_stride, v_stride, a_stride;
+    size_t y_size, u_size, v_size, a_size;
+} WebpYuvaBuf;
+typedef struct {
+    int colorspace;
+    int width, height, is_external_memory;
+    union { WebpRgbaBuf RGBA; WebpYuvaBuf YUVA; } u;
+    uint32_t pad[4];
+    byte *private_memory;
+} WebpDecBuf;
+typedef struct {
+    int bypass_filtering, no_fancy_upsampling;
+    int use_cropping, crop_left, crop_top, crop_width, crop_height;
+    int use_scaling, scaled_width, scaled_height;
+    int use_threads, dithering_strength, flip, alpha_dithering_strength;
+    uint32_t pad[5];
+} WebpDecOpts;
+typedef struct {
+    WebpFeatures input;
+    WebpDecBuf output;
+    WebpDecOpts options;
+} WebpDecCfg;
+
+typedef struct {
+    void *lib;
+    int (*get_info)(const byte *, size_t, int *, int *);
+    byte *(*decode_rgba)(const byte *, size_t, int *, int *);
+    void (*webp_free)(void *);
+    int (*init_cfg)(WebpDecCfg *, int);
+    int (*decode_cfg)(const byte *, size_t, WebpDecCfg *);
+    void (*free_dec_buf)(WebpDecBuf *);
+} WebpLib;
+
+static WebpLib g_webp;
+static pthread_once_t g_webp_once = PTHREAD_ONCE_INIT;
+static void webp_lib_init(void)
+{
+    const char *names[] = { "libwebp.so.7", "libwebp.so.6", "libwebp.so" };
+    for (int i = 0; i < 3 && !g_webp.lib; i++)
+        g_webp.lib = dlopen(names[i], RTLD_LAZY | RTLD_LOCAL);
+    if (!g_webp.lib) return;
+    g_webp.get_info = dlsym(g_webp.lib, "WebPGetInfo");
+    g_webp.decode_rgba = dlsym(g_webp.lib, "WebPDecodeRGBA");
+    g_webp.webp_free = dlsym(g_webp.lib, "WebPFree");
+    g_webp.init_cfg = dlsym(g_webp.lib, "WebPInitDecoderConfigInternal");
+    g_webp.decode_cfg = dlsym(g_webp.lib, "WebPDecode");
+    g_webp.free_dec_buf = dlsym(g_webp.lib, "WebPFreeDecBuffer");
+}
+
+static void cover_dims(u32 sw, u32 sh, u32 tw, u32 th, u32 *cw, u32 *ch)
+{
+    if (!sw || !sh || !tw || !th) { *cw = sw; *ch = sh; return; }
+    uint64_t a = (uint64_t)sw * th, b = (uint64_t)sh * tw;
+    u32 rw, rh;
+    if (a > b) {
+        rh = th;
+        rw = (u32)((a + sh - 1) / sh);
+    } else {
+        rw = tw;
+        rh = (u32)((b + sw - 1) / sw);
+    }
+    if (rw < tw) rw = tw;
+    if (rh < th) rh = th;
+    if (rw > sw) rw = sw;
+    if (rh > sh) rh = sh;
+    *cw = rw;
+    *ch = rh;
+}
+
+static int jpeg_read(int version, Image *im, const byte *data, size_t n, Jpeg *j)
+{
+    if (!g_jpeg.errors || !g_jpeg.create_dec || !g_jpeg.mem_src || !g_jpeg.read_header ||
+        !g_jpeg.start_dec || !g_jpeg.read_scanlines || !g_jpeg.destroy_dec) return 0;
     struct { void (*fatal)(Jpeg *); uint64_t rest[40]; } err;
     jmp_buf jump;
-    j->err = errors(&err); err.fatal = jpeg_error; j->jump = &jump;
+    j->err = g_jpeg.errors(&err); err.fatal = jpeg_error; j->jump = &jump;
     if (setjmp(jump)) {
-        if (j->mem) destroy(j);
+        if (j->mem) g_jpeg.destroy_dec(j);
         free(im->rgba); im->rgba = NULL;
         return 0;
     }
     size_t size = sizeof(void *) == 4 ? (version == 80 ? 488 : 464) : (version == 80 ? 656 : 632);
-    create(j, version, size);
-    source(j, data, n);
-    if (header(j, 1) != 1 || !alloc_image(im, j->w, j->h)) jpeg_error(j);
+    g_jpeg.create_dec(j, version, size);
+    g_jpeg.mem_src(j, data, n);
+    if (g_jpeg.read_header(j, 1) != 1 || !alloc_image(im, j->w, j->h)) jpeg_error(j);
     j->output = 2; // JCS_RGB
-    if (!start(j)) jpeg_error(j);
+    if (!g_jpeg.start_dec(j)) jpeg_error(j);
     for (u32 y = 0; y < im->h; y++) {
         byte *row = im->rgba + y * im->w * 4;
-        if (read_row(j, &row, 1) != 1) jpeg_error(j);
+        if (g_jpeg.read_scanlines(j, &row, 1) != 1) jpeg_error(j);
         for (u32 x = im->w; x--;) {
             memmove(row + x*4, row + x*3, 3);
             row[x*4+3] = 255;
         }
     }
-    destroy(j);
+    g_jpeg.destroy_dec(j);
     return 1;
 }
 
-static int turbo_decode(Image *im, const byte *data, size_t n)
+static int turbo_decode_ex(Image *im, const byte *data, size_t n, u32 tw, u32 th,
+                           int want_rgba, byte *direct_out)
 {
-    void *lib = dlopen("libturbojpeg.so.0", RTLD_LAZY | RTLD_LOCAL);
-    if (!lib) return 0;
-    void *(*init)(void) = dlsym(lib, "tjInitDecompress");
-    int (*header)(void *, const byte *, unsigned long, int *, int *, int *, int *) =
-        dlsym(lib, "tjDecompressHeader3");
-    int (*decode)(void *, const byte *, unsigned long, byte *, int, int, int, int, int) =
-        dlsym(lib, "tjDecompress2");
-    int (*destroy)(void *) = dlsym(lib, "tjDestroy");
-    void *ctx = init && header && decode && destroy ? init() : NULL;
-    int w, h, sampling, space, ok = 0;
-    if (ctx) {
-        // TJPF_BGRA guarantees an opaque high byte, unlike TJPF_BGRX.
-        if (!header(ctx, data, n, &w, &h, &sampling, &space) && w > 0 && h > 0 &&
-            alloc_image(im, w, h)) {
-            ok = !decode(ctx, data, n, im->rgba, w, 0, h, 8, 0);
-            if (ok) im->bgra = 1;
+    pthread_once(&g_tj_once, tj_lib_init);
+    if (!g_tj.init_dec || !g_tj.header3 || !g_tj.decomp2 || !g_tj.destroy) return 0;
+    void *ctx = g_tj.init_dec();
+    if (!ctx) return 0;
+    int w = 0, h = 0, sampling = 0, space = 0, ok = 0;
+    if (!g_tj.header3(ctx, data, n, &w, &h, &sampling, &space) && w > 0 && h > 0) {
+        int dw = w, dh = h, flags = 0;
+        if (tw > 0 && th > 0 && ((u32)w > tw || (u32)h > th) && g_tj.scaling_factors) {
+            u32 cw = tw, ch = th;
+            cover_dims((u32)w, (u32)h, tw, th, &cw, &ch);
+            int nf = 0;
+            TjScalingFactor *factors = g_tj.scaling_factors(&nf);
+            if (factors && nf > 0) {
+                for (int i = 0; i < nf; i++) {
+                    int num = factors[i].num, den = factors[i].denom;
+                    if (num <= 0 || den <= 0 || num > den) continue;
+                    int sw = (w * num + den - 1) / den;
+                    int sh = (h * num + den - 1) / den;
+                    if ((u32)sw >= cw && (u32)sh >= ch &&
+                        (uint64_t)sw * (uint64_t)sh < (uint64_t)dw * (uint64_t)dh) {
+                        dw = sw; dh = sh;
+                    }
+                }
+            }
+            flags = TJFLAG_FASTDCT;
+        }
+        int pf = want_rgba ? TJPF_RGBA : TJPF_BGRA;
+        if (direct_out && (u32)dw == tw && (u32)dh == th) {
+            ok = !g_tj.decomp2(ctx, data, n, direct_out, dw, 0, dh, pf, flags);
+            if (ok) { im->rgba = NULL; im->w = (u32)dw; im->h = (u32)dh; im->bgra = want_rgba ? 0 : 1; }
+        } else if (alloc_image(im, (u32)dw, (u32)dh)) {
+            ok = !g_tj.decomp2(ctx, data, n, im->rgba, dw, 0, dh, pf, flags);
+            if (ok) im->bgra = want_rgba ? 0 : 1;
             else { free(im->rgba); im->rgba = NULL; }
         }
-        destroy(ctx);
     }
-    dlclose(lib);
+    g_tj.destroy(ctx);
     return ok;
 }
 
-static int jpeg_decode(Image *im, const byte *data, size_t n)
+static int jpeg_decode_ex(Image *im, const byte *data, size_t n, u32 tw, u32 th,
+                          int want_rgba, byte *direct_out)
 {
-    if (turbo_decode(im, data, n)) return 1;
-    const char *names[] = { "libjpeg.so.8", "libjpeg.so.62", "libjpeg.so" };
-    for (int i = 0; i < 3; i++) {
-        void *lib = dlopen(names[i], RTLD_LAZY | RTLD_LOCAL);
-        if (!lib) continue;
-        Jpeg j = {0};
-        int ok = jpeg_read(lib, i ? 62 : 80, im, data, n, &j);
-        if (!ok && i == 2) {
-            memset(&j, 0, sizeof(j));
-            ok = jpeg_read(lib, 80, im, data, n, &j);
+    if (turbo_decode_ex(im, data, n, tw, th, want_rgba, direct_out)) return 1;
+    pthread_once(&g_jpeg_once, jpeg_lib_init);
+    if (!g_jpeg.lib) return 0;
+    Jpeg j = {0};
+    int ok = jpeg_read(g_jpeg.version, im, data, n, &j);
+    if (!ok && g_jpeg.try_both) {
+        memset(&j, 0, sizeof(j));
+        ok = jpeg_read(80, im, data, n, &j);
+    }
+    if (ok && direct_out && im->rgba && im->w == tw && im->h == th && !im->bgra) {
+        memcpy(direct_out, im->rgba, pixels(tw, th));
+        free(im->rgba);
+        im->rgba = NULL;
+    }
+    return ok;
+}
+
+static int webp_decode_ex(Image *im, const byte *data, size_t n, u32 tw, u32 th,
+                          int fast_thumb, void (**out_release)(void *))
+{
+    pthread_once(&g_webp_once, webp_lib_init);
+    if (!g_webp.lib || !g_webp.get_info) return 0;
+    int sw = 0, sh = 0;
+    if (!g_webp.get_info(data, n, &sw, &sh) || sw <= 0 || sh <= 0) return 0;
+    if (tw > 0 && th > 0 && ((u32)sw > tw || (u32)sh > th) &&
+        g_webp.init_cfg && g_webp.decode_cfg && g_webp.free_dec_buf) {
+        u32 cw = tw, ch = th;
+        cover_dims((u32)sw, (u32)sh, tw, th, &cw, &ch);
+        if (cw <= 4096 && ch <= 4096 && alloc_image(im, cw, ch)) {
+            WebpDecCfg cfg;
+            memset(&cfg, 0, sizeof(cfg));
+            if (g_webp.init_cfg(&cfg, OMARCHY_WEBP_ABI)) {
+                cfg.output.colorspace = 1; // MODE_RGBA
+                cfg.output.is_external_memory = 1;
+                cfg.output.u.RGBA.rgba = im->rgba;
+                cfg.output.u.RGBA.stride = (int)(cw * 4);
+                cfg.output.u.RGBA.size = pixels(cw, ch);
+                cfg.options.use_scaling = 1;
+                cfg.options.scaled_width = (int)cw;
+                cfg.options.scaled_height = (int)ch;
+                cfg.options.bypass_filtering = fast_thumb ? 1 : 0;
+                cfg.options.no_fancy_upsampling = fast_thumb ? 1 : 0;
+                cfg.options.use_threads = 1;
+                int st = g_webp.decode_cfg(data, n, &cfg);
+                g_webp.free_dec_buf(&cfg.output);
+                if (st == 0) {
+                    *out_release = free;
+                    return 1;
+                }
+            }
+            free(im->rgba);
+            im->rgba = NULL;
         }
-        dlclose(lib);
-        if (ok) return 1;
+    }
+    if (g_webp.decode_rgba && g_webp.webp_free &&
+        pixels((u32)sw, (u32)sh) && pixels((u32)sw, (u32)sh) <= 256u*1024*1024) {
+        im->rgba = g_webp.decode_rgba(data, n, &sw, &sh);
+        if (im->rgba) {
+            im->w = (u32)sw; im->h = (u32)sh;
+            *out_release = g_webp.webp_free;
+            return 1;
+        }
     }
     return 0;
 }
 
-int32_t omarchy_img_decode_wallpaper_shm(const byte *path, size_t len, u32 w, u32 h)
+static int jpeg_encode_rgba_q85(const byte *rgba, u32 w, u32 h, byte **out_buf,
+                                unsigned long *out_len, int *used_tj)
 {
-    size_t size = pixels(w, h);
-    if (!size || !path || !len || len == SIZE_MAX || memchr(path, 0, len)) return -1;
-    char *name = strndup((const char *)path, len);
-    if (!name) return -1;
+    *out_buf = NULL; *out_len = 0; *used_tj = 0;
+    pthread_once(&g_tj_once, tj_lib_init);
+    if (g_tj.init_comp && g_tj.comp2 && g_tj.destroy && g_tj.tj_free) {
+        void *ctx = g_tj.init_comp();
+        if (ctx) {
+            byte *buf = NULL;
+            unsigned long sz = 0;
+            int rc = g_tj.comp2(ctx, rgba, (int)w, (int)(w * 4), (int)h,
+                                TJPF_RGBA, &buf, &sz, TJSAMP_420, 85, TJFLAG_FASTDCT);
+            g_tj.destroy(ctx);
+            if (!rc && buf && sz > 0) {
+                *out_buf = buf; *out_len = sz; *used_tj = 1;
+                return 1;
+            }
+            if (buf) g_tj.tj_free(buf);
+        }
+    }
+    pthread_once(&g_jpeg_once, jpeg_lib_init);
+    if (!g_jpeg.lib || !g_jpeg.errors || !g_jpeg.create_comp || !g_jpeg.mem_dest ||
+        !g_jpeg.set_defaults || !g_jpeg.set_quality || !g_jpeg.start_comp ||
+        !g_jpeg.write_scanlines || !g_jpeg.finish_comp || !g_jpeg.destroy_comp) return 0;
+    byte *rgb_row = malloc((size_t)w * 3);
+    if (!rgb_row) return 0;
+    int versions[2] = { g_jpeg.version, g_jpeg.try_both ? 80 : 0 };
+    for (int vi = 0; vi < 2; vi++) {
+        int ver = versions[vi];
+        if (!ver) continue;
+        JpegComp j;
+        memset(&j, 0, sizeof(j));
+        struct { void (*fatal)(JpegComp *); uint64_t rest[40]; } err;
+        jmp_buf jump;
+        byte *buf = NULL;
+        unsigned long sz = 0;
+        j.err = g_jpeg.errors(&err); err.fatal = jpeg_comp_error; j.jump = &jump;
+        if (setjmp(jump)) {
+            if (j.mem) g_jpeg.destroy_comp(&j);
+            free(buf);
+            continue;
+        }
+        size_t csz = sizeof(void *) == 4 ? (ver == 80 ? 432 : 376) : (ver == 80 ? 584 : 520);
+        g_jpeg.create_comp(&j, ver, csz);
+        g_jpeg.mem_dest(&j, &buf, &sz);
+        j.w = w; j.h = h; j.components = 3; j.color = 2; // JCS_RGB
+        g_jpeg.set_defaults(&j);
+        g_jpeg.set_quality(&j, 85, 1);
+        g_jpeg.start_comp(&j, 1);
+        for (u32 y = 0; y < h; y++) {
+            const byte *src_row = rgba + (size_t)y * w * 4;
+            for (u32 x = 0; x < w; x++) {
+                rgb_row[x*3 + 0] = src_row[x*4 + 0];
+                rgb_row[x*3 + 1] = src_row[x*4 + 1];
+                rgb_row[x*3 + 2] = src_row[x*4 + 2];
+            }
+            byte *rp = rgb_row;
+            g_jpeg.write_scanlines(&j, &rp, 1);
+        }
+        g_jpeg.finish_comp(&j);
+        g_jpeg.destroy_comp(&j);
+        if (buf && sz > 0) {
+            free(rgb_row);
+            *out_buf = buf; *out_len = sz; *used_tj = 0;
+            return 1;
+        }
+        free(buf);
+    }
+    free(rgb_row);
+    return 0;
+}
+
+static u32 le16(const byte *p) { return (u32)p[1] << 8 | p[0]; }
+static u32 le32(const byte *p) { return le16(p+2) << 16 | le16(p); }
+
+// Windows BI_RGB. Rows are padded to four bytes, and a negative height
+// indicates top-down storage. The spare byte of BGRX is not an alpha channel.
+static void bmp_decode(Image *im, const byte *data, size_t n)
+{
+    if (n < 54 || le32(data+14) < 40 || le16(data+26) != 1 || le32(data+30)) return;
+    u32 offset = le32(data+10), w = le32(data+18), height = le32(data+22);
+    u32 h = height >> 31 ? 0u - height : height;
+    u32 bits = le16(data+28);
+    if (offset > n || offset < 54 || le32(data+14) > offset-14 || (bits != 24 && bits != 32) ||
+        !pixels(w,h)) return;
+    u32 step = bits / 8, stride = (w * step + 3) & ~3u;
+    if (h > (n-offset)/stride || !alloc_image(im,w,h)) return;
+    byte *dst = im->rgba;
+    for (u32 y = 0; y < h; ++y) {
+        const byte *row = data + offset + (height == h ? h-1-y : y) * stride;
+        for (u32 x = 0; x < w; ++x, row += step, dst += 4) {
+            dst[0] = row[2]; dst[1] = row[1]; dst[2] = row[0]; dst[3] = 255;
+        }
+    }
+}
+
+static int gif_frame(Image *im, Bits bits, int depth, const byte *palette, int colors,
+                     int transparent, u32 left, u32 top, u32 width, u32 height, int interlaced)
+{
+    uint16_t prefix[4096];
+    byte suffix[4096], stack[4096];
+    int clear = 1 << depth, next = clear + 2, size = depth + 1, prev = -1;
+    u32 x = 0, y = 0, pass = 0;
+    byte first = 0;
+    while (y < height) {
+        int code = (int)take(&bits, size);
+        if (bits.bad || code == clear + 1 || code > next) return 0;
+        if (code == clear) {
+            next = clear + 2; size = depth + 1; prev = -1;
+            continue;
+        }
+        int k = code, count = 0;
+        if (k == next) {
+            if (prev < 0) return 0;
+            stack[count++] = first;
+            k = prev;
+        }
+        // All dictionary entries refer to a lower code in this generation.
+        while (k >= clear + 2) {
+            stack[count++] = suffix[k];
+            k = prefix[k];
+        }
+        stack[count++] = first = (byte)k;
+        if (prev >= 0 && next < 4096) {
+            prefix[next] = (uint16_t)prev;
+            suffix[next++] = first;
+            if (next == (1 << size) && size < 12) ++size;
+        }
+        prev = code;
+        while (count) {
+            int index = stack[--count];
+            if (index >= colors || y >= height) return 0;
+            byte *pixel = im->rgba + ((top+y)*im->w+left+x)*4;
+            memcpy(pixel,palette+3*index,3);
+            pixel[3] = index == transparent ? 0 : 255;
+            if (++x == width) {
+                x = 0;
+                if (!interlaced) ++y;
+                else {
+                    static const u32 starts[] = {0,4,2,1}, steps[] = {8,8,4,2};
+                    y += steps[pass];
+                    while (y >= height && pass < 3) y = starts[++pass];
+                }
+            }
+        }
+    }
+    return 1;
+}
+
+// A still of the first GIF frame suffices for both wallpaper surfaces.
+// Compact the sub-blocks in place to avoid allocating a second bitstream.
+static void gif_decode(Image *im, byte *data, size_t n)
+{
+    if (n < 13) return;
+    u32 w = le16(data+6), h = le16(data+8);
+    int colors = data[10] & 128 ? 2 << (data[10] & 7) : 0;
+    int transparent = -1;
+    byte *palette = data+13, *end = data+n;
+    if (end-palette < colors*3) return;
+    byte *p = palette+colors*3;
+    while (end-p >= 2 && *p == 0x21) {
+        byte label = p[1];
+        p += 2;
+        if (label == 0xf9 && end-p >= 5 && *p == 4 && (p[1] & 1)) transparent = p[4];
+        while (p < end && *p) {
+            size_t len = *p++;
+            if ((size_t)(end-p) < len) return;
+            p += len;
+        }
+        if (p == end) return;
+        ++p;
+    }
+    if (end-p < 10 || *p != 0x2c) return;
+    u32 left = le16(p+1), top = le16(p+3), width = le16(p+5), height = le16(p+7);
+    if (!width || !height || left+width > w || top+height > h) return;
+    byte flags = p[9];
+    p += 10;
+    if (flags & 128) {
+        colors = 2 << (flags & 7);
+        if (end-p < colors*3) return;
+        palette = p;
+        p += colors*3;
+    }
+    if (!colors || p == end || *p < 2 || *p > 8) return;
+    int depth = *p++;
+    byte *stream = p, *out = p;
+    while (p < end && *p) {
+        size_t len = *p++;
+        if ((size_t)(end-p) < len) return;
+        memmove(out,p,len);
+        out += len;
+        p += len;
+    }
+    if (p == end || out == stream || !alloc_image(im,w,h)) return;
+    if (width != w || height != h) memset(im->rgba,0,pixels(w,h));
+    Bits bits = {.p = stream, .end = out};
+    if (!gif_frame(im,bits,depth,palette,colors,transparent,left,top,width,height,flags & 64)) {
+        free(im->rgba);
+        im->rgba = NULL;
+    }
+}
+
+static void thumb_scale(const Image *im, byte *dst, u32 w, u32 h)
+{
+    const double step = fmin((double)im->w / w, (double)im->h / h);
+    for (u32 y = 0; y < h; y++) {
+        Sample r = sample(y, im->h, h, step);
+        const byte *a = im->rgba + 4 * im->w * r.lo;
+        const byte *b = im->rgba + 4 * im->w * r.hi;
+        for (u32 x = 0; x < w; x++, dst += 4) {
+            Sample c = sample(x, im->w, w, step);
+            for (int i = 0; i < 4; i++) {
+                float top = a[c.lo*4+i]*(1-c.f) + a[c.hi*4+i]*c.f;
+                float bot = b[c.lo*4+i]*(1-c.f) + b[c.hi*4+i]*c.f;
+                dst[im->bgra && i < 3 ? 2-i : i] = (byte)(top*(1-r.f) + bot*r.f + 0.5f);
+            }
+        }
+    }
+}
+
+static byte *read_entire_file(const char *path, size_t max_bytes, size_t *out_len)
+{
     int file;
-    do { file = open(name, O_RDONLY | O_CLOEXEC | O_NONBLOCK); } while (file < 0 && errno == EINTR);
-    free(name);
-    if (file < 0) return -1;
+    do { file = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK); } while (file < 0 && errno == EINTR);
+    if (file < 0) return NULL;
     struct stat st;
     byte *data = NULL;
     size_t n = 0;
-    if (!fstat(file, &st) && S_ISREG(st.st_mode) && st.st_size >= 12 && st.st_size <= 256*1024*1024) {
-        n = st.st_size;
+    if (!fstat(file, &st) && S_ISREG(st.st_mode) && st.st_size >= 12 && (size_t)st.st_size <= max_bytes) {
+        n = (size_t)st.st_size;
         data = malloc(n);
     }
     if (data) {
@@ -574,34 +1042,326 @@ int32_t omarchy_img_decode_wallpaper_shm(const byte *path, size_t len, u32 w, u3
             ssize_t count = read(file, data + pos, n - pos);
             if (count < 0 && errno == EINTR) continue;
             if (count <= 0) { free(data); data = NULL; break; }
-            pos += count;
+            pos += (size_t)count;
         }
     }
     close(file);
-    if (!data) return -1;
-    Image im = {0};
-    void *lib = NULL;
-    void (*release)(void *) = free;
-    if (!memcmp(data, signature, 8)) png_decode(&im, data, n);
-    else if (data[0] == 255 && data[1] == 216) jpeg_decode(&im, data, n);
-    else if (!memcmp(data, "RIFF", 4) && !memcmp(data+8, "WEBP", 4)) {
-        const char *names[] = { "libwebp.so.7", "libwebp.so.6", "libwebp.so" };
-        for (int i = 0; i < 3 && !lib; i++) lib = dlopen(names[i], RTLD_LAZY | RTLD_LOCAL);
-        if (lib) {
-            byte *(*decode)(const byte *, size_t, int *, int *) = dlsym(lib, "WebPDecodeRGBA");
-            int (*info)(const byte *, size_t, int *, int *) = dlsym(lib, "WebPGetInfo");
-            release = dlsym(lib, "WebPFree");
-            int sw = 0, sh = 0;
-            if (decode && release && info && info(data, n, &sw, &sh) &&
-                pixels(sw, sh) && pixels(sw, sh) <= 256u*1024*1024) {
-                im.rgba = decode(data, n, &sw, &sh);
-                im.w = sw; im.h = sh;
-            }
+    if (data) *out_len = n;
+    return data;
+}
+
+static int mkdir_p(const char *dir)
+{
+    char tmp[PATH_MAX];
+    size_t len = strlen(dir);
+    if (!len || len >= sizeof(tmp)) return -1;
+    memcpy(tmp, dir, len + 1);
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
+            *p = '/';
+        }
+    }
+    return (mkdir(tmp, 0755) == 0 || errno == EEXIST) ? 0 : -1;
+}
+
+static int thumb_key_for_real(const char *real, long long fsize, u32 w, u32 h, char out_hex[65])
+{
+    char input[PATH_MAX + 64];
+    int n = snprintf(input, sizeof(input), "%s\n%lld\n%ux%u\n", real, fsize, w, h);
+    if (n <= 0 || (size_t)n >= sizeof(input)) return 0;
+    if (omarchy_icon_sha256_hex((const byte *)input, (size_t)n, (byte *)out_hex, 65) != 64) return 0;
+    out_hex[64] = '\0';
+    return 1;
+}
+
+/* Exact key formula: sha256_hex("<realpath>\n<size_bytes>\n<w>x<h>\n") (64 lowercase hex chars). */
+int32_t omarchy_img_thumb_cache_key(const byte *path, size_t len, u32 w, u32 h,
+                                    byte *out_hex, size_t cap)
+{
+    if (!path || !len || len == SIZE_MAX || memchr(path, 0, len) || !out_hex || cap < 64 || !w || !h)
+        return -1;
+    char *name = strndup((const char *)path, len);
+    if (!name) return -1;
+    char real[PATH_MAX];
+    char *resolved = realpath(name, real);
+    free(name);
+    if (!resolved) return -1;
+    struct stat st;
+    if (stat(real, &st) != 0 || !S_ISREG(st.st_mode)) return -1;
+    char hex[65];
+    if (!thumb_key_for_real(real, (long long)st.st_size, w, h, hex)) return -1;
+    memcpy(out_hex, hex, 64);
+    return 64;
+}
+
+static int extract_theme_slug_basename(const char *real, char *slug, size_t slug_cap,
+                                       char *base, size_t base_cap)
+{
+    const char *p = strstr(real, "/themes/");
+    if (!p) return 0;
+    p += 8;
+    const char *bg = strstr(p, "/backgrounds/");
+    if (!bg || bg == p) return 0;
+    size_t slen = (size_t)(bg - p);
+    if (slen >= slug_cap || memchr(p, '/', slen)) return 0;
+    const char *bn = bg + 13;
+    size_t blen = strlen(bn);
+    if (!blen || blen >= base_cap || strchr(bn, '/')) return 0;
+    memcpy(slug, p, slen); slug[slen] = '\0';
+    memcpy(base, bn, blen + 1);
+    return 1;
+}
+
+enum { OMTH_MAGIC = 0x48544D4Fu };
+typedef struct { u32 magic, w, h, mtime_lo; } OmthHeader;
+
+static int try_load_cached_thumb_omth(const char *cache_path, u32 w, u32 h, byte *out,
+                                      int check_mtime, uint32_t src_mtime_lo)
+{
+    size_t need = pixels(w, h);
+    if (!need) return 0;
+    size_t n = 0;
+    byte *data = read_entire_file(cache_path, sizeof(OmthHeader) + need + 16, &n);
+    if (!data) return 0;
+    int ok = 0;
+    if (n == sizeof(OmthHeader) + need) {
+        OmthHeader hdr;
+        memcpy(&hdr, data, sizeof(hdr));
+        if (hdr.magic == OMTH_MAGIC && hdr.w == w && hdr.h == h &&
+            (!check_mtime || hdr.mtime_lo == src_mtime_lo)) {
+            memcpy(out, data + sizeof(hdr), need);
+            ok = 1;
         }
     }
     free(data);
+    return ok;
+}
+
+static int try_load_cached_thumb_jpg(const char *cache_path, u32 w, u32 h, byte *out,
+                                     int check_mtime, time_t src_mtime)
+{
+    if (check_mtime) {
+        struct stat cst;
+        if (stat(cache_path, &cst) != 0 || cst.st_mtime < src_mtime) return 0;
+    }
+    size_t n = 0;
+    byte *data = read_entire_file(cache_path, 4u * 1024 * 1024, &n);
+    if (!data) return 0;
+    int ok = 0;
+    if (n >= 4 && data[0] == 255 && data[1] == 216) {
+        Image im = {0};
+        if (jpeg_decode_ex(&im, data, n, w, h, 1, out)) {
+            if (im.rgba) {
+                thumb_scale(&im, out, w, h);
+                free(im.rgba);
+            }
+            ok = 1;
+        }
+    }
+    free(data);
+    return ok;
+}
+
+static atomic_uint g_tmp_seq = 0;
+
+static void write_user_thumb_omth(const char *user_dir, const char *key,
+                                  const byte *rgba, u32 w, u32 h, uint32_t mtime_lo)
+{
+    if (!user_dir[0] || !key[0] || w < 64 || h < 64) return;
+    size_t nbytes = pixels(w, h);
+    if (!nbytes || mkdir_p(user_dir) != 0) return;
+    char tmp_path[PATH_MAX], dst_path[PATH_MAX];
+    unsigned seq = atomic_fetch_add(&g_tmp_seq, 1);
+    int tn = snprintf(tmp_path, sizeof(tmp_path), "%s/%s.omth.tmp.%ld.%u",
+                      user_dir, key, (long)getpid(), seq);
+    int dn = snprintf(dst_path, sizeof(dst_path), "%s/%s.omth", user_dir, key);
+    if (tn <= 0 || (size_t)tn >= sizeof(tmp_path) || dn <= 0 || (size_t)dn >= sizeof(dst_path)) return;
+    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) return;
+    OmthHeader hdr = { OMTH_MAGIC, w, h, mtime_lo };
+    int good = 1;
+    for (size_t pos = 0; pos < sizeof(hdr);) {
+        ssize_t wr = write(fd, (const byte *)&hdr + pos, sizeof(hdr) - pos);
+        if (wr < 0 && errno == EINTR) continue;
+        if (wr <= 0) { good = 0; break; }
+        pos += (size_t)wr;
+    }
+    for (size_t pos = 0; good && pos < nbytes;) {
+        ssize_t wr = write(fd, rgba + pos, nbytes - pos);
+        if (wr < 0 && errno == EINTR) continue;
+        if (wr <= 0) { good = 0; break; }
+        pos += (size_t)wr;
+    }
+    if (close(fd) != 0) good = 0;
+    if (good) {
+        if (rename(tmp_path, dst_path) != 0) unlink(tmp_path);
+    } else {
+        unlink(tmp_path);
+    }
+}
+
+static void write_user_thumb_cache(const char *user_dir, const char *key,
+                                   const byte *rgba, u32 w, u32 h, uint32_t mtime_lo)
+{
+    if (!user_dir[0] || !key[0] || w < 64 || h < 64) return;
+    size_t nbytes = pixels(w, h);
+    int has_alpha = 0;
+    for (size_t i = 3; i < nbytes; i += 4) {
+        if (rgba[i] != 255) { has_alpha = 1; break; }
+    }
+    if (has_alpha) {
+        write_user_thumb_omth(user_dir, key, rgba, w, h, mtime_lo);
+        return;
+    }
+    byte *jpg = NULL;
+    unsigned long jpg_len = 0;
+    int used_tj = 0;
+    if (!jpeg_encode_rgba_q85(rgba, w, h, &jpg, &jpg_len, &used_tj)) return;
+    if (mkdir_p(user_dir) == 0) {
+        char tmp_path[PATH_MAX], dst_path[PATH_MAX];
+        unsigned seq = atomic_fetch_add(&g_tmp_seq, 1);
+        int tn = snprintf(tmp_path, sizeof(tmp_path), "%s/%s.tmp.%ld.%u",
+                          user_dir, key, (long)getpid(), seq);
+        int dn = snprintf(dst_path, sizeof(dst_path), "%s/%s.jpg", user_dir, key);
+        if (tn > 0 && (size_t)tn < sizeof(tmp_path) && dn > 0 && (size_t)dn < sizeof(dst_path)) {
+            int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+            if (fd >= 0) {
+                size_t pos = 0;
+                int good = 1;
+                while (pos < (size_t)jpg_len) {
+                    ssize_t wr = write(fd, jpg + pos, (size_t)jpg_len - pos);
+                    if (wr < 0 && errno == EINTR) continue;
+                    if (wr <= 0) { good = 0; break; }
+                    pos += (size_t)wr;
+                }
+                if (close(fd) != 0) good = 0;
+                if (good) {
+                    if (rename(tmp_path, dst_path) != 0) unlink(tmp_path);
+                } else {
+                    unlink(tmp_path);
+                }
+            }
+        }
+    }
+    if (used_tj && g_tj.tj_free) g_tj.tj_free(jpg);
+    else free(jpg);
+}
+
+static void resolve_user_thumb_dir(char out_dir[PATH_MAX], char legacy_dir[PATH_MAX])
+{
+    out_dir[0] = '\0';
+    legacy_dir[0] = '\0';
+    const char *xdg = getenv("XDG_CACHE_HOME");
+    if (xdg && xdg[0]) {
+        int n = snprintf(out_dir, PATH_MAX, "%s/omarchy-shell/thumbs", xdg);
+        if (n <= 0 || (size_t)n >= PATH_MAX) out_dir[0] = '\0';
+        int ln = snprintf(legacy_dir, PATH_MAX, "%s/omarchy/thumbs", xdg);
+        if (ln <= 0 || (size_t)ln >= PATH_MAX) legacy_dir[0] = '\0';
+        return;
+    }
+    const char *home = getenv("HOME");
+    if (home && home[0]) {
+        int n = snprintf(out_dir, PATH_MAX, "%s/.cache/omarchy-shell/thumbs", home);
+        if (n <= 0 || (size_t)n >= PATH_MAX) out_dir[0] = '\0';
+        int ln = snprintf(legacy_dir, PATH_MAX, "%s/.cache/omarchy/thumbs", home);
+        if (ln <= 0 || (size_t)ln >= PATH_MAX) legacy_dir[0] = '\0';
+    }
+}
+
+static int decode_image_ex(const byte *path, size_t len, u32 w, u32 h, byte *thumb,
+                           const char *sys_override, const char *user_override)
+{
+    size_t size = pixels(w, h);
+    if (!size || !path || !len || len == SIZE_MAX || memchr(path, 0, len)) return -1;
+    char *name = strndup((const char *)path, len);
+    if (!name) return -1;
+
+    char real[PATH_MAX];
+    char key[65] = {0};
+    char user_cache_dir[PATH_MAX] = {0};
+    char legacy_cache_dir[PATH_MAX] = {0};
+    int have_key = 0;
+    time_t src_mtime = 0;
+    uint32_t src_mtime_lo = 0;
+    int check_user_mtime = (user_override == NULL);
+
+    if (thumb && realpath(name, real)) {
+        struct stat st;
+        if (stat(real, &st) == 0 && S_ISREG(st.st_mode) &&
+            thumb_key_for_real(real, (long long)st.st_size, w, h, key)) {
+            have_key = 1;
+            src_mtime = st.st_mtime;
+            src_mtime_lo = (uint32_t)st.st_mtime;
+            const char *sys_dir = (sys_override && sys_override[0]) ? sys_override : getenv("OMARCHY_THUMB_CACHE_DIR");
+            if (!sys_dir || !sys_dir[0]) sys_dir = "/usr/share/omarchy/thumb-cache";
+            char cand[PATH_MAX];
+            int cn = snprintf(cand, sizeof(cand), "%s/%s.jpg", sys_dir, key);
+            if (cn > 0 && (size_t)cn < sizeof(cand) && try_load_cached_thumb_jpg(cand, w, h, thumb, 0, 0)) {
+                free(name);
+                return 0;
+            }
+            if (w == 320 && h == 240) {
+                char slug[128], base[256];
+                if (extract_theme_slug_basename(real, slug, sizeof(slug), base, sizeof(base))) {
+                    cn = snprintf(cand, sizeof(cand), "%s/%s__%s.jpg", sys_dir, slug, base);
+                    if (cn > 0 && (size_t)cn < sizeof(cand) && try_load_cached_thumb_jpg(cand, w, h, thumb, 0, 0)) {
+                        free(name);
+                        return 0;
+                    }
+                }
+            }
+            if (user_override) {
+                if (user_override[0] && strlen(user_override) < PATH_MAX)
+                    strcpy(user_cache_dir, user_override);
+            } else {
+                resolve_user_thumb_dir(user_cache_dir, legacy_cache_dir);
+            }
+            if (user_cache_dir[0]) {
+                cn = snprintf(cand, sizeof(cand), "%s/%s.omth", user_cache_dir, key);
+                if (cn > 0 && (size_t)cn < sizeof(cand) && try_load_cached_thumb_omth(cand, w, h, thumb, check_user_mtime, src_mtime_lo)) {
+                    free(name);
+                    return 0;
+                }
+                cn = snprintf(cand, sizeof(cand), "%s/%s.jpg", user_cache_dir, key);
+                if (cn > 0 && (size_t)cn < sizeof(cand) && try_load_cached_thumb_jpg(cand, w, h, thumb, check_user_mtime, src_mtime)) {
+                    free(name);
+                    return 0;
+                }
+            }
+            if (legacy_cache_dir[0]) {
+                cn = snprintf(cand, sizeof(cand), "%s/%s.jpg", legacy_cache_dir, key);
+                if (cn > 0 && (size_t)cn < sizeof(cand) && try_load_cached_thumb_jpg(cand, w, h, thumb, check_user_mtime, src_mtime)) {
+                    free(name);
+                    return 0;
+                }
+            }
+        }
+    }
+
+    size_t n = 0;
+    byte *data = read_entire_file(name, 256u * 1024 * 1024, &n);
+    free(name);
+    if (!data) return -1;
+
+    Image im = {0};
+    void (*release)(void *) = free;
+    if (!memcmp(data, signature, 8)) png_decode(&im, data, n);
+    else if (data[0] == 255 && data[1] == 216) jpeg_decode_ex(&im, data, n, w, h, thumb != NULL, NULL);
+    else if (!memcmp(data, "BM", 2)) bmp_decode(&im, data, n);
+    else if (!memcmp(data, "GIF87a", 6) || !memcmp(data, "GIF89a", 6)) gif_decode(&im, data, n);
+    else if (!memcmp(data, "RIFF", 4) && !memcmp(data+8, "WEBP", 4))
+        webp_decode_ex(&im, data, n, w, h, thumb != NULL, &release);
+    free(data);
+
     int fd = -1;
-    if (im.rgba) {
+    if (im.rgba && thumb) {
+        thumb_scale(&im, thumb, w, h);
+        release(im.rgba);
+        if (have_key && user_cache_dir[0]) write_user_thumb_cache(user_cache_dir, key, thumb, w, h, src_mtime_lo);
+        fd = 0;
+    } else if (im.rgba) {
         byte *dst;
         fd = map_frame(size, &dst);
         if (fd >= 0) {
@@ -610,7 +1370,182 @@ int32_t omarchy_img_decode_wallpaper_shm(const byte *path, size_t len, u32 w, u3
         }
         release(im.rgba);
     }
-    if (lib) dlclose(lib);
+    return fd;
+}
+
+int32_t omarchy_img_decode_wallpaper_shm(const byte *path, size_t len, u32 w, u32 h)
+{
+    return decode_image_ex(path, len, w, h, NULL, NULL, NULL);
+}
+
+int32_t omarchy_img_decode_thumb_rgba(const byte *path, size_t len, u32 w, u32 h,
+                                      byte *out, size_t cap)
+{
+    size_t n = pixels(w, h);
+    if (!out || !n || n > cap || n > INT32_MAX) return 0;
+    return decode_image_ex(path, len, w, h, out, NULL, NULL) == 0 ? (int32_t)n : 0;
+}
+
+int32_t omarchy_img_decode_thumb_rgba_in(const byte *path, size_t len, u32 w, u32 h,
+                                         const byte *sys_dir, size_t sys_len,
+                                         const byte *user_dir, size_t user_len,
+                                         byte *out, size_t cap)
+{
+    size_t n = pixels(w, h);
+    if (!out || !n || n > cap || n > INT32_MAX) return 0;
+    char sys_buf[PATH_MAX] = {0}, usr_buf[PATH_MAX] = {0};
+    if (sys_dir && sys_len > 0) {
+        if (sys_len >= sizeof(sys_buf) || memchr(sys_dir, 0, sys_len)) return 0;
+        memcpy(sys_buf, sys_dir, sys_len);
+    }
+    if (user_dir && user_len > 0) {
+        if (user_len >= sizeof(usr_buf) || memchr(user_dir, 0, user_len)) return 0;
+        memcpy(usr_buf, user_dir, user_len);
+    }
+    return decode_image_ex(path, len, w, h, out, sys_buf, usr_buf) == 0 ? (int32_t)n : 0;
+}
+
+/* Pre-blurred wallpaper strip for 60 FPS glassy menubar (256x16 RGBA x2) */
+
+enum { BAR_BLUR_W = 256, BAR_BLUR_H = 16, BAR_BLUR_BYTES = BAR_BLUR_W * BAR_BLUR_H * 4 };
+
+static float srgb_linear_u8(u32 v)
+{
+    float c = (float)v / 255.0f;
+    return c <= 0.04045f ? c / 12.92f : powf((c + 0.055f) / 1.055f, 2.4f);
+}
+
+static void box_blur_2pass(byte *buf, byte *tmp, int w, int h, int rx, int ry)
+{
+    for (int pass = 0; pass < 2; pass++) {
+        for (int y = 0; y < h; y++) {
+            const byte *row = buf + (size_t)y * w * 4;
+            byte *out = tmp + (size_t)y * w * 4;
+            int sum[3] = {0, 0, 0};
+            int win = rx * 2 + 1;
+            for (int k = -rx; k <= rx; k++) {
+                int x = k < 0 ? 0 : k >= w ? w - 1 : k;
+                sum[0] += row[x*4 + 0];
+                sum[1] += row[x*4 + 1];
+                sum[2] += row[x*4 + 2];
+            }
+            for (int x = 0; x < w; x++) {
+                out[x*4 + 0] = (byte)((sum[0] + win / 2) / win);
+                out[x*4 + 1] = (byte)((sum[1] + win / 2) / win);
+                out[x*4 + 2] = (byte)((sum[2] + win / 2) / win);
+                out[x*4 + 3] = 255;
+                int x_out = x - rx < 0 ? 0 : x - rx;
+                int x_in = x + rx + 1 >= w ? w - 1 : x + rx + 1;
+                sum[0] += row[x_in*4 + 0] - row[x_out*4 + 0];
+                sum[1] += row[x_in*4 + 1] - row[x_out*4 + 1];
+                sum[2] += row[x_in*4 + 2] - row[x_out*4 + 2];
+            }
+        }
+        for (int x = 0; x < w; x++) {
+            int sum[3] = {0, 0, 0};
+            int win = ry * 2 + 1;
+            for (int k = -ry; k <= ry; k++) {
+                int y = k < 0 ? 0 : k >= h ? h - 1 : k;
+                const byte *p = tmp + ((size_t)y * w + x) * 4;
+                sum[0] += p[0]; sum[1] += p[1]; sum[2] += p[2];
+            }
+            for (int y = 0; y < h; y++) {
+                byte *dst = buf + ((size_t)y * w + x) * 4;
+                dst[0] = (byte)((sum[0] + win / 2) / win);
+                dst[1] = (byte)((sum[1] + win / 2) / win);
+                dst[2] = (byte)((sum[2] + win / 2) / win);
+                dst[3] = 255;
+                int y_out = y - ry < 0 ? 0 : y - ry;
+                int y_in = y + ry + 1 >= h ? h - 1 : y + ry + 1;
+                const byte *p_out = tmp + ((size_t)y_out * w + x) * 4;
+                const byte *p_in = tmp + ((size_t)y_in * w + x) * 4;
+                sum[0] += p_in[0] - p_out[0];
+                sum[1] += p_in[1] - p_out[1];
+                sum[2] += p_in[2] - p_out[2];
+            }
+        }
+    }
+}
+
+static void downsample_bar_strip(const byte *src, u32 sw, u32 sh, u32 y_start, u32 strip_h,
+                                 byte *dst, u32 *out_rgb, u32 *out_luma_x1000)
+{
+    uint64_t tot_r = 0, tot_g = 0, tot_b = 0;
+    for (u32 oy = 0; oy < BAR_BLUR_H; oy++) {
+        u32 sy0 = y_start + (u32)(((uint64_t)oy * strip_h) / BAR_BLUR_H);
+        u32 sy1 = y_start + (u32)(((uint64_t)(oy + 1) * strip_h) / BAR_BLUR_H);
+        if (sy1 <= sy0) sy1 = sy0 + 1;
+        if (sy1 > sh) sy1 = sh;
+        for (u32 ox = 0; ox < BAR_BLUR_W; ox++) {
+            u32 sx0 = (u32)(((uint64_t)ox * sw) / BAR_BLUR_W);
+            u32 sx1 = (u32)(((uint64_t)(ox + 1) * sw) / BAR_BLUR_W);
+            if (sx1 <= sx0) sx1 = sx0 + 1;
+            if (sx1 > sw) sx1 = sw;
+            uint64_t sr = 0, sg = 0, sb = 0, cnt = 0;
+            for (u32 sy = sy0; sy < sy1; sy++) {
+                const byte *row = src + ((size_t)sy * sw + sx0) * 4;
+                for (u32 sx = sx0; sx < sx1; sx++, row += 4) {
+                    sb += row[0];
+                    sg += row[1];
+                    sr += row[2];
+                    cnt++;
+                }
+            }
+            byte r = (byte)((sr + cnt / 2) / cnt);
+            byte g = (byte)((sg + cnt / 2) / cnt);
+            byte b = (byte)((sb + cnt / 2) / cnt);
+            byte *out = dst + ((size_t)oy * BAR_BLUR_W + ox) * 4;
+            out[0] = r; out[1] = g; out[2] = b; out[3] = 255;
+            tot_r += r; tot_g += g; tot_b += b;
+        }
+    }
+    const uint64_t npix = BAR_BLUR_W * BAR_BLUR_H;
+    u32 ar = (u32)((tot_r + npix / 2) / npix);
+    u32 ag = (u32)((tot_g + npix / 2) / npix);
+    u32 ab = (u32)((tot_b + npix / 2) / npix);
+    *out_rgb = (ar << 16) | (ag << 8) | ab;
+    float lum = 0.2126f * srgb_linear_u8(ar) + 0.7152f * srgb_linear_u8(ag) + 0.0722f * srgb_linear_u8(ab);
+    int l1000 = (int)(lum * 1000.0f + 0.5f);
+    *out_luma_x1000 = l1000 < 0 ? 0u : l1000 > 1000 ? 1000u : (u32)l1000;
+}
+
+int32_t omarchy_img_create_bar_blur_shm(int src_fd, u32 sw, u32 sh, u32 bar_phys_h,
+                                        u32 *out_stats, size_t stats_len)
+{
+    if (!sw || !sh || !pixels(sw, sh) || !out_stats || stats_len < 4) return -1;
+    const byte *src = read_frame(src_fd, pixels(sw, sh));
+    if (!src) return -1;
+    byte *dst = NULL;
+    size_t total = (size_t)BAR_BLUR_BYTES * 2;
+    int fd = map_frame(total, &dst);
+    if (fd < 0) {
+        munmap((void *)src, pixels(sw, sh));
+        return -1;
+    }
+    byte *tmp = malloc(BAR_BLUR_BYTES);
+    if (!tmp) {
+        munmap(dst, total);
+        close(fd);
+        munmap((void *)src, pixels(sw, sh));
+        return -1;
+    }
+    u32 strip_h = bar_phys_h;
+    if (strip_h == 0) strip_h = 68;
+    if (strip_h > sh) strip_h = sh;
+
+    downsample_bar_strip(src, sw, sh, 0, strip_h, dst, &out_stats[0], &out_stats[2]);
+    box_blur_2pass(dst, tmp, BAR_BLUR_W, BAR_BLUR_H, 6, 2);
+
+    u32 bot_y = sh - strip_h;
+    downsample_bar_strip(src, sw, sh, bot_y, strip_h, dst + BAR_BLUR_BYTES, &out_stats[1], &out_stats[3]);
+    box_blur_2pass(dst + BAR_BLUR_BYTES, tmp, BAR_BLUR_W, BAR_BLUR_H, 6, 2);
+
+    free(tmp);
+    munmap((void *)src, pixels(sw, sh));
+    if (munmap(dst, total) != 0) {
+        close(fd);
+        return -1;
+    }
     return fd;
 }
 
@@ -802,4 +1737,200 @@ int omarchy_img_wipe_advance(uint64_t handle, u32 slot, float t, int *damage, si
     omarchy_img_wipe_step(p->old,p->next,(u32 *)p->slot[slot],p->w,p->h,p->progress[slot],t,damage);
     p->progress[slot] = t;
     return 0;
+}
+
+/* Pre-baked .omwall standardized wallpaper format ("OMWL" v1):
+ *   [0..64)          64-byte little-endian header (16 x uint32_t)
+ *   [top_off..+16K)  256x16 RGBA8888 pre-blurred top bar strip
+ *   [bot_off..+16K)  256x16 RGBA8888 pre-blurred bottom bar strip
+ *   [fast_off..+len) fast_w x fast_h BGRA8888 raw instant preview (~768 KiB)
+ *   [jpeg_off..+len) full_w x full_h baseline Q90 4:2:0 JPEG
+ */
+enum { OMWALL_MAGIC = 0x4C574D4Fu, OMWALL_VERSION = 1u };
+
+typedef struct {
+    u32 magic, version;
+    u32 full_w, full_h;
+    u32 fast_w, fast_h;
+    u32 blur_w, blur_h;
+    u32 fast_off, fast_len;
+    u32 jpeg_off, jpeg_len;
+    u32 top_blur_off, bot_blur_off;
+    u32 avg_bgra, reserved;
+} OmWallHeader;
+
+static int pread_all(int fd, byte *dst, size_t len, off_t off)
+{
+    size_t got = 0;
+    while (got < len) {
+        ssize_t n = pread(fd, dst + got, len - got, off + (off_t)got);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return 0;
+        got += (size_t)n;
+    }
+    return 1;
+}
+
+static int omwall_resolve(const byte *path, size_t len, u32 w, u32 h, char out_path[PATH_MAX])
+{
+    if (!path || !len || len == SIZE_MAX || memchr(path, 0, len) || !w || !h) return 0;
+    char *name = strndup((const char *)path, len);
+    if (!name) return 0;
+    char real[PATH_MAX];
+    char *resolved = realpath(name, real);
+    free(name);
+    if (!resolved) return 0;
+    struct stat st;
+    if (stat(real, &st) != 0 || !S_ISREG(st.st_mode)) return 0;
+
+    char input[PATH_MAX + 64];
+    int n = snprintf(input, sizeof(input), "%s\n%lld\n", real, (long long)st.st_size);
+    if (n <= 0 || (size_t)n >= sizeof(input)) return 0;
+    char hex[65];
+    if (omarchy_icon_sha256_hex((const byte *)input, (size_t)n, (byte *)hex, 65) != 64) return 0;
+    hex[64] = '\0';
+
+    const char *sys_dir = getenv("OMARCHY_WALL_CACHE_DIR");
+    if (!sys_dir || !sys_dir[0]) sys_dir = "/usr/share/omarchy/wall-cache";
+    int cn = snprintf(out_path, PATH_MAX, "%s/%s_%ux%u.omwall", sys_dir, hex, w, h);
+    if (cn > 0 && (size_t)cn < PATH_MAX && access(out_path, R_OK) == 0) return 1;
+
+    const char *xdg = getenv("XDG_CACHE_HOME");
+    const char *home = getenv("HOME");
+    if (xdg && xdg[0]) {
+        cn = snprintf(out_path, PATH_MAX, "%s/omarchy/wall-cache/%s_%ux%u.omwall", xdg, hex, w, h);
+        if (cn > 0 && (size_t)cn < PATH_MAX && access(out_path, R_OK) == 0) return 1;
+    } else if (home && home[0]) {
+        cn = snprintf(out_path, PATH_MAX, "%s/.cache/omarchy/wall-cache/%s_%ux%u.omwall", home, hex, w, h);
+        if (cn > 0 && (size_t)cn < PATH_MAX && access(out_path, R_OK) == 0) return 1;
+    }
+    return 0;
+}
+
+static void strip_rgb_luma(const byte *rgba, u32 *out_rgb, u32 *out_luma_x1000)
+{
+    uint64_t sr = 0, sg = 0, sb = 0;
+    const uint64_t npix = BAR_BLUR_W * BAR_BLUR_H;
+    for (uint64_t i = 0; i < npix; i++) {
+        sr += rgba[i * 4 + 0];
+        sg += rgba[i * 4 + 1];
+        sb += rgba[i * 4 + 2];
+    }
+    u32 ar = (u32)((sr + npix / 2) / npix);
+    u32 ag = (u32)((sg + npix / 2) / npix);
+    u32 ab = (u32)((sb + npix / 2) / npix);
+    *out_rgb = (ar << 16) | (ag << 8) | ab;
+    float lum = 0.2126f * srgb_linear_u8(ar) + 0.7152f * srgb_linear_u8(ag) + 0.0722f * srgb_linear_u8(ab);
+    int l1000 = (int)(lum * 1000.0f + 0.5f);
+    *out_luma_x1000 = l1000 < 0 ? 0u : l1000 > 1000 ? 1000u : (u32)l1000;
+}
+
+static int omwall_read_header(int fd, u32 w, u32 h, OmWallHeader *hdr, off_t *file_sz)
+{
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < (off_t)sizeof(*hdr)) return 0;
+    if (!pread_all(fd, (byte *)hdr, sizeof(*hdr), 0)) return 0;
+    if (hdr->magic != OMWALL_MAGIC || hdr->version != OMWALL_VERSION) return 0;
+    if (hdr->full_w != w || hdr->full_h != h) return 0;
+    if (hdr->blur_w != BAR_BLUR_W || hdr->blur_h != BAR_BLUR_H) return 0;
+    size_t fl = pixels(hdr->fast_w, hdr->fast_h);
+    if (!fl || hdr->fast_len != fl || hdr->fast_len > 4u * 1024u * 1024u) return 0;
+    if ((off_t)hdr->top_blur_off + BAR_BLUR_BYTES > st.st_size) return 0;
+    if ((off_t)hdr->bot_blur_off + BAR_BLUR_BYTES > st.st_size) return 0;
+    if ((off_t)hdr->fast_off + (off_t)hdr->fast_len > st.st_size) return 0;
+    if (hdr->jpeg_len == 0 || (off_t)hdr->jpeg_off + (off_t)hdr->jpeg_len > st.st_size) return 0;
+    if (file_sz) *file_sz = st.st_size;
+    return 1;
+}
+
+int32_t omarchy_img_load_omwall_fast(const byte *path, size_t len, u32 w, u32 h,
+                                     int32_t *out_fds, size_t fds_len,
+                                     u32 *out_meta, size_t meta_len)
+{
+    if (!out_fds || fds_len < 2 || !out_meta || meta_len < 6) return 0;
+    out_fds[0] = -1; out_fds[1] = -1;
+    char cache_path[PATH_MAX];
+    if (!omwall_resolve(path, len, w, h, cache_path)) return 0;
+    int fd = open(cache_path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    OmWallHeader hdr;
+    if (!omwall_read_header(fd, w, h, &hdr, NULL)) { close(fd); return 0; }
+
+    byte *blur_dst = NULL;
+    size_t blur_total = (size_t)BAR_BLUR_BYTES * 2;
+    int blur_fd = map_frame(blur_total, &blur_dst);
+    byte *fast_dst = NULL;
+    int fast_fd = map_frame(hdr.fast_len, &fast_dst);
+    if (blur_fd < 0 || fast_fd < 0) {
+        if (blur_fd >= 0) { munmap(blur_dst, blur_total); close(blur_fd); }
+        if (fast_fd >= 0) { munmap(fast_dst, hdr.fast_len); close(fast_fd); }
+        close(fd);
+        return 0;
+    }
+
+    int ok = pread_all(fd, blur_dst, BAR_BLUR_BYTES, (off_t)hdr.top_blur_off)
+          && pread_all(fd, blur_dst + BAR_BLUR_BYTES, BAR_BLUR_BYTES, (off_t)hdr.bot_blur_off)
+          && pread_all(fd, fast_dst, hdr.fast_len, (off_t)hdr.fast_off);
+    close(fd);
+    if (!ok) {
+        munmap(blur_dst, blur_total); close(blur_fd);
+        munmap(fast_dst, hdr.fast_len); close(fast_fd);
+        return 0;
+    }
+
+    u32 top_rgb = 0, bot_rgb = 0, top_luma = 0, bot_luma = 0;
+    strip_rgb_luma(blur_dst, &top_rgb, &top_luma);
+    strip_rgb_luma(blur_dst + BAR_BLUR_BYTES, &bot_rgb, &bot_luma);
+
+    if (munmap(blur_dst, blur_total) != 0 || munmap(fast_dst, hdr.fast_len) != 0) {
+        close(blur_fd); close(fast_fd);
+        return 0;
+    }
+
+    out_fds[0] = fast_fd;
+    out_fds[1] = blur_fd;
+    out_meta[0] = hdr.fast_w;
+    out_meta[1] = hdr.fast_h;
+    out_meta[2] = top_rgb;
+    out_meta[3] = bot_rgb;
+    out_meta[4] = top_luma;
+    out_meta[5] = bot_luma;
+    return 1;
+}
+
+int32_t omarchy_img_decode_omwall_full(const byte *path, size_t len, u32 w, u32 h)
+{
+    size_t out_size = pixels(w, h);
+    if (!out_size) return -1;
+    char cache_path[PATH_MAX];
+    if (!omwall_resolve(path, len, w, h, cache_path)) return -1;
+    int fd = open(cache_path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    OmWallHeader hdr;
+    if (!omwall_read_header(fd, w, h, &hdr, NULL) || hdr.jpeg_len > 32u * 1024u * 1024u) {
+        close(fd); return -1;
+    }
+    byte *jpg = malloc(hdr.jpeg_len);
+    if (!jpg) { close(fd); return -1; }
+    int ok = pread_all(fd, jpg, hdr.jpeg_len, (off_t)hdr.jpeg_off);
+    close(fd);
+    if (!ok) { free(jpg); return -1; }
+
+    byte *dst = NULL;
+    int out_fd = map_frame(out_size, &dst);
+    if (out_fd < 0) { free(jpg); return -1; }
+
+    Image im = {0};
+    int dec_ok = jpeg_decode_ex(&im, jpg, hdr.jpeg_len, w, h, 0, dst);
+    free(jpg);
+    if (dec_ok && im.rgba) {
+        int rc = cover(im.rgba, pixels(im.w, im.h), im.w, im.h, dst, out_size, w, h, im.bgra ? 0 : 2);
+        free(im.rgba);
+        if (rc != 0) dec_ok = 0;
+    }
+    if (munmap(dst, out_size) != 0 || !dec_ok) {
+        close(out_fd);
+        return -1;
+    }
+    return out_fd;
 }

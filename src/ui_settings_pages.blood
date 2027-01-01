@@ -1,0 +1,152 @@
+namespace omarchy_shell
+
+priv fn settings_sound(mut p: Painter,m: Model,mut hits: Vec<Hit>,pane: Rect) needs { GlSys } {
+    let b = settings_body(m,pane)
+    let hw: view Hardware = m.hw
+    let t: view Theme = m.theme
+    for input in [false,true] {
+        control_level(mut p,m,mut hits,b.y,if input { .MicVolume } else { .Volume },false,b.x,b.w)
+        b.y += 52.0
+        if input { settings_toggle(mut p,m,mut hits,b,"Mute Mic",.MicMute,hw.mic_muted) }
+        else { settings_toggle(mut p,m,mut hits,b,"Mute Output",.Mute,hw.muted) }
+        b.y += 52.0
+        settings_section(mut p,m,b,if input { "Input Devices" } else { "Output Devices" })
+        b.y += 34.0
+        let devices: view Vec<(str,str,bool)> = if input { hw.audio_sources } else { hw.audio_sinks }
+        for i in 0..devices.len() {
+            if intersects(pane,b) {
+                let g = settings_frame(mut p,t,b,false)
+                let label = devices[i].1.clone()
+                let (clean_name, tag) = audio_split_tag(label)
+                if !input && std.text.lower(clean_name).contains("head") { icon_device(mut p,.Audio,b.x+23.0,b.y+23.0,g.text) }
+                else { control_icon(mut p,m,if input { .MicVolume } else { .Volume },b.x+23.0,b.y+23.0,g.text,g.base) }
+                let tag_space: f32 = if tag.is_empty() { 0.0 } else if tag == "AirPlay" { 72.0 } else { 58.0 }
+                ui_clipped(mut p,rect(b.x+44.0,b.y,b.w-82.0-tag_space,b.h),clean_name,t.font.body,g.text)
+                if !tag.is_empty() {
+                    let tw = tag_space - 10.0
+                    let badge = rect(b.x+b.w-38.0-tw,b.y+(b.h-22.0)*0.5,tw,22.0)
+                    painter_rect_rgba(mut p,badge,theme_spacing_radius(t,11.0),t.palette.accent,0.16)
+                    ui_centered(mut p,badge,tag,t.font.caption,g.hue(t,t.palette.accent))
+                }
+                if devices[i].2 { icon_check(mut p,b.x+b.w-22.0,b.y+23.0,g.hue(t,t.palette.accent)) }
+                ui_hit(mut hits,b,if input { .SetSource(i) } else { .SetSink(i) })
+            }
+            b.y += 50.0
+        }
+        b.y += 6.0
+    }
+    let recv = rect(b.x, b.y, b.w, 64.0)
+    if intersects(pane, recv) {
+        let g = settings_frame(mut p, t, recv, false)
+        ui_clipped(mut p, rect(recv.x + 16.0, recv.y + 8.0, recv.w - 82.0, 24.0), "AirPlay & Cast Audio Receiver", t.font.body, g.text)
+        ui_clipped(mut p, rect(recv.x + 16.0, recv.y + 32.0, recv.w - 82.0, 22.0), "Accept incoming wireless audio on this iPad", t.font.caption, g.subtext(t))
+        settings_draw_switch(mut p, t, g, recv.x + recv.w - 54.0, recv.y + recv.h * 0.5, hw.audio_receiver, false)
+        ui_hit(mut hits, recv, .ToggleAudioReceiver)
+    }
+    b.y += 72.0
+    settings_action(mut p,m,mut hits,b,.SettingsTestChime,"Test Charging Chime")
+}
+
+priv fn settings_time(mut p: Painter,m: Model,mut hits: Vec<Hit>,pane: Rect) needs { GlSys } {
+    let b = settings_body(m,pane)
+    let a: view SettingsState = m.settings
+    let t: view Theme = m.theme
+    let g = settings_frame(mut p,t,rect(b.x,b.y,b.w,124.0),false)
+    ui_centered(mut p,rect(b.x+12.0,b.y+5.0,b.w-24.0,50.0),settings_clock(m.clock,a.clock24),36.0,g.text)
+    ui_centered(mut p,rect(b.x+12.0,b.y+55.0,b.w-24.0,26.0),a.full_date,t.font.body,g.subtext(t))
+    let badge = rect(b.x+b.w*0.2,b.y+87.0,b.w*0.6,26.0)
+    ui_block(mut p,t,badge,0.0,theme_elevated_rgb(t))
+    ui_centered(mut p,rect_inset(badge,4.0),a.current_timezone,t.font.body_small,theme_hue_on(t,t.palette.accent,theme_elevated_rgb(t)))
+    b.y += 134.0
+    settings_toggle(mut p,m,mut hits,b,"24-Hour Time",.SettingsToggle24Hour,a.clock24)
+    b.y += 52.0
+    settings_toggle(mut p,m,mut hits,b,"Set Automatically (NTP)",.SettingsToggleNtp,a.ntp)
+    b.y += 52.0
+    settings_section(mut p,m,b,"Time Zone")
+    b.y += 34.0
+    let zones = if a.tz_list.is_empty() { settings_tz_list() } else { a.tz_list.clone() }
+    for i in 0..zones.len() {
+        if intersects(pane,b) {
+            let _ = settings_frame(mut p,t,b,false)
+            ui_caption(mut p,rect(b.x+14.0,b.y,b.w-56.0,b.h),zones[i],t.font.body,g.text)
+            if zones[i] == a.current_timezone { icon_check(mut p,b.x+b.w-22.0,b.y+23.0,g.hue(t,t.palette.accent)) }
+            ui_hit(mut hits,b,.SettingsZone(i))
+        }
+        b.y += 50.0
+    }
+}
+
+priv fn settings_gauge(mut p: Painter,t: Theme,b: Rect,label: str,value: str,n: u64,total: u64,free: bool) needs { GlSys } {
+    let g = settings_frame(mut p,t,b,false)
+    let f = if total > 0 { n.to_f32()/total.to_f32() } else { 0.0f32 }
+    let risk = if free { 1.0-f } else { f }
+    let color = if risk > 0.90 { t.palette.red } else if risk > 0.75 { t.palette.yellow }
+        else if free { t.palette.green } else { t.palette.accent }
+    ui_caption(mut p,rect(b.x+14.0,b.y+6.0,b.w*0.40,28.0),label,t.font.body,g.text)
+    let right = rect(b.x+b.w*0.45,b.y+6.0,b.w*0.55-14.0,28.0)
+    let size = painter_fitted(mut p,right.w,value,t.font.body_small)
+    today_right(mut p,right,if total == 0 { "Unavailable" } else { value.clone() },size,g.subtext(t))
+    settings_meter(mut p,t,g,rect(b.x+14.0,b.y+42.0,b.w-28.0,10.0),f,color)
+}
+
+priv fn gib_label(n: u64) -> str {
+    let d = n/1048576*10/1024
+    "${d/10}.${d%10}"
+}
+
+priv fn settings_about(mut p: Painter,m: Model,body: Rect) needs { GlSys } {
+    let t: view Theme = m.theme
+    let a: view SettingsState = m.settings
+    let b = body
+    let g = settings_frame(mut p,t,rect(b.x,b.y,b.w,202.0),false)
+    for fact in a.facts {
+        ui_caption(mut p,rect(b.x+14.0,b.y,75.0,40.0),fact.0,t.font.body,g.subtext(t))
+        today_right(mut p,rect(b.x+90.0,b.y,b.w-104.0,40.0),fact.1,t.font.body,g.text)
+        b.y += 40.0
+    }
+    b.y += 14.0
+    b.h = 66.0
+    let mem = a.memory
+    let used = mem.ram-std.num.min(mem.ram,mem.available)
+    settings_gauge(mut p,t,b,"Memory","${used/1024} / ${mem.ram/1024} MiB",used,mem.ram,false)
+    b.y += 76.0
+    settings_gauge(mut p,t,b,"CMA Headroom","${mem.free/1024} / ${mem.cma/1024} MiB free",mem.free,mem.cma,true)
+    b.y += 76.0
+    settings_gauge(mut p,t,b,"NAND Storage (/)","${gib_label(a.total-a.avail)} / ${gib_label(a.total)} GiB · ${gib_label(a.avail)} free",a.total-a.avail,a.total,false)
+}
+
+priv fn settings_content(mut p: Painter,m: Model,mut hits: Vec<Hit>,pane: Rect) needs { GlSys } {
+    let b = settings_body(m,pane)
+    match m.settings.page {
+        .Theme | .Background => settings_gallery(mut p,m,mut hits,pane),
+        .Appearance => settings_appearance(mut p,m,mut hits,pane),
+        .Display => settings_display(mut p,m,mut hits,b),
+        .Power => settings_power(mut p,m,mut hits,pane),
+        .Wifi | .Bluetooth => settings_radios(mut p,m,mut hits,pane,m.settings.page == .Wifi),
+        .Sound => settings_sound(mut p,m,mut hits,pane),
+        .Lock => {
+            settings_toggle(mut p,m,mut hits,b,"Require PIN on Wake",.SettingsToggleRequirePin,m.require_pin)
+            b.y += 54.0
+            settings_idle(mut p,m,mut hits,b,true)
+            b.y += 68.0
+            settings_action(mut p,m,mut hits,b,.Lock,"Lock Now",true)
+        },
+        .DateTime => settings_time(mut p,m,mut hits,pane),
+        .Shortcuts => {
+            settings_section(mut p,m,b,"Touch Gestures")
+            b.y += 34.0
+            for row in settings_gestures() {
+                if intersects(pane,b) { settings_pair(mut p,m,b,row.0,row.1) }
+                b.y += 50.0
+            }
+            settings_section(mut p,m,b,"Keyboard Shortcuts")
+            b.y += 34.0
+            for row in m.settings.keys {
+                if b.y >= pane.y+pane.h { break }
+                if intersects(pane,b) { settings_pair(mut p,m,b,row.0,row.1,true) }
+                b.y += 50.0
+            }
+        },
+        .About => settings_about(mut p,m,b),
+    }
+}

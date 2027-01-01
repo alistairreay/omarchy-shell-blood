@@ -102,7 +102,7 @@ priv fn apply_osd(mut model: Model, payload: str, now: u64 = 0) {
     model.display_osd = move state
 }
 
-priv fn osd_icon(mut p: Painter, k: OsdKind, x: f32, y: f32, rgb: u32) {
+priv fn osd_icon(mut p: Painter, t: Theme, k: OsdKind, x: f32, y: f32, rgb: u32) {
     match k {
         .Brightness => {
             painter_rect(mut p,rect(x-6.0,y-6.0,12.0,12.0),6.0,rgb)
@@ -113,7 +113,7 @@ priv fn osd_icon(mut p: Painter, k: OsdKind, x: f32, y: f32, rgb: u32) {
             }
         },
         .Volume | .Mute => {
-            painter_rect(mut p,rect(x-12.0,y-5.0,8.0,10.0),1.0,rgb)
+            ui_block(mut p,t,rect(x-12.0,y-5.0,8.0,10.0),1.0,rgb)
             painter_triangle(mut p,x-11.0,y,x,y-11.0,x,y+11.0,rgb)
             if k == .Volume {
                 for i in 1..=3u32 {
@@ -134,11 +134,11 @@ priv fn osd_icon(mut p: Painter, k: OsdKind, x: f32, y: f32, rgb: u32) {
         .Media => painter_triangle(mut p,x-8.0,y-12.0,x+11.0,y,x-8.0,y+12.0,rgb),
         .CapsLock | .Launch => {
             painter_triangle(mut p,x,y-12.0,x-12.0,y+1.0,x+12.0,y+1.0,rgb)
-            painter_rect(mut p,rect(x-5.0,y,10.0,7.0),1.0,rgb)
+            ui_block(mut p,t,rect(x-5.0,y,10.0,7.0),1.0,rgb)
             if k == .CapsLock { painter_rect(mut p,rect(x-6.0,y+9.0,12.0,2.0),0.0,rgb) }
         },
         .RotationLock | .WindowMode => {
-            painter_border_rgba(mut p,rect(x-10.0,y-7.0,20.0,17.0),3.0,0,0.0,rgb,1.0,2.0)
+            painter_border_rgba(mut p,rect(x-10.0,y-7.0,20.0,17.0),theme_spacing_radius(t,3.0),0,0.0,rgb,1.0,2.0)
             if k == .RotationLock { painter_border_rgba(mut p,rect(x-6.0,y-13.0,12.0,9.0),4.0,0,0.0,rgb,1.0,2.0) }
             else { painter_line(mut p,x-9.0,y-2.0,x+9.0,y-2.0,2.0,rgb) }
         },
@@ -156,11 +156,14 @@ priv fn ui_osd_draw(mut p: Painter, m: Model) needs { GlSys } {
     let g = ground_panel(.Control,t)
     let edge = t.popups.border
     let mid = p.h*0.5
-    painter_border_rgba(mut p,rect(2.0,2.0,p.w-4.0,p.h-4.0),20.0,g.base,0.97,edge.rgb,edge.alpha,2.0)
-    osd_icon(mut p,state.kind,32.0,mid,g.text)
+    let card = rect(2.0,2.0,p.w-4.0,p.h-4.0)
+    let bg = t.popups.background
+    painter_border_rgba(mut p,card,ui_rounded(t,card),bg.rgb,bg.alpha,edge.rgb,edge.alpha,t.popups.border_width)
+    osd_icon(mut p,t,state.kind,32.0,mid,g.text)
     if state.kind is .Brightness | .Volume {
-        painter_rect_rgba(mut p,rect(62.0,mid-3.0,142.0,6.0),3.0,g.text,0.45)
-        painter_rect(mut p,rect(62.0,mid-3.0,1.42*state.progress.value,6.0),3.0,t.palette.accent)
+        let track = rect(62.0,mid-3.0,142.0,6.0)
+        painter_rect_rgba(mut p,track,ui_rounded(t,track),g.text,0.45)
+        ui_block(mut p,t,rect(62.0,mid-3.0,1.42*state.progress.value,6.0),3.0,t.palette.accent)
         painter_center(mut p,rect(214.0,0.0,70.0,p.h),"${state.level}%",17.0,g.text)
     } else { painter_draw_text(mut p,rect(58.0,0.0,p.w-76.0,p.h),state.label,17.0,g.text,false,true) }
 }

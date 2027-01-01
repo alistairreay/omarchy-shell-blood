@@ -4,7 +4,7 @@ pub fn ui_dock_draw(mut p: Painter, m: Model, pressed: Option<UiAction>, mut hit
     let t: view Theme = m.theme
     let g = ground_panel(.Dock, t)
     let bounds = rect(2.0, 1.0, p.w - 4.0, p.h - 3.0)
-    ui_sheet(mut p, t, bounds, 23.0, 1.5, t.popups.background, t.popups.border, t.controls.border_width)
+    ui_sheet(mut p, t, bounds, 1.5, t.popups.background, t.popups.border, t.popup_control_width)
     let count = m.catalog.dock.len()
     let step = (p.w - 30.0) / (count + 1).to_f32()
     // The last slot opens the launcher, with ten extra pixels for the divider.
@@ -21,7 +21,7 @@ pub fn ui_dock_draw(mut p: Painter, m: Model, pressed: Option<UiAction>, mut hit
         if pressed == Option.Some(action) {
             let fill = t.controls.pressed_fill
             let inner = rect_inset(r, 1.0)
-            painter_rect_rgba(mut p, inner, ui_rounded(t, inner, 15.0), fill.rgb, fill.alpha)
+            painter_rect_rgba(mut p, inner, ui_rounded(t, inner), fill.rgb, fill.alpha)
             label_color = g.on(t, swatch_over(fill, g.base)).text
         }
         let label = rect(r.x + 1.0, 37.0, step - 2.0, 16.0)
@@ -29,11 +29,12 @@ pub fn ui_dock_draw(mut p: Painter, m: Model, pressed: Option<UiAction>, mut hit
             ui_app_icon(mut p, m, index, x, 22.0, std.num.min(step, 29.0))
             painter_center(mut p, label, m.catalog.apps[index].name, ui_held(t.font.caption, label), label_color)
         } else {
-            if count > 0 {
-                painter_rect(mut p, rect(r.x - 5.0, 12.0, 1.0, 34.0), 0.0, theme_border_rgb(t))
+            if count > 0 && t.controls.border_width > 0.0 {
+                let line = t.controls.normal_border
+                painter_rect_rgba(mut p, rect(r.x - 5.0, 12.0, 1.0, 34.0), 0.0, line.rgb, line.alpha)
             }
             let tile = g.on(t, theme_elevated_rgb(t))
-            ui_block(mut p, t, rect(x - 14.5, 7.5, 29.0, 29.0), 9.0, tile.base)
+            ui_block(mut p, t, rect(x - 14.5, 7.5, 29.0, 29.0), 0.0, tile.base)
             ui_grid_icon(mut p, t, x, 22.0, 1.0, tile.hue(t, t.palette.accent))
             painter_center(mut p, label, "Apps", ui_held(t.font.caption, label), label_color)
         }

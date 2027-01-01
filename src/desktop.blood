@@ -8,6 +8,7 @@ pub struct DesktopAction {
 
 pub struct AppEntry {
     pub desktop_id: str,
+    pub desktop_path: str = "",
     pub icon: str = "",
     pub startup_wm_class: str = "",
     pub actions: Vec<DesktopAction> = [],
@@ -178,7 +179,7 @@ priv fn desktop_entry_for(id: str, path: str, raw: str, desktops: std.Set<str>) 
         }
     }
     .Some(AppEntry {
-        desktop_id: desktop_id(id), icon: move icon, startup_wm_class: move startup, actions: move actions,
+        desktop_id: desktop_id(id), desktop_path: path.clone(), icon: move icon, startup_wm_class: move startup, actions: move actions,
         id: desktop_id(id),
         name: move name,
         argv: move argv,
@@ -221,9 +222,6 @@ priv fn desktop_preference(a: DesktopCandidate, b: DesktopCandidate) -> Ordering
     let pinned_a = a.rank != std.u64.MAX
     let pinned_b = b.rank != std.u64.MAX
     if pinned_a != pinned_b { return if pinned_a { .Less } else { .Greater } }
-    if (a.app.id == "strata") != (b.app.id == "strata") {
-        return if a.app.id == "strata" { .Less } else { .Greater }
-    }
     if a.priority != b.priority { return a.priority.cmp(b.priority) }
     std.text.cmp(a.app.id, b.app.id)
 }
@@ -235,38 +233,23 @@ priv fn desktop_order(a: DesktopCandidate, b: DesktopCandidate) -> Ordering {
 }
 
 priv fn desktop_catalog(move raw_apps: Vec<AppEntry>, ranks: Map<str, u64>, priorities: Map<str, u64>) -> Catalog {
-    let strata = raw_apps.any { app => app.id == "strata" }
     let candidates: Vec<DesktopCandidate> = []
     for app in move raw_apps {
         let title = std.text.lower(app.name)
         let rank = std.num.min(ranks.lookup(app.desktop_id) ?? std.u64.MAX, ranks.lookup(app.id) ?? std.u64.MAX)
-        if strata && app.id != "strata" {
-            if title == "files" { continue }
-            if rank == std.u64.MAX && (app.id == "folio" || app.id == "pcmanfm") { continue }
-        }
         let priority = priorities.lookup(app.id) ?? 0
         candidates.push(DesktopCandidate { app: move app, title: move title, rank, priority })
     }
     candidates.sort_by(desktop_preference)
     let seen = std.Set.new<str>()
     candidates.retain { entry => seen.insert(entry.title.clone()) }
-    // Reserve surviving IDs first. Unpinned candidates are still in preference
-    // order here, so strata gets first choice of a shared icon alias.
+    // Match dock pins strictly by desktop_id / id so an icon alias cannot hijack another app's pin.
     let claimed = std.Set.new<u64>()
-    let seen_ids = std.Set.new<str>()
     for entry in mut candidates {
         if entry.rank == std.u64.MAX { continue }
-        let _ = seen_ids.insert(entry.app.id.clone())
-        let _ = seen_ids.insert(entry.app.desktop_id.clone())
         if !claimed.insert(entry.rank) {
             entry.rank = std.u64.MAX
         }
-    }
-    for entry in mut candidates {
-        if entry.rank != std.u64.MAX || entry.app.icon.is_empty() { continue }
-        let key = desktop_id(entry.app.icon)
-        let rank = ranks.lookup(key) ?? continue
-        if !seen_ids.contains(key) && claimed.insert(rank) { entry.rank = rank }
     }
     candidates.sort_by(desktop_order)
     let apps: Vec<AppEntry> = []
@@ -404,13 +387,7 @@ priv fn dock_write(path: str, pins: Vec<str>) -> bool needs { std.sys.Fs, OsSys 
 
 pub fn persist_dock_pins(pins: Vec<str>) -> bool needs { std.sys.Env, std.sys.Fs, OsSys } {
     let dirs = theme_config_dirs(true)
-    for name in ["omarchy-ipad", "omarchy"] {
-        for dir in dirs {
-            let path = "$dir/$name/shell.json"
-            if std.sys.Fs.exists(path) ?? false { return dock_write(path, pins) }
-        }
-    }
-    dock_write("${dirs[0]}/omarchy-ipad/shell.json", pins)
+    dock_write("${dirs[0]}/omarchy/shell.json", pins)
 }
 
 priv struct CatalogJob {
@@ -491,4 +468,149 @@ pub fn catalog_worker_stop(move worker: CatalogWorker) {
     std.sys.Thread.join(move thread)
     std.sync.Channel.release(move jobs)
     std.sync.Channel.release(move results)
+}
+
+// =========================================================================
+// Wave 13.10: Desktop Layout Persistence, Properties & Trash Helpers
+// =========================================================================
+
+pub struct DesktopLayout {
+    pub positions: Map<str, u64> = Map.new<str, u64>(),
+    pub hidden: Vec<str> = [],
+}
+
+pub fn desktop_layout_path() -> str needs { std.sys.Env } {
+    let xdg = shell_env("XDG_CONFIG_HOME")
+    if !xdg.is_empty() { return "$xdg/omarchy/desktop-layout.json" }
+    let home = shell_env("HOME")
+    if !home.is_empty() { return "$home/.config/omarchy/desktop-layout.json" }
+    "/home/tablet/.config/omarchy/desktop-layout.json"
+}
+
+pub fn parse_desktop_layout_json(raw: str) -> DesktopLayout {
+    let out = DesktopLayout {}
+    let data = std.json.Value.parse(raw) ?? return move out
+    if data.get_view("positions") is .Some(pos) && pos is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let key = desktop_id(keys[i].trim())
+            if key.is_empty() { continue }
+            if values[i].as_f64() is .Some(n) && n >= 0.0 {
+                out.positions.insert(move key, n.to_u64())
+            }
+        }
+    }
+    if data.get_view("hidden") is .Some(items) && items.is_array() {
+        for i in 0..items.len() {
+            if items.at_view(i) is .Some(v) && v.as_str() is .Some(s) {
+                let key = desktop_id(s.trim())
+                if !key.is_empty() && !out.hidden.contains(key) {
+                    out.hidden.push(move key)
+                }
+            }
+        }
+    }
+    move out
+}
+
+pub fn encode_desktop_layout_json(layout: DesktopLayout) -> str {
+    let keys: Vec<str> = []
+    for k in layout.positions.keys() { keys.push(k.clone()) }
+    keys.sort()
+    let pos_obj = std.json.object()
+    for k in keys {
+        if layout.positions.lookup(k) is .Some(slot) {
+            let num = std.json.Value.parse("$slot") ?? std.json.Value.Null
+            pos_obj.push(k.clone(), num)
+        }
+    }
+    let hidden_val = std.json.Value.parse(std.json.encode(layout.hidden)) ?? std.json.Value.Null
+    let root = std.json.object()
+    root.push("positions", pos_obj.finish())
+    root.push("hidden", hidden_val)
+    root.finish().encode()
+}
+
+pub fn load_desktop_layout() -> DesktopLayout needs { std.sys.Env, std.sys.Fs } {
+    let path = desktop_layout_path()
+    let raw = std.sys.Fs.read_text(path) ?? return DesktopLayout {}
+    parse_desktop_layout_json(raw)
+}
+
+pub fn persist_desktop_layout(layout: DesktopLayout) -> bool needs { std.sys.Env, std.sys.Fs, OsSys } {
+    let path = desktop_layout_path()
+    let dir = std.path.parent(path) ?? return false
+    std.sys.Fs.make_dir_all(dir) ?? return false
+    atomic_write_file(path, std.bytes.of_str(encode_desktop_layout_json(layout)))
+}
+
+pub fn trash_root_dir() -> str needs { std.sys.Env } {
+    let data = shell_env("XDG_DATA_HOME")
+    if !data.is_empty() { return "$data/Trash" }
+    let home = shell_env("HOME")
+    if !home.is_empty() { return "$home/.local/share/Trash" }
+    "/home/tablet/.local/share/Trash"
+}
+
+pub fn trash_files_dir() -> str needs { std.sys.Env } {
+    "${trash_root_dir()}/files"
+}
+
+pub fn trash_item_count_in(files_dir: str) -> u64 needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(files_dir) ?? return 0
+    let n = 0u64
+    for e in entries {
+        if e.name != "." && e.name != ".." { n += 1 }
+    }
+    n
+}
+
+pub fn trash_item_count() -> u64 needs { std.sys.Env, std.sys.Fs } {
+    trash_item_count_in(trash_files_dir())
+}
+
+pub fn trash_empty_in(trash_root: str) -> bool needs { std.sys.Fs, OsSys } {
+    if trash_root.is_empty() || trash_root == "/" { return false }
+    let ok = true
+    for sub in ["files", "info"] {
+        let dir = "$trash_root/$sub"
+        let entries = std.sys.Fs.list(dir) ?? continue
+        for e in entries {
+            if e.name == "." || e.name == ".." { continue }
+            let target = "$dir/${e.name}"
+            if (try std.sys.Fs.remove_tree(target)).is_err() {
+                if OsSys.unlink(std.bytes.of_str(target)) != 0 { ok = false }
+            }
+        }
+    }
+    ok
+}
+
+pub fn format_file_size(bytes: i64) -> str {
+    if bytes < 0 { return "—" }
+    if bytes < 1024 { return "$bytes B" }
+    let kib10 = (bytes * 10 + 512) / 1024
+    if kib10 < 10240 {
+        return "${kib10 / 10}.${kib10 % 10} KB"
+    }
+    let mib10 = (bytes * 10 + 524288) / 1048576
+    "${mib10 / 10}.${mib10 % 10} MB"
+}
+
+pub fn app_reveal_dir(app: AppEntry) -> str needs { std.sys.Env, OsSys } {
+    if !app.desktop_path.is_empty() {
+        let dir = std.path.parent(app.desktop_path) ?? ""
+        if !dir.is_empty() {
+            return move dir
+        }
+    }
+    if app.cwd is .Some(dir) && !dir.is_empty() {
+        return dir.clone()
+    }
+    let home = shell_env("HOME")
+    if !home.is_empty() {
+        let desk = "$home/Desktop"
+        if OsSys.is_dir(std.bytes.of_str(desk)) == 1 { return move desk }
+        return move home
+    }
+    "/usr/share/applications"
 }

@@ -5,13 +5,51 @@ priv struct AgentRow {
     priv ready: bool, priv percent: i32 = -1, priv detail: str = "",
 }
 
+priv fn agent_has_recent_activity(data: std.json.Value) -> bool {
+    let .Some(days) = data.get_view("recentDays") else { return false }
+    for i in 0..days.len() {
+        let day = days.at_view(i) ?? continue
+        if (today_num(day, "messageCount") ?? 0.0) > 0.0 { return true }
+        if (today_num(day, "prompts") ?? 0.0) > 0.0 { return true }
+        if (today_num(day, "sessions") ?? 0.0) > 0.0 { return true }
+    }
+    false
+}
+
+priv fn agent_has_limits(data: std.json.Value) -> bool {
+    let .Some(limits) = data.get_view("limits") else { return false }
+    for i in 0..limits.len() {
+        let window = limits.at_view(i) ?? continue
+        if today_num(window, "percent") is .Some(pct) && pct >= 0.0 { return true }
+    }
+    false
+}
+
 priv fn agent_usage(data: std.json.Value) -> Option<AgentRow> {
     let id = today_string(data,"id")
     if id.is_empty() { return .None }
     let name = today_string(data,"name")
     if name.is_empty() { name = id.clone() }
-    let ready = data.get("ready") ?? std.json.Value.Null
-    let row = AgentRow { id: move id,name: move name,tier: today_string(data,"tierLabel"),ready: ready.as_bool() ?? false }
+    let ready_val = data.get("ready") ?? std.json.Value.Null
+    let is_ready = ready_val.as_bool() ?? false
+    let auth_help = std.text.lower(today_string(data,"authHelpText"))
+    if auth_help.contains("not found in path") || auth_help.contains("not installed") { return .None }
+    let prompts = (today_num(data,"todayPrompts") ?? 0.0).to_i64()
+    let sessions = (today_num(data,"todaySessions") ?? 0.0).to_i64()
+    let tokens = (today_num(data,"todayTotalTokens") ?? 0.0).to_i64()
+    let active_days = (today_num(data,"activeDays") ?? 0.0).to_i64()
+    let has_limits = agent_has_limits(data)
+    let has_balance = data.get_view("balance") is .Some(bal) && (today_num(bal,"remaining") ?? 0.0) > 0.0
+    let has_spend = data.get_view("spend") is .Some(sp) && (today_num(sp,"amount") ?? 0.0) > 0.0
+    let has_recent = agent_has_recent_activity(data)
+    let has_direct_usage = prompts > 0 || sessions > 0 || tokens > 0 || active_days > 0 || has_balance || has_spend || has_recent
+    // Only include agents that are installed/ready AND genuinely active or used.
+    if is_ready {
+        if !has_direct_usage && !has_limits { return .None }
+    } else {
+        if !has_direct_usage { return .None }
+    }
+    let row = AgentRow { id: move id,name: move name,tier: today_string(data,"tierLabel"),ready: is_ready }
     if data.get_view("limits") is .Some(limits) {
         let best = -1.0f64
         for i in 0..limits.len() {
@@ -29,8 +67,6 @@ priv fn agent_usage(data: std.json.Value) -> Option<AgentRow> {
         } else if data.get_view("spend") is .Some(spend) && today_num(spend,"amount") is .Some(n) && n >= 0.0 {
             row.detail = agent_money(spend,n,"spent")
         } else {
-            let prompts = (today_num(data,"todayPrompts") ?? 0.0).to_i64()
-            let sessions = (today_num(data,"todaySessions") ?? 0.0).to_i64()
             row.detail = "$prompts prompts · $sessions sessions"
         }
     }
@@ -54,12 +90,13 @@ priv fn agent_local(mut rows: Vec<AgentRow>, data: std.json.Value) {
             let name = today_string(item,"name")
             if name.is_empty() { name = recipe.clone() }
             let unit = today_string(item,"unit")
+            if unit != "active" { continue }
             let detail = "Local"
             if item.get_view("observed") is .Some(stats) && today_num(stats,"ram_used_gib") is .Some(ram) && ram >= 0.0 {
                 let tenth = std.f64.round(ram*10.0).to_u64()
                 detail = "${tenth/10}.${tenth%10} GiB RAM"
             }
-            rows.push(move AgentRow { id:"local:$recipe", name:move name, tier:"Local · $unit",ready:unit == "active", detail:move detail })
+            rows.push(move AgentRow { id:"local:$recipe", name:move name, tier:"Local · $unit",ready:true, detail:move detail })
         }
     }
 }

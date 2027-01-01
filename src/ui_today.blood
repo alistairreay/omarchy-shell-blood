@@ -38,12 +38,34 @@ priv fn month_days(y: i32, m: i32) -> i32 {
     }
 }
 
-// Days since Monday, 1 January 1, modulo seven.
+// Days since Monday, 1 January 1, modulo seven (0=Mon .. 6=Sun).
 priv fn month_start(year: i32, month: i32) -> i32 {
     let y = year-1
     let days = y*365 + y/4 - y/100 + y/400
     for m in 1i32..month { days += month_days(year,m) }
     days%7
+}
+
+priv fn day_of_year(year: i32, month: i32, day: i32) -> i32 {
+    let n = day
+    for m in 1i32..month { n += month_days(year, m) }
+    n
+}
+
+priv fn iso_week_number(year: i32, month: i32, day: i32) -> i32 {
+    let doy = day_of_year(year, month, day)
+    let dow = (month_start(year, month) + day - 1) % 7 + 1 // 1=Mon..7=Sun
+    let w = (doy - dow + 10) / 7
+    if w < 1 {
+        let prev_days = if leap_year(year - 1) { 366 } else { 365 }
+        let dec31_dow = (month_start(year - 1, 12) + 30) % 7 + 1
+        return (prev_days - dec31_dow + 10) / 7
+    }
+    if w == 53 {
+        let dec31_dow = (month_start(year, 12) + 30) % 7 + 1
+        if dec31_dow < 4 { return 1 }
+    }
+    w
 }
 
 priv fn month_rows(year: i32, month: i32) -> i32 {
@@ -81,14 +103,19 @@ priv fn today_viewport(l: HomeLayout, offset: f32) -> Rect {
     rect(10.0-offset,l.top_inset+10.0,l.w-20.0,l.h-l.top_inset-28.0)
 }
 
+priv fn today_agents_rows(count: u64) -> u64 {
+    if count == 0 { 0 } else { (count + 2) / 3 }
+}
+
 priv fn today_height(s: TodayState, id: str, phone: bool) -> f32 {
     match id {
         "omarchy.clock" => {
             let (y,m) = today_month(s)
-            94.0+32.0*month_rows(y,m).to_f32()
+            84.0+32.0*month_rows(y,m).to_f32()
         },
-        "omarchy.weather" => if s.weather.forecast.is_empty() { 104.0 } else { 202.0 },
-        "omarchy.agents" => std.f32.min(if phone { 260.0 } else { 320.0 },56.0+std.num.max(1u64,s.agents.len()).to_f32()*60.0),
+        "omarchy.weather" => if s.weather.forecast.is_empty() { 104.0 } else { 196.0 },
+        "omarchy.agents" => if s.agents.is_empty() { 108.0 }
+            else { std.f32.min(if phone { 268.0 } else { 300.0 }, 56.0 + today_agents_rows(s.agents.len()).to_f32() * 108.0) },
         "omarchy.monitor" => 202.0,
         "omarchy.power" => 124.0,
         _ => 0.0,
@@ -136,8 +163,8 @@ priv fn today_bounds(mut m: Model) {
         if id == "omarchy.agents" { card = r }
     }
     m.today.agents_card_rect = card
-    m.today.agents_content_h = m.today.agents.len().to_f32()*60.0
-    m.today.agents_viewport_h = std.f32.max(0.0,card.h-52.0)
+    m.today.agents_content_h = today_agents_rows(m.today.agents.len()).to_f32() * 108.0
+    m.today.agents_viewport_h = std.f32.max(0.0,card.h-56.0)
     let inner = if card.h > 0.0 { std.f32.max(0.0,m.today.agents_content_h-m.today.agents_viewport_h) } else { 0.0f32 }
     if inner != m.today.agents_max_scroll || inner == 0.0 {
         m.today.agents_max_scroll = inner
@@ -169,38 +196,36 @@ priv fn today_calendar(mut p: Painter, m: Model, mut hits: Vec<Hit>, r: Rect, cl
     let t: view Theme = m.theme
     let (y,mo) = today_month(s)
     let muted = g.subtext(t)
-    let accent = t.palette.accent
     let title_w = r.w-88.0
-    painter_draw_text(mut p,rect(r.x,r.y+9.0,title_w-48.0,26.0),month_label(mo),19.0,g.hue(t,accent),false,true)
-    today_right(mut p,rect(r.x+title_w-48.0,r.y+9.0,48.0,26.0),"$y",15.0,muted)
-    let day = weekday_label((month_start(s.year,s.month)+s.day-1)%7)
-    let month = month_label(s.month)
-    painter_label(mut p,rect(r.x,r.y+35.0,title_w,18.0),"$day, ${month[..3]} ${s.day}",12.0,muted)
-    today_hit(mut hits,clip,rect(r.x,r.y+6.0,title_w,48.0),.TodayCalReset)
+    // Stock Omarchy A style: crisp month name left, muted year right, subtle nav arrows.
+    painter_draw_text(mut p,rect(r.x,r.y+12.0,title_w-50.0,26.0),month_label(mo),17.0,g.text,false,true)
+    today_right(mut p,rect(r.x+title_w-50.0,r.y+12.0,48.0,26.0),"$y",13.0,muted)
+    today_hit(mut hits,clip,rect(r.x,r.y+4.0,title_w,44.0),.TodayCalReset)
     for i in 0..2 {
         let x = r.x+title_w+44.0*i.to_f32()
         let sign: f32 = if i == 0 { -1.0 } else { 1.0 }
-        for d in [-6.0f32,6.0f32] {
-            painter_line(mut p,x+22.0-3.0*sign,r.y+30.0+d,x+22.0+3.0*sign,r.y+30.0,2.0,g.text)
+        for d in [-5.0f32,5.0f32] {
+            painter_line(mut p,x+22.0-2.5*sign,r.y+25.0+d,x+22.0+2.5*sign,r.y+25.0,1.6,muted)
         }
-        today_hit(mut hits,clip,rect(x,r.y+8.0,44.0,44.0),if i == 0 { .TodayCalPrev } else { .TodayCalNext })
+        today_hit(mut hits,clip,rect(x,r.y+4.0,44.0,44.0),if i == 0 { .TodayCalPrev } else { .TodayCalNext })
     }
     let w = r.w/7.0
     let letters = "MTWTFSS"
     for i in 0..7 {
-        painter_center(mut p,rect(r.x+w*i.to_f32(),r.y+58.0,w,20.0),letters[i..i+1],12.0,muted)
+        painter_center(mut p,rect(r.x+w*i.to_f32(),r.y+48.0,w,18.0),letters[i..i+1],11.0,muted)
     }
     let first = month_start(y,mo)
     for n in 1i32..=month_days(y,mo) {
         let cell = first+n-1
-        let b = rect(r.x+w*(cell%7).to_f32(),r.y+82.0+32.0*(cell/7).to_f32(),w,28.0)
+        let b = rect(r.x+w*(cell%7).to_f32(),r.y+72.0+32.0*(cell/7).to_f32(),w,28.0)
         let color = if cell%7 >= 5 { muted } else { g.text }
         if y == s.year && mo == s.month && n == s.day {
             let d = std.f32.min(28.0,w)
-            painter_rect(mut p,rect(b.x+(w-d)*0.5,b.y+(28.0-d)*0.5,d,d),d*0.5,accent)
-            color = theme_on_accent(t)
+            let badge_bg = mix_rgb(g.base, g.text, if theme_is_light(t) { 0.82 } else { 0.62 })
+            painter_rect(mut p,rect(b.x+(w-d)*0.5,b.y+(28.0-d)*0.5,d,d),d*0.5,badge_bg)
+            color = contrast_ink(badge_bg, 0x0a0a0a, 0xffffff)
         }
-        painter_center(mut p,b,"$n",14.0,color)
+        painter_center(mut p,b,"$n",13.0,color)
     }
 }
 
@@ -211,7 +236,7 @@ priv fn today_draw(mut p: Painter, m: Model, mut hits: Vec<Hit>, l: HomeLayout) 
     let g = ground_panel(.Home,t)
     let bg = t.popups.background
     let edge = t.popups.border
-    let bw = std.f32.min(2.0,t.popups.border_width)
+    let bw = std.f32.min(4.0,t.popups.border_width)
     let before = hits.len()
     painter_push_clip(mut p,viewport)
     // Keep all backgrounds below one shared content layer. Otherwise a
@@ -228,15 +253,7 @@ priv fn today_draw(mut p: Painter, m: Model, mut hits: Vec<Hit>, l: HomeLayout) 
             r.y -= m.home.scroll_y
             if !intersects(viewport,r) || r.x+r.w <= 0.0 || r.x >= l.w { continue }
             if backgrounds {
-                let radius = ui_rounded(t,r,t.spacing.corner_radius)
-                if radius == 0.0 && bw > 0.0 {
-                    let inner = rect_inset(r,bw)
-                    painter_rect_rgba(mut p,inner,0.0,bg.rgb,bg.alpha)
-                    for x in [r.x,r.x+r.w-bw] { painter_rect_rgba(mut p,rect(x,inner.y,bw,inner.h),0.0,edge.rgb,edge.alpha) }
-                    for y in [r.y,r.y+r.h-bw] { painter_rect_rgba(mut p,rect(r.x,y,r.w,bw),0.0,edge.rgb,edge.alpha) }
-                } else {
-                    painter_border_rgba(mut p,r,radius,bg.rgb,bg.alpha,edge.rgb,edge.alpha,bw)
-                }
+                painter_border_rgba(mut p,r,ui_rounded(t,r),bg.rgb,bg.alpha,edge.rgb,edge.alpha,bw)
                 continue
             }
             painter_push_clip(mut p,rect_inset(r,bw))
@@ -263,68 +280,156 @@ priv fn today_rule(mut p: Painter, r: Rect, y: f32, color: u32) {
     painter_rect_rgba(mut p,rect(r.x,y,r.w,1.0),0.0,color,0.14)
 }
 
-priv fn today_meter(mut p: Painter, r: Rect, value: i32, color: u32, track: u32) {
+priv fn today_meter(mut p: Painter, t: Theme, r: Rect, value: i32, color: u32, track: u32) {
+    let w = r.w*std.num.clamp(value,0,100).to_f32()*0.01
+    if t.spacing.corner_radius <= 0.0 {
+        // Disjoint flat spans keep all square meters in the same two batches.
+        painter_rect_rgba(mut p,rect(r.x+w,r.y,r.w-w,r.h),0.0,track,0.14)
+        painter_rect(mut p,rect(r.x,r.y,w,r.h),0.0,color)
+        return
+    }
     painter_rect_rgba(mut p,r,r.h*0.5,track,0.14)
-    if value <= 0 { return }
-    let w = r.w*value.to_f32()*0.01
-    painter_rect(mut p,rect(r.x,r.y,w,r.h),std.f32.min(w,r.h)*0.5,color)
+    if w > 0.0 { painter_rect(mut p,rect(r.x,r.y,w,r.h),std.f32.min(w,r.h)*0.5,color) }
 }
 
 priv fn today_title(mut p: Painter, r: Rect, label: str, badge: str, g: Ground, t: Theme) needs { GlSys } {
-    let w = std.f32.min(r.w*0.55,painter_text_width(mut p,badge,13.0)+24.0)
-    painter_draw_text(mut p,rect(r.x,r.y+10.0,r.w-w-4.0,30.0),label,19.0,g.text,false,true)
+    let w = std.f32.min(r.w*0.55,painter_text_width(mut p,badge,12.0)+22.0)
+    painter_draw_text(mut p,rect(r.x,r.y+10.0,r.w-w-4.0,30.0),label,17.0,g.text,false,true)
     let b = rect(r.x+r.w-w,r.y+13.0,w,24.0)
-    painter_rect_rgba(mut p,b,12.0,t.palette.accent,0.15)
-    painter_center(mut p,b,badge,12.0,g.hue(t,t.palette.accent))
+    painter_rect_rgba(mut p,b,ui_rounded(t,b),t.palette.accent,0.14)
+    painter_center(mut p,b,badge,11.5,g.hue(t,t.palette.accent))
+}
+
+// Vector robot mark for the Omarchy A Agents widget header.
+priv fn agent_robot_glyph(mut p: Painter, x: f32, y: f32, fg: u32, bg: u32) {
+    painter_line(mut p, x, y - 10.0, x, y - 6.0, 1.6, fg)
+    painter_rect(mut p, rect(x - 1.5, y - 12.0, 3.0, 3.0), 1.5, fg)
+    painter_rect(mut p, rect(x - 9.0, y - 6.0, 18.0, 13.0), 5.0, fg)
+    painter_rect(mut p, rect(x - 11.5, y - 2.0, 2.5, 5.0), 1.0, fg)
+    painter_rect(mut p, rect(x + 9.0, y - 2.0, 2.5, 5.0), 1.0, fg)
+    painter_rect(mut p, rect(x - 4.8, y - 1.5, 3.0, 3.0), 1.5, bg)
+    painter_rect(mut p, rect(x + 1.8, y - 1.5, 3.0, 3.0), 1.5, bg)
+}
+
+// Recognizable vector brand glyphs for top AI agents (zero external assets, 60 FPS).
+priv fn agent_brand_glyph(mut p: Painter, row: AgentRow, cx: f32, cy: f32, g: Ground, t: Theme) needs { GlSys } {
+    let key = std.text.lower(row.id)
+    if key.contains("claude") {
+        // Terracotta 10-ray starburst (matching Omarchy A Agents widget).
+        let terra: u32 = 0xd97757
+        let rays: Vec<(f32, f32)> = [
+            (0.0, -14.0), (8.2, -11.3), (13.3, -4.3), (13.3, 4.3), (8.2, 11.3),
+        ]
+        for v in rays {
+            painter_line(mut p, cx - v.0, cy - v.1, cx + v.0, cy + v.1, 2.6, terra)
+        }
+        painter_rect(mut p, rect(cx - 4.0, cy - 4.0, 8.0, 8.0), 4.0, terra)
+    } else if key.contains("codex") || key.contains("openai") {
+        // Cloud/bubble silhouette with >_ terminal cutout.
+        let fg = g.text
+        painter_rect(mut p, rect(cx - 13.0, cy - 6.0, 26.0, 17.0), 8.5, fg)
+        painter_rect(mut p, rect(cx - 9.0, cy - 13.0, 15.0, 15.0), 7.5, fg)
+        painter_rect(mut p, rect(cx + 1.0, cy - 10.0, 11.0, 11.0), 5.5, fg)
+        painter_line(mut p, cx - 7.0, cy - 3.5, cx - 2.5, cy + 0.5, 2.0, g.base)
+        painter_line(mut p, cx - 2.5, cy + 0.5, cx - 7.0, cy + 4.5, 2.0, g.base)
+        painter_line(mut p, cx + 1.0, cy + 4.5, cx + 7.5, cy + 4.5, 2.0, g.base)
+    } else if key.contains("grok") {
+        // Crisp ring + diagonal slash (Ø).
+        let fg = g.text
+        ui_arc(mut p, cx, cy, 10.5, 0.0, 32, 2.4, fg)
+        painter_line(mut p, cx - 12.0, cy + 12.0, cx + 12.0, cy - 12.0, 2.6, fg)
+    } else if key.contains("gemini") || key.contains("agy") {
+        // 4-point sparkle star.
+        let c = g.hue(t, t.palette.cyan)
+        painter_triangle(mut p, cx, cy - 14.0, cx - 3.8, cy, cx + 3.8, cy, c)
+        painter_triangle(mut p, cx, cy + 14.0, cx - 3.8, cy, cx + 3.8, cy, c)
+        painter_triangle(mut p, cx - 14.0, cy, cx, cy - 3.8, cx, cy + 3.8, c)
+        painter_triangle(mut p, cx + 14.0, cy, cx, cy - 3.8, cx, cy + 3.8, c)
+    } else if key.contains("cursor") {
+        // Geometric 3D cube outline.
+        let fg = g.text
+        painter_line(mut p, cx, cy - 13.0, cx + 11.5, cy - 6.5, 2.0, fg)
+        painter_line(mut p, cx + 11.5, cy - 6.5, cx + 11.5, cy + 6.5, 2.0, fg)
+        painter_line(mut p, cx + 11.5, cy + 6.5, cx, cy + 13.0, 2.0, fg)
+        painter_line(mut p, cx, cy + 13.0, cx - 11.5, cy + 6.5, 2.0, fg)
+        painter_line(mut p, cx - 11.5, cy + 6.5, cx - 11.5, cy - 6.5, 2.0, fg)
+        painter_line(mut p, cx - 11.5, cy - 6.5, cx, cy - 13.0, 2.0, fg)
+        painter_line(mut p, cx, cy, cx, cy + 13.0, 1.8, fg)
+        painter_line(mut p, cx, cy, cx + 11.5, cy - 6.5, 1.8, fg)
+        painter_line(mut p, cx, cy, cx - 11.5, cy - 6.5, 1.8, fg)
+    } else if key.contains("copilot") {
+        // Twin-lens visor.
+        let fg = g.text
+        painter_border_rgba(mut p, rect(cx - 12.0, cy - 6.0, 10.5, 12.0), 4.0, fg, 0.10, fg, 1.0, 1.8)
+        painter_border_rgba(mut p, rect(cx + 1.5, cy - 6.0, 10.5, 12.0), 4.0, fg, 0.10, fg, 1.0, 1.8)
+        painter_line(mut p, cx - 1.5, cy - 2.0, cx + 1.5, cy - 2.0, 2.0, fg)
+    } else if key.contains("opencode") {
+        // Crisp < /> code brackets.
+        let fg = g.text
+        painter_line(mut p, cx - 6.0, cy - 8.0, cx - 12.5, cy, 2.2, fg)
+        painter_line(mut p, cx - 12.5, cy, cx - 6.0, cy + 8.0, 2.2, fg)
+        painter_line(mut p, cx + 6.0, cy - 8.0, cx + 12.5, cy, 2.2, fg)
+        painter_line(mut p, cx + 12.5, cy, cx + 6.0, cy + 8.0, 2.2, fg)
+        painter_line(mut p, cx + 2.5, cy - 9.0, cx - 2.5, cy + 9.0, 2.0, g.hue(t, t.palette.accent))
+    } else {
+        let accent = if row.ready { t.palette.accent } else { g.subtext(t) }
+        let b = rect(cx - 15.0, cy - 15.0, 30.0, 30.0)
+        painter_rect_rgba(mut p, b, 15.0, accent, 0.18)
+        painter_center(mut p, b, ui_monogram(row.name), 15.0, g.hue(t, accent))
+    }
 }
 
 priv fn today_agents(mut p: Painter, m: Model, content: Rect, viewport: Rect, g: Ground) needs { GlSys } {
     let r = content
     let t: view Theme = m.theme
     let rows: view Vec<AgentRow> = m.today.agents
-    let active = 0u64
-    for row in rows { if row.ready { active += 1 } }
-    today_title(mut p,r,"Agents","$active / ${rows.len()} active",g,t)
     let muted = g.subtext(t)
+    // Omarchy A Agents header: robot glyph + bold "Agents" + uppercase "LET THE TOKENS FLOW".
+    agent_robot_glyph(mut p, r.x + 12.0, r.y + 28.0, g.text, g.base)
+    painter_draw_text(mut p, rect(r.x + 32.0, r.y + 9.0, r.w - 36.0, 21.0), "Agents", 15.0, g.text, false, true)
+    painter_label(mut p, rect(r.x + 32.0, r.y + 30.0, r.w - 36.0, 16.0), "LET THE TOKENS FLOW", 9.5, muted)
+    today_rule(mut p, r, r.y + 52.0, g.text)
     if rows.is_empty() {
-        painter_label(mut p,rect(r.x,r.y+49.0,r.w,24.0),"No active agents",16.0,g.text)
-        painter_label(mut p,rect(r.x,r.y+74.0,r.w,22.0),"Sign in to an agent to see usage here.",13.0,muted)
+        painter_center(mut p, rect(r.x, r.y + 56.0, r.w, 46.0), "No active agents", 13.0, muted)
         return
     }
     let scrolling = m.today.agents_max_scroll > 0.0
-    let track = rect(r.x,r.y+46.0,r.w,r.h-52.0)
-    if scrolling { r.w -= 8.0 }
-    let list_rect = rect(r.x,track.y,r.w,track.h)
-    painter_push_clip(mut p,list_rect)
-    let clip = rect_intersection(viewport,list_rect)
-    let y = list_rect.y-m.today.agents_scroll_y
-    for row in rows {
-        if y >= clip.y+clip.h { break }
-        if y+60.0 > clip.y {
-            today_rule(mut p,r,y,g.text)
-            let b = rect(r.x+1.0,y+13.0,34.0,34.0)
-            let accent = if row.ready { t.palette.accent } else { muted }
-            painter_rect_rgba(mut p,b,17.0,accent,0.18)
-            painter_center(mut p,b,ui_monogram(row.name),16.0,g.hue(t,accent))
-            let x = r.x+44.0
-            let width = r.w-44.0
-            let tier = std.f32.min(width*0.4,painter_text_width(mut p,row.tier,12.0)+2.0)
-            painter_draw_text(mut p,rect(x,y+6.0,width-tier-6.0,23.0),row.name,15.0,g.text,false,true)
-            today_right(mut p,rect(x+width-tier,y+6.0,tier,23.0),row.tier,12.0,muted)
+    let track = rect(r.x, r.y + 54.0, r.w, std.f32.max(0.0, r.h - 56.0))
+    let area_w = if scrolling { r.w - 8.0 } else { r.w }
+    let list_rect = rect(r.x, track.y, area_w, track.h)
+    if scrolling { painter_push_clip(mut p, list_rect) }
+    let clip = rect_intersection(viewport, list_rect)
+    let row_count = today_agents_rows(rows.len())
+    for rr in 0..row_count {
+        let ry = list_rect.y + rr.to_f32() * 108.0 - m.today.agents_scroll_y
+        if ry >= clip.y + clip.h { break }
+        if ry + 108.0 <= clip.y { continue }
+        if rr > 0 { today_rule(mut p, rect(r.x, ry, area_w, 1.0), ry, g.text) }
+        let start = rr * 3
+        let count_in_row = std.num.min(3u64, rows.len() - start)
+        let cols: u64 = if row_count == 1 { count_in_row } else { 3 }
+        let tile_w = area_w / cols.to_f32()
+        for c in 0..count_in_row {
+            let row: view AgentRow = rows[start + c]
+            let tx = r.x + c.to_f32() * tile_w
+            let cx = tx + tile_w * 0.5
+            agent_brand_glyph(mut p, row, cx, ry + 34.0, g, t)
+            painter_center(mut p, rect(tx + 4.0, ry + 60.0, tile_w - 8.0, 20.0), row.name, 13.0, g.text)
             if row.percent >= 0 {
-                let label_w = std.f32.min(width*0.38,painter_text_width(mut p,row.detail,12.0)+8.0)
-                let color = g.hue(t,if row.percent >= 90 { t.palette.red } else { accent })
-                painter_label(mut p,rect(x,y+30.0,label_w,21.0),row.detail,12.0,muted)
-                today_meter(mut p,rect(x+label_w,y+38.0,width-label_w-50.0,5.0),row.percent,color,g.text)
-                today_right(mut p,rect(x+width-48.0,y+30.0,48.0,21.0),"${row.percent}%",13.0,color)
-            } else {
-                painter_label(mut p,rect(x,y+30.0,width,21.0),row.detail,13.0,muted)
+                let mw = std.f32.min(tile_w - 28.0, 74.0)
+                let color = g.hue(t, if row.percent >= 90 { t.palette.red } else { t.palette.accent })
+                today_meter(mut p, t, rect(cx - mw * 0.5, ry + 83.0, mw, 3.5), row.percent, color, g.text)
+                painter_center(mut p, rect(tx + 4.0, ry + 88.0, tile_w - 8.0, 15.0), "${row.percent}%", 10.0, muted)
+            } else if !row.detail.is_empty() && row.detail != "0 prompts · 0 sessions" {
+                let d = row.detail.replace(" · 0 sessions", "").replace("0 prompts · ", "")
+                painter_center(mut p, rect(tx + 4.0, ry + 82.0, tile_w - 8.0, 18.0), d, 10.5, muted)
             }
         }
-        y += 60.0
     }
-    painter_pop_clip(mut p)
-    scroll_thumb(mut p,track,m.today.agents_scroll_y,m.today.agents_max_scroll,g.text)
+    if scrolling {
+        painter_pop_clip(mut p)
+        scroll_thumb(mut p, track, m.today.agents_scroll_y, m.today.agents_max_scroll, g.text)
+    }
 }
 
 priv fn scroll_thumb(mut p: Painter, r: Rect, offset: f32, limit: f32, color: u32) {
@@ -339,7 +444,7 @@ priv fn today_power(mut p: Painter, m: Model, r: Rect, g: Ground) needs { GlSys 
     let pct = (m.hw.battery ?? 0).to_i32()
     let color = if pct < 15 && !m.hw.plugged { m.theme.palette.red } else { m.theme.palette.accent }
     painter_label(mut p,rect(r.x,r.y+48.0,r.w,30.0),hardware_battery_summary(m.hw),17.0,g.text)
-    today_meter(mut p,rect(r.x,r.y+92.0,r.w,9.0),pct,color,g.text)
+    today_meter(mut p,m.theme,rect(r.x,r.y+92.0,r.w,9.0),pct,color,g.text)
 }
 
 priv fn monitor_line(mut p: Painter, r: Rect, y: f32, name: str, value: str, g: Ground, muted: u32) needs { GlSys } {
@@ -419,30 +524,32 @@ priv fn today_weather(mut p: Painter, m: Model, mut hits: Vec<Hit>, r: Rect, cli
     let muted = g.subtext(m.theme)
     let accent = g.hue(m.theme,m.theme.palette.accent)
     let empty = w.temp.is_empty()
-    let left = std.f32.min(151.0,r.w*0.47)
-    if !empty { weather_symbol(mut p,w.icon,r.x+20.0,r.y+50.0,40.0,g.text,accent) }
+    let left = std.f32.min(156.0,r.w*0.48)
+    if !empty { weather_symbol(mut p,w.icon,r.x+20.0,r.y+46.0,36.0,g.text,accent) }
     let temp = if empty { "—" } else { w.temp.clone() }
-    let size = painter_fitted(mut p,left-47.0,temp,40.0)
-    painter_draw_text(mut p,rect(r.x+46.0,r.y+15.0,left-46.0,70.0),temp,size,g.text,false,true)
+    let size = painter_fitted(mut p,left-48.0,temp,38.0)
+    painter_draw_text(mut p,rect(r.x+46.0,r.y+14.0,left-46.0,64.0),temp,size,g.text,false,true)
     let status = if m.today.fetching { "Fetching…" } else if m.today.offline { "Offline" } else { "Tap to refresh" }
     let place = if w.place.is_empty() { "Set location" } else { w.place.clone() }
     let x = r.x+left+4.0
     let width = r.w-left-4.0
-    today_right(mut p,rect(x,r.y+11.0,width,28.0),place,17.0,g.text)
-    today_right(mut p,rect(x,r.y+40.0,width,20.0),if empty { status } else { w.feels },13.0,muted)
+    today_right(mut p,rect(x,r.y+14.0,width,26.0),place,15.0,g.text)
+    let sub1 = if empty { status } else { std.text.upper(w.feels) }
+    today_right(mut p,rect(x,r.y+42.0,width,18.0),sub1,11.0,muted)
     if !empty {
-        today_right(mut p,rect(x,r.y+63.0,width,20.0),if m.today.offline || m.today.fetching { status } else { w.wind },13.0,muted)
+        let sub2 = if m.today.offline || m.today.fetching { status } else { std.text.upper(w.wind) }
+        today_right(mut p,rect(x,r.y+62.0,width,18.0),sub2,11.0,muted)
     }
-    today_hit(mut hits,clip,rect(r.x,r.y+6.0,r.w,88.0),.TodayRefresh)
+    today_hit(mut hits,clip,rect(r.x,r.y+4.0,r.w,88.0),.TodayRefresh)
     if w.forecast.is_empty() { return }
-    today_rule(mut p,r,r.y+94.0,g.text)
+    today_rule(mut p,r,r.y+92.0,g.text)
     let span = r.w/w.forecast.len().to_f32()
     for i in 0..w.forecast.len() {
         let day: view Forecast = w.forecast[i]
         let col = r.x+i.to_f32()*span
-        painter_center(mut p,rect(col,r.y+102.0,span,18.0),day.day,12.0,muted)
-        weather_symbol(mut p,day.icon,col+span*0.5,r.y+143.0,30.0,g.text,accent)
-        today_right(mut p,rect(col,r.y+165.0,span*0.5-3.0,22.0),day.high,15.0,g.text)
-        painter_label(mut p,rect(col+span*0.5+3.0,r.y+165.0,span*0.5-3.0,22.0),day.low,15.0,muted)
+        painter_center(mut p,rect(col,r.y+100.0,span,18.0),std.text.upper(day.day),11.0,muted)
+        weather_symbol(mut p,day.icon,col+span*0.5,r.y+138.0,26.0,g.text,accent)
+        today_right(mut p,rect(col,r.y+162.0,span*0.5-3.0,22.0),day.high,13.5,g.text)
+        painter_label(mut p,rect(col+span*0.5+3.0,r.y+162.0,span*0.5-3.0,22.0),day.low,13.5,muted)
     }
 }

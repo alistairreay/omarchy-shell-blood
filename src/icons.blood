@@ -18,9 +18,15 @@ priv struct IconRecord {
 pub struct IconCache {
     pub generation: u64 = 1,
     pub revision: u64 = 0,
-    priv atlas: RgbaAtlas = rgba_atlas_new(1024, 1024),
-    priv slots: Map<str, IconSlot> = Map.new<str, IconSlot>(),
+    pub texture_gen: u64 = 1,
+    priv atlas: RgbaAtlas = rgba_atlas_new(1024, 512),
+    priv slots: Map<str, u64> = Map.new<str, u64>(),
     priv records: Vec<IconRecord> = [],
+    priv staging: bool = false,
+    priv staging_atlas: RgbaAtlas = rgba_atlas_new(1024, 512),
+    priv staging_slots: Map<str, u64> = Map.new<str, u64>(),
+    priv staging_records: Vec<IconRecord> = [],
+    priv staging_expected: u64 = 0,
     priv page: u64 = 0,
     priv queued: bool = false,
 }
@@ -36,7 +42,34 @@ priv fn icon_catalog_changed(before: Catalog, after: Catalog) -> bool {
 }
 
 priv fn icon_invalidate(mut cache: IconCache) {
-    cache = IconCache { generation: cache.generation + 1 }
+    cache = IconCache { generation: cache.generation + 1, texture_gen: cache.texture_gen + 1 }
+}
+
+// Keep currently visible icons rendered on screen while IconWorker decodes the new
+// generation into staging buffers, then swap atomically with zero blank frames.
+priv fn icon_begin_refresh(mut cache: IconCache) {
+    if cache.records.is_empty() {
+        icon_invalidate(mut cache)
+        return
+    }
+    cache.generation += 1
+    cache.queued = false
+    cache.staging = true
+    cache.staging_atlas = rgba_atlas_new(1024, 512)
+    cache.staging_slots = Map.new<str, u64>()
+    cache.staging_records.clear()
+    cache.staging_expected = 0
+}
+
+priv fn icon_commit_staging(mut cache: IconCache) {
+    cache.atlas = cache.staging_atlas
+    cache.slots = std.mem.take(mut cache.staging_slots)
+    cache.records = std.mem.take(mut cache.staging_records)
+    cache.revision = cache.records.len()
+    cache.texture_gen += 1
+    cache.staging = false
+    cache.staging_atlas = rgba_atlas_new(1024, 512)
+    cache.staging_expected = 0
 }
 
 priv struct IconJob {
@@ -48,22 +81,69 @@ priv struct IconJob {
 
 priv struct IconResult {
     priv generation: u64,
-    priv key: str,
-    priv pixels: Vec<u8>,
+    priv key: str = "",
+    priv pixels: Vec<u8> = [],
+    priv done: bool = false,
+}
+
+// Growth invalidates GPU storage but must not discard queued decoder results.
+priv fn icon_texture_generation(c: IconCache) -> u64 {
+    c.texture_gen*2 + if c.atlas.h == 512 { 0 } else { 1 }
+}
+
+priv fn icon_slot(c: IconCache, key: str) -> Option<IconSlot> {
+    let index = c.slots.lookup(key)?
+    .Some(c.records[index].slot)
+}
+
+priv fn icon_pack_into(mut atlas: RgbaAtlas, mut slots: Map<str, u64>, mut records: Vec<IconRecord>,
+    move key: str, move pixels: Vec<u8>) -> bool {
+    if pixels.len() != ICON_BYTES || slots.contains(key) { return false }
+    let cell = rgba_atlas_pack(mut atlas, ICON_PX, ICON_PX)
+    if cell.is_none() && atlas.h == 512 {
+        atlas.h = 1024
+        for r in mut records {
+            r.slot.v0 *= 0.5
+            r.slot.v1 *= 0.5
+        }
+        cell = rgba_atlas_pack(mut atlas, ICON_PX, ICON_PX)
+    }
+    let (x, y) = cell ?? return false
+    let height = atlas.h.to_f32()
+    // Sample texel centres so linear filtering never reaches the uninitialised gutter.
+    let slot = IconSlot { x, y, w: ICON_PX, h: ICON_PX,
+        u0: (x.to_f32()+0.5)/1024.0, v0: (y.to_f32()+0.5)/height,
+        u1: ((x+ICON_PX).to_f32()-0.5)/1024.0, v1: ((y+ICON_PX).to_f32()-0.5)/height }
+    let index = records.len()
+    slots.insert(move key, index)
+    records.push(move IconRecord { slot, pixels: move pixels })
+    true
 }
 
 priv fn icon_accept(mut cache: IconCache, move result: IconResult) -> bool {
-    if result.generation != cache.generation || result.pixels.len() != ICON_BYTES
-        || cache.slots.contains(result.key) { return false }
-    let (x, y) = rgba_atlas_pack(mut cache.atlas, ICON_PX, ICON_PX) ?? return false
-    // Sample texel centres so linear filtering never reaches the uninitialised gutter.
-    let slot = IconSlot { x, y, w: ICON_PX, h: ICON_PX,
-        u0: (x.to_f32()+0.5)/1024.0, v0: (y.to_f32()+0.5)/1024.0,
-        u1: ((x+ICON_PX).to_f32()-0.5)/1024.0, v1: ((y+ICON_PX).to_f32()-0.5)/1024.0 }
+    if result.generation != cache.generation { return false }
+    if result.done {
+        if cache.staging {
+            icon_commit_staging(mut cache)
+            return true
+        }
+        return false
+    }
     let IconResult { key, pixels, .. } = move result
-    cache.slots.insert(move key, slot)
-    cache.records.push(move IconRecord { slot, pixels: move pixels })
-    cache.revision += 1
+    if cache.staging {
+        if !icon_pack_into(mut cache.staging_atlas, mut cache.staging_slots, mut cache.staging_records, move key, move pixels) {
+            return false
+        }
+        if cache.staging_expected > 0 && cache.staging_records.len() >= cache.staging_expected {
+            icon_commit_staging(mut cache)
+            return true
+        }
+        return false
+    }
+    if !icon_pack_into(mut cache.atlas, mut cache.slots, mut cache.records, move key, move pixels) {
+        return false
+    }
+    cache.revision = cache.records.len()
     true
 }
 
@@ -84,7 +164,12 @@ priv fn icon_run(ep: IconEndpoints) needs { IconSys, OsSys } {
                 loaded = 0
                 pending = 0
             }
-            if i >= job.requests.len() || loaded >= ICON_CAPACITY { break }
+            if i >= job.requests.len() || loaded >= ICON_CAPACITY {
+                let done_res = IconResult { generation: job.generation, done: true }
+                if ep.results.try_send(move done_res).is_err() { return }
+                OsSys.wake_signal()
+                break
+            }
             let (id, name) = job.requests[i].clone()
             i += 1
             let pixels = Vec.filled<u8>(ICON_BYTES, 0)

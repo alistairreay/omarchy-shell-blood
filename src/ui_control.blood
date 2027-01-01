@@ -17,49 +17,61 @@ pub struct ToggleCardLayout {
 pub fn control_toggle_card_layout(t: Theme, index: u64, width: f32 = 356.0) -> ToggleCardLayout {
     let w = (width-32.0)*0.5
     let x = 12.0 + (w+8.0)*index.to_f32()
-    let y: f32 = 56.0
-    let card = rect(x, y, w, 56.0)
+    let y: f32 = 12.0
+    let card = rect(x, y, w, 58.0)
     let split = index < 2
     let toggle = if split { card.w - 48.0 } else { card.w }
-    let dot_x = x + toggle - (if split { 16.0 } else { 20.0 })
-    let pad = theme_spacing_pad(t, 12.0)
-    let left = x + pad
+    let pad = theme_spacing_pad(t, 10.0)
+    let left = x + 32.0
     ToggleCardLayout {
         card,
-        label: rect(left, y + 6.0, dot_x - 8.0 - left, 23.0),
-        detail: rect(left, y + 28.0, toggle - pad - 8.0, 20.0),
-        dot: rect(dot_x, y + 13.0, 8.0, 8.0),
+        label: rect(left, y + 8.0, std.f32.max(24.0, toggle - 32.0), 22.0),
+        detail: rect(left, y + 30.0, std.f32.max(24.0, toggle - 32.0), 18.0),
+        dot: rect(x + pad, y + 25.0, 8.0, 8.0),
         toggle: rect(x, y, toggle, card.h),
         picker: if split { .Some(rect(x + toggle, y, card.w - toggle, card.h)) } else { .None },
     }
 }
 
+// Calm Omarchy A active tile styling: high-contrast elevated/tinted surface, NOT a neon brick.
+priv fn control_tile(mut p: Painter, t: Theme, panel: Ground, r: Rect, on: bool) -> Ground {
+    let light = theme_is_light(t)
+    let base_card = swatch_over(t.controls.normal_fill, panel.base)
+    let fill = if on {
+        let lift = mix_rgb(panel.base, panel.text, if light { 0.14 } else { 0.24 })
+        mix_rgb(lift, t.palette.accent, if light { 0.16 } else { 0.18 })
+    } else { base_card }
+    let edge = if on {
+        swatch(mix_rgb(panel.text, t.palette.accent, 0.45), if light { 0.72 } else { 0.65 })
+    } else { t.controls.normal_border }
+    let bw = if on { std.f32.max(1.0, t.controls.border_width) } else { t.controls.border_width }
+    ui_framed(mut p, t, r, fill, edge, bw)
+    panel.on(t, fill)
+}
+
 priv fn ui_toggle_card(
-    mut p: Painter, t: Theme, panel: Ground, mut hits: Vec<Hit>, index: u64,
+    mut p: Painter, t: Theme, panel: Ground, hw: Hardware, mut hits: Vec<Hit>, index: u64,
     name: str, detail: str, on: bool, action: UiAction,
 ) needs { GlSys } {
-    let layout = control_toggle_card_layout(t, index,p.w)
+    let layout = control_toggle_card_layout(t, index, p.w)
     let r = layout.card
-    let g = if on {
-        let accent = t.palette.accent
-        ui_outlined(mut p, t, r, 14.0, accent, accent)
-        Ground { base: accent, text: theme_on_accent(t) }
+    let g = control_tile(mut p, t, panel, r, on)
+    let ic = if on { g.text } else { g.subtext(t) }
+    if action == .Wifi {
+        ui_wifi_arc_icon(mut p, t, Ground { base: g.base, text: ic }, hw, r.x + 17.0, r.y + r.h * 0.5, 1.0, true)
     } else {
-        let fill = swatch_over(t.controls.normal_fill, theme_card_rgb(t))
-        ui_card(mut p, t, r, 14.0, fill)
-        panel.on(t, fill)
+        ui_bt_icon(mut p, r.x + 17.0, r.y + r.h * 0.5, 0.95, ic)
     }
-    ui_caption(mut p, layout.label, name, t.font.subtitle, g.text)
-    let sub = if on { g.text } else { g.subtext(t) }
-    ui_clipped(mut p, layout.detail, detail, t.font.body_small, sub)
-    ui_block(mut p, t, layout.dot, 4.0, if on { g.text } else { g.faint() })
+    let name_sz = painter_fitted(mut p, layout.label.w, name, t.font.body)
+    painter_draw_text(mut p, layout.label, name, name_sz, g.text, false, true)
+    let sub = g.subtext(t)
+    ui_clipped(mut p, layout.detail, detail, t.font.caption, sub)
     ui_hit(mut hits, layout.toggle, action)
     if layout.picker is .Some(picker) {
-        painter_rect(mut p, rect(picker.x, r.y + 12.0, 1.0, 32.0), 0.0, g.faint())
-        let cx = picker.x + picker.w * 0.5
+        let cx = picker.x + picker.w * 0.5 + 4.0
         let cy = picker.y + picker.h * 0.5
-        for d in [-5.0f32, 5.0f32] {
-            painter_line(mut p, cx - 2.5, cy + d, cx + 2.5, cy, 1.6, g.text)
+        for d in [-4.5f32, 4.5f32] {
+            painter_line(mut p, cx - 2.2, cy + d, cx + 2.2, cy, 1.5, if on { g.text } else { g.subtext(t) })
         }
         ui_hit(mut hits, picker, if action == .Wifi { .OpenWifiModal } else { .OpenBtModal })
     }
@@ -78,6 +90,7 @@ pub struct ControlState {
 @derive(Copy)
 pub struct ControlLayout {
     pub card: Rect,
+    pub phone: bool,
     pub grow: f32,
     pub span: f32,
     pub width: f32,
@@ -95,29 +108,42 @@ priv fn control_layout_at(m: Model, w: f32, h: f32, reveal: f32, compact: bool) 
     let ow = if output { m.home.w } else { w }
     let oh = if output { m.home.h } else { h }
     let phone = std.f32.min(ow,oh) < 600.0
-    let y = theme_bar_height(m.theme).to_f32()+if phone { 0.0 } else { 8.0 }
+    // Keep the touch shell's original insets only when neither file supplies a gap.
+    let spacing = m.theme.spacing
+    let gap = spacing.gaps_out
+    let top_gap = if spacing.gaps_configured { std.f32.min(gap,std.f32.max(0.0,h-540.0)) } else { 8.0 }
+    let y = theme_bar_height(m.theme).to_f32()+if phone { 0.0 } else { top_gap }
     let width = if phone { w } else { 356.0f32 }
-    let available = std.f32.max(1.0,oh-y-if m.osk.visible { OSK_HEIGHT } else { 0.0 })
-    let height = if phone { available } else { std.f32.min(488.0,available) }
+    let available = std.f32.max(1.0,oh-y-if m.osk.visible { osk_height(m) } else { 0.0 })
+    let sub_h: f32 = 398.0 + 98.0 * std.num.clamp(m.control.subpage_track.value, 0.0, 1.0)
+    let target_h = if m.control.confirm != 0 { 260.0f32 } else { sub_h }
+    let height = if phone { available } else { std.f32.min(target_h, available) }
     let span = y+height
-    let x = if phone { 0.0f32 } else { w-width-10.0 }
+    let side_gap = if spacing.gaps_configured { std.f32.min(gap,std.f32.max(0.0,w-width)) } else { 10.0 }
+    let x = if phone { 0.0f32 } else { w-width-side_gap }
     let top = r*span-height*grow
-    if m.power_menu {
-        width = std.f32.min(300.0,w-16.0)
-        height = 304.0
+    if m.clock_panel {
+        width = std.f32.min(520.0, w - 24.0)
+        height = std.f32.min(446.0, oh - 48.0)
+        x = (w - width) * 0.5
+        span = (h + height) * 0.5
+        top = r * span - height * grow
+    } else if m.power_menu {
+        width = std.f32.min(296.0,w-2.0*std.f32.min(gap,w*0.25))
+        height = 296.0
         x = (w-width)*0.5
         span = (h+height)*0.5
         top = r*span-height*grow
     }
-    ControlLayout { card: rect(x+width*(1.0-grow)*0.5,top,width*grow,height*grow), grow,span,width,height }
+    ControlLayout { phone, card: rect(x+width*(1.0-grow)*0.5,top,width*grow,height*grow), grow,span,width,height }
 }
 
-priv fn control_snap(mut c: ControlState, keep: bool, velocity: f32, now: u64) {
+priv fn control_snap(mut c: ControlState, keep: bool, velocity: f32, now: u64, reduce_motion: bool = false) {
     c.last = now
     c.pulling = false
-    c.close_by = if keep { 0 } else { now+1100 }
-    c.reveal = spring_start(if keep { SPRING_OPEN } else { SPRING_CLOSE },c.reveal.pos,
-        if keep { 1.0 } else { 0.0 },velocity)
+    c.close_by = if keep { 0 } else if reduce_motion { now } else { now+1100 }
+    c.reveal = spring_start_motion(if keep { SPRING_OPEN } else { SPRING_CLOSE },c.reveal.pos,
+        if keep { 1.0 } else { 0.0 },velocity,reduce_motion)
 }
 
 priv fn control_slide(mut m: Model, page: str, now: u64) {
@@ -125,6 +151,7 @@ priv fn control_slide(mut m: Model, page: str, now: u64) {
     m.control_module = if enter { page.clone() } else { "" }
     m.control.confirm = 0
     m.power_menu = false
+    m.clock_panel = false
     m.page = 0
     let from = m.control.subpage_track.value
     if enter && m.control.page != page {
@@ -132,7 +159,7 @@ priv fn control_slide(mut m: Model, page: str, now: u64) {
         from = 0.0
     }
     let to: f32 = if enter { 1.0 } else { 0.0 }
-    m.control.subpage_track = EaseTrack { from,to,value:from,start_ms:now,duration_ms:300,active:from != to }
+    m.control.subpage_track = ease_start_motion(from,to,now,300,.OutCubic,shell_reduce_motion_active(m.low_power, m.labwc_style))
 }
 
 priv fn control_bt_name(hw: Hardware) -> str {
@@ -158,7 +185,7 @@ priv fn level_text(mut p: Painter, m: Model, r: Rect, action: UiAction, value: u
         _ => control_level_label(hw,action,value),
     }
     if action == .OpenPower {
-        return LevelText { title: move title, value: "", left: rect(r.x+42.0,r.y,r.w-50.0,r.h), right: rect(0.0,0.0,0.0,0.0) }
+        return LevelText { title: move title, value: "", left: rect(r.x+34.0,r.y,std.f32.max(0.0,r.w-58.0),r.h), right: rect(0.0,0.0,0.0,0.0) }
     }
     let percent = "$value%"
     let px = std.f32.max(1.0, std.f32.round(ui_held(m.theme.font.body, r) * p.scale)).to_u32()
@@ -218,11 +245,10 @@ priv fn control_level(mut p: Painter, m: Model, mut hits: Vec<Hit>, y: f32, acti
         .Brightness => hw.brightness, .Volume => hw.volume, .MicVolume => hw.mic_volume, _ => hw.battery ?? 0,
     }
     let width = if extent > 0.0 { extent } else { p.w-24.0 }
-    let r = rect(left,y,width-if main { 48.0 } else { 0.0 },46.0)
+    let r = rect(left,y,if battery && extent > 0.0 { width } else { width-if main { 48.0 } else { 0.0 } },46.0)
     let fill = r.w*std.num.min(100u8,value).to_f32()/100.0
-    let g = ground_panel(.Control,t).on(t,theme_card_rgb(t))
+    let g = control_tile(mut p,t,ground_panel(.Control,t),r,false)
     let text = level_text(mut p, m, r, action, value)
-    ui_card(mut p,t,r,13.0,g.base)
     if fill < r.w {
         painter_push_clip(mut p,rect(r.x+fill,r.y,r.w-fill,r.h))
         level_ink(mut p,m,r,action,text,g.text)
@@ -230,77 +256,86 @@ priv fn control_level(mut p: Painter, m: Model, mut hits: Vec<Hit>, y: f32, acti
     }
     if fill > 0.0 {
         painter_push_clip(mut p,rect(r.x,r.y,fill,r.h))
-        ui_block(mut p,t,r,13.0,g.text)
-        level_ink(mut p,m,r,action,text,g.base)
+        ui_block(mut p,t,r,0.0,g.text)
+        level_ink(mut p,m,r,action,text,theme_text_on(t,theme_card_rgb(t),g.text))
         painter_pop_clip(mut p)
     }
     if battery {
-        if main { ui_hit(mut hits,rect(r.x,y,p.w-24.0,r.h),.OpenPower) }
+        if main { ui_hit(mut hits,rect(r.x,y,if extent > 0.0 { width } else { p.w-24.0 },r.h),.OpenPower) }
     } else {
         let pad: f32 = if action == .Brightness { 0.0 } else { 44.0 }
         if pad > 0.0 { ui_hit(mut hits,rect(r.x,y,pad,r.h),if action == .Volume { .Mute } else { .MicMute }) }
         ui_hit(mut hits,rect(r.x+pad,y,r.w-pad,r.h),action)
     }
     if main {
-        let cx = p.w-34.0
-        for d in [-5.0f32,5.0f32] { painter_line(mut p,cx-3.0,y+23.0+d,cx+3.0,y+23.0,1.8,g.text) }
-        if !battery { ui_hit(mut hits,rect(cx-22.0,y,44.0,46.0),if action == .Brightness { .OpenMonitor } else { .OpenAudio }) }
+        if battery && extent > 0.0 {
+            let cx = r.x+r.w-14.0
+            for d in [-4.5f32,4.5f32] { painter_line(mut p,cx-2.5,y+23.0+d,cx+2.5,y+23.0,1.6,g.text) }
+        } else {
+            let cx = p.w-34.0
+            for d in [-5.0f32,5.0f32] { painter_line(mut p,cx-3.0,y+23.0+d,cx+3.0,y+23.0,1.6,g.text) }
+            if !battery { ui_hit(mut hits,rect(cx-22.0,y,44.0,46.0),if action == .Brightness { .OpenMonitor } else { .OpenAudio }) }
+        }
     }
 }
 
 priv fn control_columns(p: Painter) -> bool { p.w >= 640.0 && p.h < 444.0 }
 
+// Sleek Omarchy A Control Center: NO wasted title bar, NO bottom power row.
 priv fn control_main(mut p: Painter, m: Model, mut hits: Vec<Hit>) needs { GlSys } {
     let t: view Theme = m.theme
     let g = ground_panel(.Control,t)
     let hw: view Hardware = m.hw
-    ui_caption(mut p,rect(22.0,9.0,p.w-84.0,44.0),"Control Center",t.font.heading,g.text)
-    ui_close_btn(mut p,t,g,mut hits)
     let wide = control_columns(p)
     let width = p.w
     if wide { p.w *= 0.5 }
     let wifi = if hw.wifi && hw.ssid.is_empty() { "Not connected" } else { hardware_network(hw) }
-    ui_toggle_card(mut p,t,g,mut hits,0,"Wi-Fi",wifi,hw.wifi,.Wifi)
-    ui_toggle_card(mut p,t,g,mut hits,1,"Bluetooth",control_bt_name(hw),hw.bluetooth,.Bluetooth)
-    let gap = if wide { 8.0f32 } else { std.num.clamp((p.h-432.0)/7.0,2.0,8.0) }
-    control_level(mut p,m,mut hits,112.0+gap,.Brightness,true)
-    control_level(mut p,m,mut hits,158.0+gap*2.0,.Volume,true)
-    control_level(mut p,m,mut hits,204.0+gap*3.0,.OpenPower,true)
+    ui_toggle_card(mut p,t,g,hw,mut hits,0,"Wi-Fi",wifi,hw.wifi,.Wifi)
+    ui_toggle_card(mut p,t,g,hw,mut hits,1,"Bluetooth",control_bt_name(hw),hw.bluetooth,.Bluetooth)
+    let gap: f32 = 8.0
+    control_level(mut p,m,mut hits,70.0+gap,.Brightness,true)
+    control_level(mut p,m,mut hits,116.0+gap*2.0,.Volume,true)
+    let bat_y = 162.0+gap*3.0
+    let lp_w: f32 = 108.0
+    let bat_w = p.w-24.0-lp_w-8.0
+    control_level(mut p,m,mut hits,bat_y,.OpenPower,true,12.0,bat_w)
+    let lp_r = rect(12.0+bat_w+8.0,bat_y,lp_w,46.0)
+    let lp_on = m.low_power.enabled
+    let lp_fill = if lp_on { LOW_POWER_AMBER_RGB } else { swatch_over(t.controls.normal_fill,g.base) }
+    let lp_edge = if lp_on { swatch(LOW_POWER_AMBER_BORDER_RGB,1.0) } else { t.controls.normal_border }
+    ui_framed(mut p,t,lp_r,lp_fill,lp_edge,t.controls.border_width)
+    let lp_ink = if lp_on { LOW_POWER_AMBER_TEXT_RGB } else { g.on(t,lp_fill).text }
+    let lp_icon_c = if lp_on { LOW_POWER_AMBER_TEXT_RGB } else { LOW_POWER_AMBER_RGB }
+    control_icon(mut p,m,.LowPower,lp_r.x+18.0,lp_r.y+23.0,lp_icon_c,lp_fill)
+    ui_clipped(mut p,rect(lp_r.x+32.0,lp_r.y,lp_r.w-36.0,lp_r.h),"Low Power",t.font.body_small,lp_ink)
+    ui_hit(mut hits,lp_r,.LowPower)
     let profile = hw.power_profile
     let playing = m.media.status == .Playing
-    let media = if playing { "Playing" } else if m.media.status == .Paused { "Paused" } else { "Media" }
-    let tiles: Vec<(UiAction,str,str,bool)> = [
-        (.MicMute,"Mic mute",ui_toggle_state(hw.mic_muted),hw.mic_muted),
-        (.RotationLock,"Rotation",if hw.rotation_locked { "Locked" } else { "Auto" },hw.rotation_locked),
-        (.Awake,"Stay awake",ui_toggle_state(m.awake),m.awake),
-        (.Keyboard,"Keyboard",ui_toggle_state(m.osk.visible),m.osk.visible),
-        (.CycleProfile,"Profile",profile.clone(),profile != "balanced"),
-        (.Dnd,"Focus",ui_toggle_state(m.dnd),m.dnd),
-        (.NightLight,"Night light",ui_toggle_state(hw.night_light),hw.night_light),
-        (.Media,move media,if m.media.title.is_empty() { "Play / pause" } else { m.media.title.clone() },playing),
+    let prof_title = match profile { "power-saver" => "Saver", "performance" => "Perform.", _ => "Balanced" }
+    let tiles: Vec<(UiAction,str,bool)> = [
+        (.MicMute,"Mic",hw.mic_muted),
+        (.RotationLock,"Rotation",hw.rotation_locked),
+        (.Awake,"Awake",m.awake),
+        (.Keyboard,"Keyboard",m.osk.visible),
+        (.CycleProfile,prof_title,profile != "balanced"),
+        (.Dnd,"Focus",m.dnd),
+        (.NightLight,"Night",hw.night_light),
+        (.Media,"Media",playing),
     ]
     let left = if wide { p.w+12.0 } else { 12.0f32 }
-    let top = if wide { 56.0f32 } else { 250.0+gap*4.0 }
+    let top = if wide { 12.0f32 } else { 210.0+gap*4.0 }
     let spacing = std.num.clamp((p.w-320.0)/3.0,0.0,8.0)
     let w = (p.w-24.0-spacing*3.0)/4.0
+    p.w = width
     for i in 0..tiles.len() {
-        let r = rect(left+(w+spacing)*(i%4).to_f32(),top+(64.0+gap)*(i/4).to_f32(),w,64.0)
-        let on = tiles[i].3
-        let fill = if on { t.palette.accent } else { theme_card_rgb(t) }
-        let ink = if on { theme_on_accent(t) } else { theme_ink_on(t,fill) }
-        ui_card(mut p,t,r,13.0,fill)
-        ui_centered(mut p,rect(r.x+3.0,r.y+9.0,w-6.0,23.0),tiles[i].1,t.font.body,ink)
-        ui_centered(mut p,rect(r.x+3.0,r.y+32.0,w-6.0,21.0),tiles[i].2,t.font.body_small,ink)
+        let r = rect(left+(w+spacing)*(i%4).to_f32(),top+(68.0+gap)*(i/4).to_f32(),w,68.0)
+        let on = tiles[i].2
+        let tile = control_tile(mut p,t,g,r,on)
+        // Omarchy A sleek tile: 1 crisp centered icon + 1 clean label (no 3-line clutter).
+        control_icon(mut p,m,tiles[i].0,r.x+w*0.5,r.y+23.0,tile.text,tile.base)
+        ui_centered(mut p,rect(r.x+3.0,r.y+40.0,w-6.0,20.0),tiles[i].1,t.font.body_small,tile.text)
         ui_hit(mut hits,r,tiles[i].0)
     }
-    let buttons: Vec<(str,UiAction)> = [("Lock",.Lock),("Suspend",.Power(POWER_SUSPEND)),
-        ("Reboot",.Power(POWER_REBOOT)),("Power Off",.Power(POWER_POWEROFF))]
-    for i in 0..buttons.len() {
-        let r = rect(left+(w+spacing)*i.to_f32(),top+128.0+gap*2.0,w,48.0)
-        ui_pill(mut p,t,r,buttons[i].0,theme_elevated_rgb(t),if i == 3 { t.palette.red } else { g.text },false)
-        ui_hit(mut hits,r,buttons[i].1)
-    }
-    p.w = width
 }
 
 // Transform the emitted vertices, never the font raster size. Each page has
@@ -318,7 +353,8 @@ priv fn control_page_draw(mut p: Painter, m: Model, mut hits: Vec<Hit>, l: Contr
     let d = p.batches.len()
     let local: Vec<Hit> = []
     painter_push_clip(mut p,rect(-offset,0.0,p.w,p.h))
-    if m.control.confirm != 0 || m.power_menu { ui_power_draw(mut p,m,mut local) }
+    if m.clock_panel { ui_clock_panel_draw(mut p,m,mut local) }
+    else if m.control.confirm != 0 || m.power_menu { ui_power_draw(mut p,m,mut local) }
     else if sub { ui_subpage_draw(mut p,m,mut local) }
     else { control_main(mut p,m,mut local) }
     painter_pop_clip(mut p)
@@ -363,10 +399,11 @@ pub fn ui_control_draw(mut p: Painter, m: Model, mut hits: Vec<Hit>) needs { GlS
     let look = ui_panel_theme(.Control,m.theme)
     let opacity = p.opacity
     p.opacity *= std.f32.min(1.0,reveal*4.0)
-    ui_sheet(mut p,m.theme,l.card,21.0,8.0,look.background,look.border,look.border_width)
+    let width = if m.power_menu || m.clock_panel { std.f32.max(1.0, m.theme.popup_control_width) } else if l.phone { 0.0 } else { look.border_width }
+    ui_sheet(mut p,m.theme,l.card,8.0,look.background,look.border,width)
     p.w = l.width
     p.h = l.height
-    let shift = if m.power_menu || m.control.confirm != 0 { 0.0f32 } else { m.control.subpage_track.value }
+    let shift = if m.power_menu || m.clock_panel || m.control.confirm != 0 { 0.0f32 } else { m.control.subpage_track.value }
     if shift < 1.0 { control_page_draw(mut p,m,mut hits,l,-shift*p.w,false) }
     if shift > 0.0 { control_page_draw(mut p,m,mut hits,l,(1.0-shift)*p.w,true) }
     p.w = screen.w

@@ -4,6 +4,23 @@ namespace omarchy_shell
 pub const MOD_SHIFT: u32 = 1
 pub const MOD_CTRL: u32 = 4
 pub const MOD_ALT: u32 = 8
+pub const MOD_SUPER: u32 = 64
+pub const KEY_LEFTMETA: u32 = 125
+pub const KEY_PAGEUP: u32 = 104
+pub const KEY_PAGEDOWN: u32 = 109
+pub const KEY_INSERT: u32 = 110
+pub const KEY_F1: u32 = 59
+pub const KEY_F2: u32 = 60
+pub const KEY_F3: u32 = 61
+pub const KEY_F4: u32 = 62
+pub const KEY_F5: u32 = 63
+pub const KEY_F6: u32 = 64
+pub const KEY_F7: u32 = 65
+pub const KEY_F8: u32 = 66
+pub const KEY_F9: u32 = 67
+pub const KEY_F10: u32 = 68
+pub const KEY_F11: u32 = 87
+pub const KEY_F12: u32 = 88
 pub const KEY_LEFTCTRL: u32 = 29
 pub const KEY_LEFTALT: u32 = 56
 pub const KEY_HOME: u32 = 102
@@ -19,8 +36,47 @@ pub const KEY_LEFT: u32 = 105
 pub const KEY_RIGHT: u32 = 106
 pub const KEY_DOWN: u32 = 108
 
+// Consecutive pairs are the unshifted and shifted levels of one key.
+// Both directions use this same table. Punctuation has a single level.
+priv const VK_LETTERS: str = "àÀáÁâÂäÄæÆãÃåÅāĀăĂąĄèÈéÉêÊëËēĒėĖęĘěĚìÌíÍîÎïÏīĪįĮòÒóÓôÔöÖœŒøØōŌõÕőŐùÙúÚûÛüÜūŪůŮűŰçÇćĆčČñÑńŃňŇśŚšŠşŞßẞýÝÿŸ"
+priv const VK_SYMBOLS: str = "€£¥•°—–…¡¿§¢«»‘’“”"
+priv const VK_FIRST: u32 = 140
+
+priv fn osk_scalars(text: str) -> Vec<u32> {
+    let result: Vec<u32> = []
+    for cp in text.chars() { result.push(cp.to_u64().to_u32()) }
+    move result
+}
+
+priv fn vkbd_keysym(ch: u32) -> str {
+    let digits = "0123456789ABCDEF"
+    let result = "U"
+    for i in 0..4 {
+        let d = ((ch >> (12 - i.to_u32()*4)) & 15).to_u64()
+        result.push(digits[d..d+1])
+    }
+    move result
+}
+
 pub fn xkb_keymap_bytes() -> Vec<u8> {
-    let bytes = std.bytes.of_str(r#"xkb_keymap {
+    let codes = ""
+    let symbols = ""
+    let code = VK_FIRST
+    let letters = osk_scalars(VK_LETTERS)
+    for i in 0..letters.len()/2 {
+        codes.push("    <U$code> = $code\x3b\n")
+        let first = vkbd_keysym(letters[2*i])
+        let second = vkbd_keysym(letters[2*i+1])
+        symbols.push("    key <U$code> { type[Group1] = \"TWO_LEVEL\", [ $first, $second ] }\x3b\n")
+        code += 1
+    }
+    for ch in osk_scalars(VK_SYMBOLS) {
+        codes.push("    <U$code> = $code\x3b\n")
+        let sym = vkbd_keysym(ch)
+        symbols.push("    key <U$code> { [ $sym ] }\x3b\n")
+        code += 1
+    }
+    let map = r#"xkb_keymap {
 xkb_keycodes "omarchy" {
     minimum = 8;
     maximum = 255;
@@ -81,7 +137,25 @@ xkb_keycodes "omarchy" {
     <LALT> = 64;
     <SPCE> = 65;
     <CAPS> = 66;
-    <HOME> = 110;
+    <LWIN> = 133;
+    <PGUP> = 112;
+    <PGDN> = 117;
+    <INS> = 118;
+    <FK01> = 67;
+    <FK02> = 68;
+    <FK03> = 69;
+    <FK04> = 70;
+    <FK05> = 71;
+    <FK06> = 72;
+    <FK07> = 73;
+    <FK08> = 74;
+    <FK09> = 75;
+    <FK10> = 76;
+    <FK11> = 95;
+    <FK12> = 96;
+"#
+    map.push(codes)
+    map.push(r#"    <HOME> = 110;
     <END> = 115;
     <DELE> = 119;
     <UP> = 111;
@@ -187,6 +261,25 @@ xkb_symbols "omarchy" {
     key <LEFT> { [ Left ] };
     key <RGHT> { [ Right ] };
     key <DOWN> { [ Down ] };
+    key <LWIN> { [ Super_L ] };
+    key <PGUP> { [ Page_Up ] };
+    key <PGDN> { [ Page_Down ] };
+    key <INS> { [ Insert ] };
+    key <FK01> { [ F1 ] };
+    key <FK02> { [ F2 ] };
+    key <FK03> { [ F3 ] };
+    key <FK04> { [ F4 ] };
+    key <FK05> { [ F5 ] };
+    key <FK06> { [ F6 ] };
+    key <FK07> { [ F7 ] };
+    key <FK08> { [ F8 ] };
+    key <FK09> { [ F9 ] };
+    key <FK10> { [ F10 ] };
+    key <FK11> { [ F11 ] };
+    key <FK12> { [ F12 ] };
+"#)
+    map.push(symbols)
+    map.push(r#"    modifier_map Mod4 { <LWIN> };
     modifier_map Shift { <LFSH>, <RTSH> };
     modifier_map Lock { <CAPS> };
     modifier_map Control { <LCTL> };
@@ -194,12 +287,26 @@ xkb_symbols "omarchy" {
 };
 };
 "#)
+    let bytes = std.bytes.of_str(map)
     bytes.push(0)
     move bytes
 }
 
 pub fn char_to_evdev(ch: u32) -> Option<(u32, bool)> {
-    if ch < 32 || ch > 126 { return .None }
+    if ch < 32 { return .None }
+    if ch > 126 {
+        let i = 0u32
+        for cp in VK_LETTERS.chars() {
+            if cp.to_u64() == ch.to_u64() { return .Some((VK_FIRST-8+i/2, i%2 == 1)) }
+            i += 1
+        }
+        let code = VK_FIRST-8+i/2
+        for cp in VK_SYMBOLS.chars() {
+            if cp.to_u64() == ch.to_u64() { return .Some((code,false)) }
+            code += 1
+        }
+        return .None
+    }
     // Share the physical keyboard's table, including punctuation.
     for key in 2u32..=KEY_SPACE {
         if evdev_printable(key, false) == .Some(ch.to_u8()) { return .Some((key, false)) }
@@ -235,9 +342,9 @@ pub fn vkbd_prepare(mut vk: VirtualKeyboard, mgr: u64, seat: u64) -> bool needs 
     let bytes = xkb_keymap_bytes()
     let fd = vkbd_keymap_fd(bytes)
     if fd < 0 { return false }
-    vk.proxy = WlSys.vkbd_create(mgr, seat)
+    vk.proxy = WlSys.vkbd_create(c_u64(mgr), c_u64(seat)).to_u64()
     if vk.proxy != 0 {
-        WlSys.vkbd_keymap(vk.proxy, 1, fd, bytes.len().to_u32())
+        WlSys.vkbd_keymap(c_u64(vk.proxy), 1, fd, bytes.len().to_u32())
         vk.origin = OsSys.monotonic_ms()
     }
     // libwayland duplicates the descriptor during marshalling.
@@ -248,10 +355,10 @@ pub fn vkbd_prepare(mut vk: VirtualKeyboard, mgr: u64, seat: u64) -> bool needs 
 priv fn vkbd_emit(mut vk: VirtualKeyboard, code: u32, mods: u32, mgr: u64, seat: u64) -> bool needs { OsSys, WlSys } {
     if !vkbd_prepare(mut vk, mgr, seat) { return false }
     let ms = ((OsSys.monotonic_ms() - vk.origin) & 0xffffffff).to_u32()
-    if mods != 0 { WlSys.vkbd_modifiers(vk.proxy, mods, 0, 0, 0) }
-    WlSys.vkbd_key(vk.proxy, ms, code, 1)
-    WlSys.vkbd_key(vk.proxy, ms, code, 0)
-    if mods != 0 { WlSys.vkbd_modifiers(vk.proxy, 0, 0, 0, 0) }
+    if mods != 0 { WlSys.vkbd_modifiers(c_u64(vk.proxy), mods, 0, 0, 0) }
+    WlSys.vkbd_key(c_u64(vk.proxy), ms, code, 1)
+    WlSys.vkbd_key(c_u64(vk.proxy), ms, code, 0)
+    if mods != 0 { WlSys.vkbd_modifiers(c_u64(vk.proxy), 0, 0, 0, 0) }
     true
 }
 
@@ -270,6 +377,6 @@ pub fn vkbd_emit_special(mut vk: VirtualKeyboard, code: u32, mgr: u64, seat: u64
 }
 
 pub fn vkbd_destroy(mut vk: VirtualKeyboard) needs { WlSys } {
-    if vk.proxy != 0 { WlSys.vkbd_destroy(vk.proxy) }
+    if vk.proxy != 0 { WlSys.vkbd_destroy(c_u64(vk.proxy)) }
     vk = vkbd_new()
 }

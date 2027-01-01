@@ -6,12 +6,15 @@ pub struct ReloadMask {
     pub rotation_lock: bool = false,
     pub display_state: bool = false,
     pub nightlight: bool = false,
+    pub stay_awake: bool = false,
     pub apps: bool = false,
     pub icons: bool = false,
     pub toggles: bool = false,
     pub theme: bool = false,
     pub user_shell: bool = false,
     pub config: bool = false,
+    pub lowpower: bool = false,
+    pub labwc_style: bool = false,
     priv agents: bool = false, priv weather: bool = false,
     pub font: bool = false,
     pub background: bool = false,
@@ -19,7 +22,7 @@ pub struct ReloadMask {
 
 pub fn reload_mask_none() -> ReloadMask { ReloadMask {} }
 pub fn reload_mask_all() -> ReloadMask {
-    ReloadMask { osk_visible: true, rotation_lock: true, display_state: true, nightlight: true, apps: true, icons: true, toggles: true, theme: true, user_shell: true, config: true, agents: true, weather: true, font: true, background: true }
+    ReloadMask { osk_visible: true, rotation_lock: true, display_state: true, nightlight: true, stay_awake: true, apps: true, icons: true, toggles: true, theme: true, user_shell: true, config: true, lowpower: true, labwc_style: true, agents: true, weather: true, font: true, background: true }
 }
 pub fn reload_mask_is_empty(m: ReloadMask) -> bool { m == reload_mask_none() }
 pub fn reload_mask_merge(mut a: ReloadMask, b: ReloadMask) {
@@ -27,12 +30,15 @@ pub fn reload_mask_merge(mut a: ReloadMask, b: ReloadMask) {
     a.rotation_lock = a.rotation_lock || b.rotation_lock
     a.display_state = a.display_state || b.display_state
     a.nightlight = a.nightlight || b.nightlight
+    a.stay_awake = a.stay_awake || b.stay_awake
     a.apps = a.apps || b.apps
     a.icons = a.icons || b.icons
     a.toggles = a.toggles || b.toggles
     a.theme = a.theme || b.theme
     a.user_shell = a.user_shell || b.user_shell
     a.config = a.config || b.config
+    a.lowpower = a.lowpower || b.lowpower
+    a.labwc_style = a.labwc_style || b.labwc_style
     a.agents = a.agents || b.agents
     a.weather = a.weather || b.weather
     a.font = a.font || b.font
@@ -77,15 +83,21 @@ priv fn watch_add_dir(mut w: Watcher, path: str, move files: Vec<(str, ReloadMas
 }
 
 pub fn watcher_new() -> Watcher needs { std.sys.Env, OsSys } {
-    let states: Vec<str> = [std.sys.Env.var("XDG_STATE_HOME") ?? ""]
-    let configs: Vec<str> = [std.sys.Env.var("XDG_CONFIG_HOME") ?? ""]
+    let xdg_state = std.sys.Env.var("XDG_STATE_HOME") ?? ""
+    let xdg_config = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    let states: Vec<str> = []
+    let configs: Vec<str> = []
+    if !xdg_state.is_empty() { states.push(move xdg_state) }
+    if !xdg_config.is_empty() { configs.push(move xdg_config) }
     let home = std.sys.Env.var("HOME") ?? ""
     if !home.is_empty() {
-        states.push("$home/.local/state")
-        configs.push("$home/.config")
+        if !states.contains("$home/.local/state") { states.push("$home/.local/state") }
+        if !configs.contains("$home/.config") { configs.push("$home/.config") }
     }
-    if OsSys.is_dir(std.bytes.of_str("/home/tablet")) == 1 {
+    if states.is_empty() && OsSys.is_dir(std.bytes.of_str("/home/tablet")) == 1 {
         states.push("/home/tablet/.local/state")
+    }
+    if configs.is_empty() && OsSys.is_dir(std.bytes.of_str("/home/tablet")) == 1 {
         configs.push("/home/tablet/.config")
     }
     let w = watcher_new_for_paths(states, configs,shell_env("XDG_RUNTIME_DIR"))
@@ -111,6 +123,7 @@ priv fn watch_current(mut w: Watcher, root: str) {
     let theme = ReloadMask { theme: true }
     watch_add_dir(mut w, "$root/omarchy/current", move [
         ("icons.revision", ReloadMask { icons: true }),
+        ("icons.name", ReloadMask { icons: true }),
         ("icons", ReloadMask { icons: true }),
         ("theme", theme), ("theme.name", theme), ("background", ReloadMask { background: true }),
     ])
@@ -135,6 +148,9 @@ pub fn watcher_new_for_paths(states: Vec<str>, configs: Vec<str>, runtime: str =
         watch_add_dir(mut w,"$root/omarchy",move [
             ("display",ReloadMask { display_state:true }),("nightlight",ReloadMask { nightlight:true }),
         ])
+        watch_add_dir(mut w,"$root/omarchy/indicators",move [
+            ("stay-awake",ReloadMask { stay_awake:true }),
+        ])
         let toggles = ReloadMask { toggles: true }
         watch_add_dir(mut w, "$root/omarchy/toggles", move [
             ("maximize-windows-off", toggles), ("window-titlebars-on", toggles),
@@ -147,6 +163,8 @@ pub fn watcher_new_for_paths(states: Vec<str>, configs: Vec<str>, runtime: str =
         watch_add_dir(mut w, "$root/omarchy", move [
             ("rotation-lock",ReloadMask { rotation_lock:true }),
             ("shell.toml", ReloadMask { user_shell: true }), ("shell.json", config),
+            ("lowpower.json", ReloadMask { lowpower: true }),
+            ("labwc-style.json", ReloadMask { labwc_style: true }),
         ])
         watch_add_dir(mut w, "$root/omarchy-ipad", move [("shell.json", config)])
         watch_add_dir(mut w, "$root/fontconfig", move [("fonts.conf", ReloadMask { font: true })])

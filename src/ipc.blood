@@ -33,6 +33,8 @@ pub enum IpcCommand {
     ControlPage { module: str, mode: IpcMode },
     SettingsOpen { page: str },
     PowerMenu,
+    ClockPanel { mode: IpcMode },
+    Perf { reset: bool },
     Lock { locked: bool },
     LockWoke, IsLocked, LockPreview { show: bool },
     Status,
@@ -51,6 +53,10 @@ pub enum IpcCommand {
     ThemeTransition { from_path: str, path: str, final_path: str, colors_b64: str, shell_b64: str },
     Osk { mode: IpcMode },
     OskStatus,
+    WorkspacesRefresh,
+    WorkspacesCycle,
+    WorkspacesSwitch { id: u8 },
+    Idle { method: str },
     Refresh,
     Quit,
 }
@@ -77,6 +83,7 @@ pub fn parse_ipc_record(record: str) -> Option<IpcCommand> {
     let cmd: IpcCommand = match svc {
         "shell" => match method {
             "ping" => .Reply { text: "pong" },
+            "perf" => .Perf { reset: (ipc_field(record, mut offset) ?? "") == "reset" },
             "listPlugins" => .Reply { text: IPC_PLUGINS },
             "windowCount" => .WindowCount,
             "closeAllWindows" => .CloseAllWindows,
@@ -105,6 +112,7 @@ pub fn parse_ipc_record(record: str) -> Option<IpcCommand> {
             "toggle" => {
                 let name = ipc_field(record, mut offset)?
                 if name == "omarchy.osk" { .Osk(.Toggle) }
+                else if name == "omarchy.clock" { .ClockPanel(.Toggle) }
                 else {
                     let kind = ipc_target(name)?
                     if kind == .Control && name != "omarchy.controlcenter" {
@@ -171,6 +179,12 @@ pub fn parse_ipc_record(record: str) -> Option<IpcCommand> {
             },
             _ => return .None,
         },
+        "omarchy.clock" => match method {
+            "open" => .ClockPanel(.Open),
+            "close" => .ClockPanel(.Close),
+            "toggle" => .ClockPanel(.Toggle),
+            _ => return .None,
+        },
         "omarchy.home" => match method {
             "powerMenu" => .PowerMenu,
             "goHome" => .GoHome,
@@ -221,6 +235,21 @@ pub fn parse_ipc_record(record: str) -> Option<IpcCommand> {
             _ => return .None,
         },
         "omarchy.indicators" if method == "refresh" => .Refresh,
+        "idle" | "omarchy.idle" => match method {
+            "status" | "stay-awake" | "allow-idle" | "toggle" | "sync" => .Idle { method: method.clone() },
+            _ => return .None,
+        },
+        "workspaces" | "omarchy.workspaces" => match method {
+            "refresh" => .WorkspacesRefresh,
+            "cycle" => .WorkspacesCycle,
+            "switch" => {
+                let raw = ipc_field(record, mut offset)?
+                let n = std.num.parse_u64(raw.trim()) ?? return .None
+                if n < 1 || n > 10 { return .None }
+                .WorkspacesSwitch { id: n.to_u8() }
+            },
+            _ => return .None,
+        },
         _ => return .None,
     }
     .Some(move cmd)

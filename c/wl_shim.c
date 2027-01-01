@@ -45,7 +45,8 @@ enum {
     WL_EV_TOPLEVEL_STATE,
     WL_EV_TOPLEVEL_DONE,
     WL_EV_TOPLEVEL_CLOSED,
-    WL_EV_TOPLEVEL_FINISHED
+    WL_EV_TOPLEVEL_FINISHED,
+    WL_EV_GAMMA_FAILED = 37
 };
 enum {
     WL_IFACE_COMPOSITOR = 1, WL_IFACE_LAYER_SHELL, WL_IFACE_SESSION_LOCK_MGR,
@@ -284,19 +285,31 @@ fail:
     return 0;
 }
 
-static WlEvent events[512];
+static WlEvent events[4096];
 static size_t head, pending;
 static int dispatch_error;
 
 static void push(WlEvent ev)
 {
-    if (pending == COUNT(events)) {
-        // Under pressure, consecutive motion samples for the same contact
-        // can share a slot. Never silently drop a configure or lock event.
+    if (ev.kind == WL_EV_TOUCH_MOTION || ev.kind == WL_EV_PTR_MOTION) {
+        size_t scan = pending < 64 ? pending : 64;
+        for (size_t k = 1; k <= scan; ++k) {
+            WlEvent *slot = &events[(head + pending - k) % COUNT(events)];
+            if (slot->kind == ev.kind && slot->i0 == ev.i0) {
+                *slot = ev;
+                return;
+            }
+            if (slot->kind != WL_EV_TOUCH_MOTION && slot->kind != WL_EV_PTR_MOTION &&
+                slot->kind != WL_EV_TOUCH_FRAME) {
+                break;
+            }
+        }
+    } else if (ev.kind == WL_EV_TOUCH_FRAME && pending > 0) {
         WlEvent *last = &events[(head + pending - 1) % COUNT(events)];
-        if ((ev.kind == WL_EV_PTR_MOTION || ev.kind == WL_EV_TOUCH_MOTION) &&
-            last->kind == ev.kind && last->i0 == ev.i0) {
-            *last = ev;
+        if (last->kind == WL_EV_TOUCH_FRAME) return;
+    }
+    if (pending == COUNT(events)) {
+        if (ev.kind == WL_EV_PTR_MOTION || ev.kind == WL_EV_TOUCH_MOTION || ev.kind == WL_EV_TOUCH_FRAME) {
             return;
         }
         dispatch_error = ENOBUFS;
@@ -769,7 +782,13 @@ static void gamma_size(void *data, void *p, uint32_t n)
     g->gamma_size = n;
     if (!send_lut(g)) release(p, 1, 1);
 }
-static void gamma_failed(void *data, void *p) { (void)data; release(p, 1, 1); }
+static void gamma_failed(void *data, void *p)
+{
+    ProxyData *g = data;
+    uint64_t output = HANDLE(g ? g->gamma_output : NULL);
+    release(p, 1, 1);
+    push((WlEvent){ .kind = WL_EV_GAMMA_FAILED, .handle = output });
+}
 static struct {
     void (*size)(void *, void *, uint32_t);
     void (*failed)(void *, void *);
@@ -777,7 +796,7 @@ static struct {
 
 int32_t omarchy_wl_gamma_set_temp(uint64_t mgr, uint64_t output, uint32_t kelvin)
 {
-    if (!output || (kelvin && kelvin < 1000)) return 0;
+    if (!wl.lib || !output || (kelvin && kelvin < 1000)) return 0;
     int neutral = !kelvin || kelvin >= 6500;
     for (ProxyData *g = proxies; g; g = g->next) {
         if (g->gamma_output != PTR(output)) continue;
@@ -1327,6 +1346,7 @@ int32_t omarchy_wl_scrim_present(uint64_t handle, uint64_t surface, int32_t widt
 {
     Scrim *s = PTR(handle);
     if (!s || !surface || width <= 0 || height <= 0) return 0;
+    // Match draw_panel_scrim's byte rounding before premultiplication.
     uint32_t a = (uint32_t)(fminf(1.f, fmaxf(0.f, alpha)) * 255.f + .5f);
     uint32_t pixel = a << 24;
     for (unsigned j = 0; j < 24; j += 8)

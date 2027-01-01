@@ -73,8 +73,7 @@ float cornerDistance(vec2 q, vec2 hs, float r) {
     u.x = s * sqrt(sqrt(max(u4, 1e-16))) * step(1e-16, u4);
     u.y = s * sqrt(max(u2s, 1e-16)) * step(1e-16, u2s);
     float is_pill = step(0.5, r) * step(min(hs.x, hs.y) - 0.5, r);
-    float corner = mix(u.x, u.y, is_pill);
-    return min(max(q.x, q.y), 0.0) + corner - r;
+    return min(max(q.x, q.y), 0.0) + mix(u.x, u.y, is_pill) - r;
 }
 """
 

@@ -806,11 +806,22 @@ uint32_t omarchy_dbus_parse_power_uevent(const uint8_t *buf, size_t len)
     return power ? OMARCHY_HW_POWER_FAST | (charger ? edge : 0) : 0;
 }
 
+#ifndef SOL_NETLINK
+#define SOL_NETLINK 270
+#endif
+#ifndef NETLINK_NO_ENOBUFS
+#define NETLINK_NO_ENOBUFS 5
+#endif
+
 static int open_uevents(void)
 {
     int fd = socket(AF_NETLINK, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, NETLINK_KOBJECT_UEVENT);
     if (fd < 0)
         return -1;
+    int rcvbuf = 262144;
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+    int no_enobufs = 1;
+    (void)setsockopt(fd, SOL_NETLINK, NETLINK_NO_ENOBUFS, &no_enobufs, sizeof(no_enobufs));
     struct sockaddr_nl addr = {.nl_family = AF_NETLINK, .nl_groups = 1};
     if (bind(fd, (struct sockaddr *)&addr, sizeof addr) < 0) {
         close(fd);
@@ -827,6 +838,10 @@ static void drain_uevents(int fd)
         if (n < 0) {
             if (errno == EINTR)
                 continue;
+            if (errno == ENOBUFS) {
+                push_event(&(OmarchyDbusEvent){.kind = OMARCHY_DBUS_EV_HW_CHANGED, .hw_mask = OMARCHY_HW_POWER_FAST});
+                continue;
+            }
             break;
         }
         uint32_t mask = omarchy_dbus_parse_power_uevent(buf, (size_t)n);
@@ -879,9 +894,17 @@ static void *run_worker(void *unused)
         }
         if (fds[3].revents & POLLIN)
             drain_uevents(uevent_fd);
-        if (fds[3].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+        if (fds[3].revents & POLLERR) {
+            int err = 0;
+            socklen_t errlen = sizeof(err);
+            (void)getsockopt(uevent_fd, SOL_SOCKET, SO_ERROR, &err, &errlen);
+            if (err == ENOBUFS)
+                push_event(&(OmarchyDbusEvent){.kind = OMARCHY_DBUS_EV_HW_CHANGED, .hw_mask = OMARCHY_HW_POWER_FAST});
             close(uevent_fd);
-            uevent_fd = -1;
+            uevent_fd = open_uevents();
+        } else if (fds[3].revents & (POLLHUP | POLLNVAL)) {
+            close(uevent_fd);
+            uevent_fd = open_uevents();
         }
     }
     if (uevent_fd >= 0)

@@ -52,7 +52,7 @@ priv fn ink(rgb: u32, alpha: f32) -> Ink {
 }
 
 @derive(Copy, Eq)
-priv enum DrawKind { Wall, Opaque, FlatBlend, Rounded, RoundedFill, Rgba, TexFlat, Glyph }
+priv enum DrawKind { Wall, BarBlur, Opaque, FlatBlend, Rounded, RoundedFill, Rgba, TexFlat, Glyph, Thumb { slot: u32 } }
 
 @derive(Copy)
 priv struct Primitive {
@@ -70,6 +70,10 @@ priv struct DrawBatch {
     priv last: u64,
     priv size: u64,
     priv clip: Option<Rect>,
+    priv min_x: f32 = 0.0,
+    priv min_y: f32 = 0.0,
+    priv max_x: f32 = 0.0,
+    priv max_y: f32 = 0.0,
 }
 
 priv struct DrawScratch {
@@ -125,8 +129,18 @@ pub struct Painter {
     pub w: f32,
     pub h: f32,
     pub wallpaper: bool = false,
+    pub bar_blur: bool = false,
+    pub hex_glass_active: bool = false,
+    pub hex_glass_rect: Rect = rect(0.0, 0.0, 0.0, 0.0),
+    pub hex_glass_phase: f32 = 0.0,
+    pub hex_glass_voice: f32 = 0.0,
+    pub hex_glass_pulse: f32 = 0.0,
+    pub hex_glass_dock: f32 = 0.0,
+    pub hex_glass_accent: u32 = 0,
+    pub hex_glass_cyan: u32 = 0,
     priv wall_revision: u64 = 0,
     pub wall_quads: Vec<WallQuad> = [],
+    pub thumb_quads: Vec<RgbaQuad> = [],
     pub rgba_quads: Vec<RgbaQuad> = [],
     priv clips: Vec<Rect> = [],
     priv shared_scissor: Option<Rect> = .None,
@@ -164,6 +178,7 @@ pub fn painter_destroy(mut p: Painter) needs { GlSys } {
     p.gradient_quads = []
     p.glyph_quads = []
     p.wall_quads = []
+    p.thumb_quads = []
     p.rgba_quads = []
     p.items = []
     p.clips = []
@@ -194,8 +209,11 @@ priv fn painter_clear_commands(mut p: Painter) {
     p.canonical = false
     p.stroke_ink = false
     p.wallpaper = false
+    p.bar_blur = false
+    p.hex_glass_active = false
     p.wall_revision = 0
     p.wall_quads.clear()
+    p.thumb_quads.clear()
     p.rgba_quads.clear()
     p.segment = 0
     p.first_item = 0
@@ -263,16 +281,36 @@ priv fn painter_record(mut p: Painter, kind: DrawKind, bounds: Rect, start: u64,
         }
     }
     let slot: u64 = match kind {
-        .Wall => 0, .Opaque => 1, .FlatBlend => 2, .Rounded => 3,
-        .RoundedFill => 4, .Rgba => 5, .TexFlat => 6, .Glyph => 7,
+        .Wall | .BarBlur => 0, .Opaque => 1, .FlatBlend => 2, .Rounded => 3,
+        .RoundedFill => 4, .Rgba | .Thumb(_) => 5, .TexFlat => 6, .Glyph => 7,
     }
     let base = p.segment + slot
     let rank = base
+    let bx0 = bounds.x
+    let by0 = bounds.y
+    let bx1 = bounds.x + bounds.w
+    let by1 = bounds.y + bounds.h
     if rank + 1 < p.batches.len() {
-        for i in p.first_item..p.items.len() {
-            let prior = p.items[i]
-            if prior.rank > rank && intersects(bounds, prior.bounds) {
-                rank = base + ((prior.rank - base + 7) / 8) * 8
+        let r = p.batches.len()
+        while r > rank + 1 {
+            r -= 1
+            let b = p.batches[r]
+            if b.size == 0 { continue }
+            if bx0 >= b.max_x || b.min_x >= bx1 || by0 >= b.max_y || b.min_y >= by1 { continue }
+            let hit = false
+            let cur = b.first
+            loop {
+                let item = p.items[cur]
+                if intersects(bounds, item.bounds) {
+                    hit = true
+                    break
+                }
+                if cur == b.last { break }
+                cur = item.next
+            }
+            if hit {
+                rank = base + ((r - base + 7) / 8) * 8
+                break
             }
         }
     }
@@ -285,8 +323,16 @@ priv fn painter_record(mut p: Painter, kind: DrawKind, bounds: Rect, start: u64,
     if batch.size == 0 {
         batch.kind = kind
         batch.first = idx
+        batch.min_x = bx0
+        batch.min_y = by0
+        batch.max_x = bx1
+        batch.max_y = by1
     } else {
         p.items[batch.last].next = idx
+        if bx0 < batch.min_x { batch.min_x = bx0 }
+        if by0 < batch.min_y { batch.min_y = by0 }
+        if bx1 > batch.max_x { batch.max_x = bx1 }
+        if by1 > batch.max_y { batch.max_y = by1 }
     }
     batch.last = idx
     batch.size += if kind is .Opaque | .FlatBlend { count } else { 1 }
@@ -329,6 +375,28 @@ pub fn painter_wallpaper_scrim(mut p: Painter, r: Rect, u0: f32, v0: f32, u1: f3
     painter_record(mut p,.Wall,b,start,1)
 }
 
+pub fn painter_bar_blur(mut p: Painter, r: Rect, tint: Swatch) {
+    let b = rect_pixels(r,p.scale)
+    if b.w <= 0.0 || b.h <= 0.0 { return }
+    let c = ink(0xffffff,1.0-tint.alpha)
+    let add = ink(tint.rgb,tint.alpha)
+    let start = p.wall_quads.len()
+    p.wall_quads.push(WallQuad { x: b.x, y: b.y, w: b.w, h: b.h, u0: 0.0, v0: 0.0, u1: 1.0, v1: 1.0,
+        r: c.r, g: c.g, b: c.b, ar: add.r, ag: add.g, ab: add.b })
+    painter_record(mut p,.BarBlur,b,start,1)
+}
+
+// A thumbnail has a private texture, so each batch is a single binding.
+pub fn painter_thumb(mut p: Painter, r: Rect, radius: f32, slot: u32) {
+    let b = rect_pixels(r,p.scale)
+    let start = p.thumb_quads.len()
+    p.thumb_quads.push(RgbaQuad { x:b.x,y:b.y,w:b.w,h:b.h,u0:0.0,v0:0.0,u1:1.0,v1:1.0,
+        r:1.0,g:1.0,b:1.0,a:p.opacity,radius:radius*p.scale,softness:0.5,pad0:0.0,pad1:0.0 })
+    painter_next_layer(mut p)
+    painter_record(mut p,.Thumb(slot),b,start,1)
+    painter_next_layer(mut p)
+}
+
 pub fn painter_rgba_icon(mut p: Painter, r: Rect, u0: f32, v0: f32, u1: f32, v1: f32,
     tint_rgb: u32, alpha: f32, radius: f32) {
     let b = rect_pixels(r, p.scale)
@@ -336,9 +404,9 @@ pub fn painter_rgba_icon(mut p: Painter, r: Rect, u0: f32, v0: f32, u1: f32, v1:
     let c = ink(tint_rgb, std.num.clamp(alpha * p.opacity, 0.0, 1.0))
     let start = p.rgba_quads.len()
     p.rgba_quads.push(RgbaQuad { x: b.x, y: b.y, w: b.w, h: b.h, u0, v0, u1, v1,
-        r: c.r, g: c.g, b: c.b, a: c.a, radius: std.f32.max(0.0, radius * p.scale),
+        r: c.r, g: c.g, b: c.b, a: c.a, radius: std.num.clamp(radius * p.scale,0.0,std.f32.min(b.w,b.h)*0.5),
         softness: 0.5, pad0: 0.0, pad1: 0.0 })
-    painter_record(mut p, if radius <= 0.01 { .TexFlat } else { .Rgba }, b, start, 1)
+    painter_record(mut p, if radius <= 0.0 { .TexFlat } else { .Rgba }, b, start, 1)
 }
 
 priv fn painter_mesh(mut p: Painter, count: u64, stroke: bool = false) {
@@ -392,7 +460,7 @@ priv fn painter_rounded(
     let start = p.rounded_quads.len()
     p.rounded_quads.push(RoundedQuad {
         x: r.x, y: r.y, w: r.w, h: r.h,
-        radius: std.f32.max(radius, 0.0), border_w, softness, pad: 0.0,
+        radius: std.num.clamp(radius,0.0,std.f32.min(r.w,r.h)*0.5), border_w, softness, pad: 0.0,
         fr: fill.r, fg: fill.g, fb: fill.b, fa: fill.a,
         br: edge.r, bg: edge.g, bb: edge.b, ba: edge.a,
     })
@@ -403,17 +471,13 @@ pub fn painter_rect(mut p: Painter, r: Rect, radius: f32, rgb: u32) {
     painter_rect_rgba(mut p, r, radius, rgb, 1.0)
 }
 
-pub fn painter_rect_rgba(mut p: Painter, r: Rect, radius: f32, rgb: u32, alpha: f32) {
+pub fn painter_rect_rgba(mut p: Painter, r: Rect, radius: f32, rgb: u32, alpha: f32, stroke: bool = false) {
     let scale = p.scale
     let box_px = rect_pixels(r, scale)
     if box_px.w <= 0.0 || box_px.h <= 0.0 { return }
     let fill = ink(rgb, std.num.clamp(alpha * p.opacity, 0.0, 1.0))
-    if radius <= 0.01 {
-        let x = box_px.x
-        let y = box_px.y
-        let right = x + box_px.w
-        let bottom = y + box_px.h
-        painter_opaque_quad(mut p, x, y, right, y, right, bottom, x, bottom, fill)
+    if radius <= 0.0 {
+        flat_box(mut p,box_px,fill,stroke)
     } else {
         painter_rounded(mut p, box_px, radius * scale, 0.0, 0.5, fill, ink(0, 0.0))
     }
@@ -425,15 +489,32 @@ pub fn painter_border(mut p: Painter, r: Rect, radius: f32, fill: u32, edge: u32
 
 pub fn painter_border_rgba(
     mut p: Painter, r: Rect, radius: f32, fill_rgb: u32, fill_a: f32,
-    edge_rgb: u32, edge_a: f32, border_w: f32,
+    edge_rgb: u32, edge_a: f32, border_w: f32, stroke: bool = false,
 ) {
     let scale = p.scale
-    if radius <= 0.01 && border_w <= 0.01 {
-        return painter_rect_rgba(mut p,r,0.0,fill_rgb,fill_a)
+    if border_w <= 0.01 || edge_a <= 0.0 {
+        return painter_rect_rgba(mut p,r,radius,fill_rgb,fill_a,stroke)
     }
-    let width = if border_w > 0.01 { std.f32.max(std.f32.round(scale * border_w), 1.0) } else { 0.0 }
-    painter_rounded(mut p, rect_pixels(r, scale), radius * scale, width, 0.5,
-        ink(fill_rgb, std.num.clamp(fill_a * p.opacity, 0.0, 1.0)), ink(edge_rgb, std.num.clamp(edge_a * p.opacity, 0.0, 1.0)))
+    let box = rect_pixels(r,scale)
+    if box.w <= 0.0 || box.h <= 0.0 { return }
+    let width = std.f32.max(std.f32.round(scale * border_w),1.0)
+    let fill = ink(fill_rgb,std.num.clamp(fill_a * p.opacity,0.0,1.0))
+    let edge = ink(edge_rgb,std.num.clamp(edge_a * p.opacity,0.0,1.0))
+    if radius > 0.0 { return painter_rounded(mut p,box,radius*scale,width,0.5,fill,edge) }
+
+    // Match the shader's premultiplied border over fill. Disjoint snapped
+    // strips avoid double blending at the corners and use only flat draws.
+    let k = 1.0-edge.a
+    let line = Ink { r:edge.r+fill.r*k,g:edge.g+fill.g*k,b:edge.b+fill.b*k,a:edge.a+fill.a*k }
+    if width*2.0 >= std.f32.min(box.w,box.h) { return flat_box(mut p,box,line,stroke) }
+    let inner = rect_inset(box,width)
+    if fill.a > 0.0 { flat_box(mut p,inner,fill,stroke) }
+    for x in [box.x,box.x+box.w-width] { flat_box(mut p,rect(x,inner.y,width,inner.h),line,stroke) }
+    for y in [box.y,box.y+box.h-width] { flat_box(mut p,rect(box.x,y,box.w,width),line,stroke) }
+}
+
+priv fn flat_box(mut p: Painter, b: Rect, color: Ink, stroke: bool) {
+    painter_opaque_quad(mut p,b.x,b.y,b.x+b.w,b.y,b.x+b.w,b.y+b.h,b.x,b.y+b.h,color,stroke)
 }
 
 pub fn painter_gradient(mut p: Painter, r: Rect, top_rgb: u32, bottom_rgb: u32) {
@@ -513,7 +594,7 @@ pub fn painter_shadow_alpha(mut p: Painter, r: Rect, radius: f32, sigma: f32, sh
     let spread = std.f32.max(sigma * scale, 0.0)
     let opacity = std.num.clamp(alpha * p.opacity, 0.0, 1.0)
     let box = rect_pixels(r,scale)
-    if radius <= 0.01 { return square_shadow(mut p,box,spread,shadow_rgb,opacity) }
+    if radius <= 0.0 { return square_shadow(mut p,box,spread,shadow_rgb,opacity) }
     painter_rounded(mut p, rect_inset(box,-spread), radius * scale, 0.0, std.f32.max(spread, 1.0), ink(shadow_rgb,opacity), ink(0, 0.0))
 }
 
@@ -625,6 +706,29 @@ priv fn painter_draw_text(
     }
 }
 
+// Physical pixels. Use a shared cap metric even when a label consists
+// entirely of punctuation or descenders.
+priv fn painter_baseline_y(mut p: Painter, bounds: Rect, px: u32, bold: bool) -> f32 needs { GlSys } {
+    let cap = text_cached(mut p.text,72,px,bold)
+    std.f32.round(bounds.y + (bounds.h + cap.bearing_y)*0.5)
+}
+
+pub fn painter_center_baseline(mut p: Painter, r: Rect, text: str, size: f32, rgb: u32) needs { GlSys } {
+    let b = rect_pixels(r,p.scale)
+    let px = std.f32.max(1.0,std.f32.round(size*p.scale)).to_u32()
+    let width = text_engine_width(mut p.text,text,px,false)
+    let x = std.f32.round(b.x+(b.w-width)*0.5)
+    let y = painter_baseline_y(mut p,b,px,false)
+    let c = ink(rgb,p.opacity)
+    let start = p.glyph_quads.len()
+    text_engine_emit_quads(mut p.text,text,px,false,x,y,b.x,b.y,b.x+b.w,b.y+b.h,
+        c.r,c.g,c.b,c.a,mut p.glyph_quads,true)
+    for i in start..p.glyph_quads.len() {
+        let q = p.glyph_quads[i]
+        painter_record(mut p,.Glyph,rect(q.x,q.y,q.w,q.h),i,1)
+    }
+}
+
 pub fn painter_label(mut p: Painter, r: Rect, text: str, size: f32, rgb: u32) needs { GlSys } {
     painter_draw_text(mut p, r, text, size, rgb, false)
 }
@@ -651,15 +755,15 @@ pub fn surface_renderer_new() -> SurfaceRenderer {
 }
 
 priv fn surface_sync_icons(win: u64, icons: IconCache) -> bool needs { GlSys } {
-    let prior = GlSys.rgba_revision(win, icons.generation)
+    let prior = GlSys.rgba_revision(c_u64(win), c_u64(icon_texture_generation(icons))).to_u64()
     let full = prior > icons.revision
     let first: u64 = if full { 0 } else { prior }
     for i in first..icons.revision {
         let r: view IconRecord = icons.records[i]
         let slot = r.slot
         let recreate: i32 = if full && i == 0 { 1 } else { 0 }
-        if GlSys.upload_rgba_region(win, r.pixels, icons.atlas.w, icons.atlas.h,
-            slot.x, slot.y, slot.w, slot.h, recreate, icons.generation, i + 1) == 0 { return false }
+        if GlSys.upload_rgba_region(c_u64(win), r.pixels, icons.atlas.w, icons.atlas.h,
+            slot.x, slot.y, slot.w, slot.h, recreate, c_u64(icon_texture_generation(icons)), c_u64(i + 1)) == 0 { return false }
     }
     true
 }
@@ -668,7 +772,7 @@ priv fn surface_sync_atlas(mut sr: SurfaceRenderer, mut te: TextEngine) -> bool 
     let gen = text_atlas_gen(te)
     let rev = text_atlas_rev(te)
     let h = text_atlas_height(te)
-    let previous = GlSys.atlas_revision(sr.gl_win, gen, h)
+    let previous = GlSys.atlas_revision(c_u64(sr.gl_win), c_u64(gen), h).to_u64()
     if previous == rev {
         sr.synced_gen = gen
         sr.synced_rev = rev
@@ -688,7 +792,7 @@ priv fn surface_sync_atlas(mut sr: SurfaceRenderer, mut te: TextEngine) -> bool 
     }
     // The shim offsets into the full buffer for a row update.
     let recreate: i32 = if full { 1 } else { 0 }
-    if GlSys.upload_atlas(sr.gl_win, text_atlas_pixels_view(te), ATLAS_W, h, y0, y1, recreate, gen, rev) == 0 {
+    if GlSys.upload_atlas(c_u64(sr.gl_win), text_atlas_pixels_view(te), ATLAS_W, h, y0, y1, recreate, c_u64(gen), c_u64(rev)) == 0 {
         return false
     }
     sr.synced_gen = gen
@@ -698,14 +802,13 @@ priv fn surface_sync_atlas(mut sr: SurfaceRenderer, mut te: TextEngine) -> bool 
 }
 
 priv fn flush_flat(win: u64, mut scratch: DrawScratch, kind: DrawKind, w: f32, h: f32) needs { GlSys } {
-    if kind == .Opaque { GlSys.draw_opaque(win,scratch.verts,scratch.indices,w,h) }
-    else { GlSys.draw_flat_blend(win,scratch.verts,scratch.indices,w,h) }
+    if kind == .Opaque { GlSys.draw_opaque(c_u64(win),scratch.verts,scratch.indices,w,h) }
+    else { GlSys.draw_flat_blend(c_u64(win),scratch.verts,scratch.indices,w,h) }
     scratch.verts.clear()
     scratch.indices.clear()
 }
 
-// Lines and triangles may share the glyph draw without a distance field.
-// Rectangles always use their own opaque or blended flat program.
+// Lines, triangles and square PIN marks can share the glyph draw.
 priv fn append_ink(mut p: Painter, item: Primitive) {
     if item.count == 1 {
         let q = p.glyph_quads[item.start]
@@ -730,8 +833,8 @@ priv fn surface_draw_batches(win: u64, mut p: Painter, w: f32, h: f32) needs { G
         if batch.size == 0 { continue }
         if batch.clip is .Some(r) {
             let (x, y, cw, ch) = painter_clip_to_gl(r, w.to_u32(), h.to_u32(), p.scale)
-            GlSys.set_scissor(win, x, y, cw, ch)
-        } else { GlSys.clear_scissor(win) }
+            GlSys.set_scissor(c_u64(win), x, y, cw, ch)
+        } else { GlSys.clear_scissor(c_u64(win)) }
         let i = batch.first
         loop {
             let item = p.items[i]
@@ -749,7 +852,8 @@ priv fn surface_draw_batches(win: u64, mut p: Painter, w: f32, h: f32) needs { G
                 .Rounded | .RoundedFill => p.scratch.rounded.push(p.rounded_quads[item.start]),
                 .Glyph => if p.stroke_ink { append_ink(mut p,item) }
                     else { p.scratch.glyphs.push(p.glyph_quads[item.start]) },
-                .Wall => p.scratch.walls.push(p.wall_quads[item.start]),
+                .Wall | .BarBlur => p.scratch.walls.push(p.wall_quads[item.start]),
+                .Thumb(_) => p.scratch.icons.push(p.thumb_quads[item.start]),
                 .Rgba | .TexFlat => p.scratch.icons.push(p.rgba_quads[item.start]),
             }
             if i == batch.last { break }
@@ -758,24 +862,32 @@ priv fn surface_draw_batches(win: u64, mut p: Painter, w: f32, h: f32) needs { G
         match batch.kind {
             .Opaque | .FlatBlend => flush_flat(win,mut p.scratch,batch.kind,w,h),
             .Rounded | .RoundedFill => {
-                if batch.kind == .Rounded { GlSys.draw_rounded(win,p.scratch.rounded,w,h) }
-                else { GlSys.draw_rounded_fill(win,p.scratch.rounded,w,h) }
+                if batch.kind == .Rounded { GlSys.draw_rounded(c_u64(win),p.scratch.rounded,w,h) }
+                else { GlSys.draw_rounded_fill(c_u64(win),p.scratch.rounded,w,h) }
                 p.scratch.rounded.clear()
             },
             .Glyph => if p.stroke_ink {
-                GlSys.draw_ink(win,p.scratch.ink,w,h)
+                GlSys.draw_ink(c_u64(win),p.scratch.ink,w,h)
                 p.scratch.ink.clear()
             } else {
-                GlSys.draw_glyphs(win, p.scratch.glyphs, w, h)
+                GlSys.draw_glyphs(c_u64(win), p.scratch.glyphs, w, h)
                 p.scratch.glyphs.clear()
             },
             .Wall => {
-                GlSys.draw_wallpaper(win, p.scratch.walls, w, h)
+                GlSys.draw_wallpaper(c_u64(win), p.scratch.walls, w, h)
                 p.scratch.walls.clear()
             },
+            .BarBlur => {
+                GlSys.draw_bar_blur(c_u64(win), p.scratch.walls, w, h)
+                p.scratch.walls.clear()
+            },
+            .Thumb(slot) => {
+                GlSys.draw_thumb(c_u64(win),slot,p.scratch.icons,w,h)
+                p.scratch.icons.clear()
+            },
             .Rgba | .TexFlat => {
-                if batch.kind == .Rgba { GlSys.draw_rgba(win, p.scratch.icons, w, h) }
-                else { GlSys.draw_tex_flat(win, p.scratch.icons, w, h) }
+                if batch.kind == .Rgba { GlSys.draw_rgba(c_u64(win), p.scratch.icons, w, h) }
+                else { GlSys.draw_tex_flat(c_u64(win), p.scratch.icons, w, h) }
                 p.scratch.icons.clear()
             },
         }
@@ -798,7 +910,7 @@ pub fn surface_renderer_present_clear(
     let h = (p.h * p.scale).to_u32()
     if !surface_prepare(mut sr,wl_display,wl_surface,w,h,transparent,allow_software,strict_opaque) { return false }
     let clear = ink(clear_rgb, std.num.clamp(clear_alpha, 0.0, 1.0))
-    if GlSys.begin_frame(sr.gl_win, w, h, clear.r, clear.g, clear.b, clear.a) == 0 { return false }
+    if GlSys.begin_frame(c_u64(sr.gl_win), w, h, clear.r, clear.g, clear.b, clear.a) == 0 { return false }
     surface_finish(mut sr,mut p,w,h,icons)
 }
 
@@ -808,14 +920,30 @@ priv fn surface_prepare(mut sr: SurfaceRenderer, wl_display: u64, wl_surface: u6
     if sr.gl_win == 0 {
         let alpha: i32 = if transparent { 1 } else { 0 }
         let software: i32 = if allow_software { 1 } else { 0 }
-        sr.gl_win = GlSys.create_window(wl_display, wl_surface, w, h, alpha, software, if strict_opaque { 1 } else { 0 })
+        sr.gl_win = GlSys.create_window(c_u64(wl_display), c_u64(wl_surface), w, h, alpha, software, if strict_opaque { 1 } else { 0 }).to_u64()
         if sr.gl_win == 0 { return false }
     } else if sr.phys_w != w || sr.phys_h != h {
-        if GlSys.resize_window(sr.gl_win, w, h) == 0 { return false }
+        if GlSys.resize_window(c_u64(sr.gl_win), w, h) == 0 { return false }
     }
     sr.phys_w = w
     sr.phys_h = h
     true
+}
+
+pub fn painter_hex_glass(
+    mut p: Painter, r: Rect, phase: f32, voice: f32, pulse: f32, dock_t: f32,
+    accent_rgb: u32, cyan_rgb: u32,
+) {
+    let box = rect_pixels(r, p.scale)
+    if box.w <= 0.0 || box.h <= 0.0 { return }
+    p.hex_glass_active = true
+    p.hex_glass_rect = box
+    p.hex_glass_phase = phase
+    p.hex_glass_voice = voice
+    p.hex_glass_pulse = pulse
+    p.hex_glass_dock = dock_t
+    p.hex_glass_accent = accent_rgb
+    p.hex_glass_cyan = cyan_rgb
 }
 
 priv fn surface_record(mut sr: SurfaceRenderer, mut p: Painter, w: u32, h: u32, icons: IconCache) -> bool needs { GlSys } {
@@ -823,6 +951,20 @@ priv fn surface_record(mut sr: SurfaceRenderer, mut p: Painter, w: u32, h: u32, 
     if !surface_sync_atlas(mut sr, mut p.text) { return false }
     if !p.rgba_quads.is_empty() && !surface_sync_icons(sr.gl_win, icons) { return false }
     surface_draw_batches(sr.gl_win, mut p, w.to_f32(), h.to_f32())
+    if p.hex_glass_active {
+        let r = p.hex_glass_rect
+        let ar = ((p.hex_glass_accent >> 16) & 255).to_f32() / 255.0
+        let ag = ((p.hex_glass_accent >> 8) & 255).to_f32() / 255.0
+        let ab = (p.hex_glass_accent & 255).to_f32() / 255.0
+        let cr = ((p.hex_glass_cyan >> 16) & 255).to_f32() / 255.0
+        let cg = ((p.hex_glass_cyan >> 8) & 255).to_f32() / 255.0
+        let cb = (p.hex_glass_cyan & 255).to_f32() / 255.0
+        GlSys.draw_hex_glass(
+            c_u64(sr.gl_win), r.x, r.y, r.w, r.h,
+            p.hex_glass_phase, p.hex_glass_voice, p.hex_glass_pulse, p.hex_glass_dock,
+            ar, ag, ab, cr, cg, cb, w.to_f32(), h.to_f32(),
+        )
+    }
     true
 }
 
@@ -834,27 +976,28 @@ priv struct PanelPose {
 }
 
 priv fn surface_panel(mut sr: SurfaceRenderer, mut p: Painter, icons: IconCache,
-    pose: PanelPose, scale: i32, capture: bool) -> bool needs { GlSys } {
+    pose: PanelPose, scale: i32, capture: bool, background: Option<u32> = .None) -> bool needs { GlSys } {
     let w = sr.phys_w
     let h = sr.phys_h
-    if GlSys.begin_frame(sr.gl_win,w,h,0.0,0.0,0.0,0.0) == 0 { return false }
+    let clear = ink(background ?? 0, if background.is_some() { 1.0 } else { 0.0 })
+    if GlSys.begin_frame(c_u64(sr.gl_win),w,h,clear.r,clear.g,clear.b,clear.a) == 0 { return false }
     if capture && !surface_record(mut sr,mut p,w,h,icons) { return false }
     let k = scale.to_f32()
     let (x,y,cw,ch) = painter_clip_to_gl(pose.clip,w,h,k)
-    GlSys.present_panel(sr.gl_win,if capture { 1 } else { 0 },pose.dx*k,pose.dy*k,pose.scale,pose.alpha,x,y,cw,ch) != 0
+    GlSys.present_panel(c_u64(sr.gl_win),if capture { 1 } else { 0 },pose.dx*k,pose.dy*k,pose.scale,pose.alpha,x,y,cw,ch) != 0
 }
 
 priv fn surface_finish(mut sr: SurfaceRenderer, mut p: Painter, w: u32, h: u32, icons: IconCache) -> bool needs { GlSys } {
     if !surface_record(mut sr,mut p,w,h,icons) { return false }
     if !sr.damage.is_empty() {
-        let ok = GlSys.end_frame_damage(sr.gl_win, sr.damage) != 0
+        let ok = GlSys.end_frame_damage(c_u64(sr.gl_win), sr.damage) != 0
         sr.damage.clear()
         return ok
     }
-    GlSys.end_frame(sr.gl_win) != 0
+    GlSys.end_frame(c_u64(sr.gl_win)) != 0
 }
 
 pub fn surface_renderer_release(mut sr: SurfaceRenderer) needs { GlSys } {
-    if sr.gl_win != 0 { GlSys.destroy_window(sr.gl_win) }
+    if sr.gl_win != 0 { GlSys.destroy_window(c_u64(sr.gl_win)) }
     sr = surface_renderer_new()
 }
