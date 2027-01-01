@@ -1,0 +1,262 @@
+#!/bin/bash
+# Cross-builds omarchy-shell-blood for 32-bit ARMv7 hard-float with Cortex-A9
+# NEON (Apple A5X on iPad 3). Leaves dist/omarchy-shell-blood-armv7h.pkg.tar.zst
+# and the stripped dist/omarchy-shell-blood-armv7h binary.
+#
+# Uses the ARMv7 NEON Blood cross-compiler at https://github.com/alistairreay/blood.
+#
+# Required host packages on Ubuntu 24.04 x86_64:
+#   clang lld llvm git curl zstd libarchive-tools qemu-user
+#   gcc-arm-linux-gnueabihf libc6-dev-armhf-cross binutils-arm-linux-gnueabihf python3
+set -euo pipefail
+src=$(cd "$(dirname "$0")/.." && pwd)
+work=${ARMV7_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/omarchy-shell-armv7}
+triple=armv7-unknown-linux-gnueabihf
+mkdir -p "$work"
+cd "$work"
+
+# Fetch and verify the Blood ARMv7 NEON cross-compiler.
+version=0.0.29
+archive=blood-$version-armv7-neon-cross-linux-x86_64.tar.gz
+sum=2fce730fde3914d4b5ba584230ab3514de7a48816916df17951ed55ae3188d8b
+if ! echo "$sum  $archive" | sha256sum --check --status 2>/dev/null; then
+    curl -fsSL --retry 3 -o "$archive" "https://github.com/alistairreay/blood/releases/download/v$version-linux-armv7-neon/$archive"
+    echo "$sum  $archive" | sha256sum --check
+fi
+if [ "$(cat "blood-$version/unpacked" 2>/dev/null)" != "$sum" ]; then
+    rm -rf "blood-$version"
+    mkdir -p "blood-$version"
+    tar -xzpf "$archive" -C "blood-$version" --no-same-owner
+    echo "$sum" > "blood-$version/unpacked"
+fi
+
+# Cross-clang wrapper for ARMv7 hard-float against Ubuntu's armhf glibc sysroot.
+# -U_TIME_BITS keeps 32-bit time_t ABI (zero *_time64 symbols) on all C shims so
+# the binary runs on Arch Linux ARM armv7h (iPad 3).
+gcc=$(dirname "$(arm-linux-gnueabihf-gcc -print-libgcc-file-name)")
+root=/usr/arm-linux-gnueabihf
+mkdir -p bin
+cat > "bin/$triple-clang" <<END
+#!/bin/sh
+exec clang --target=$triple -Qunused-arguments -U_TIME_BITS -B$gcc -B$root/lib -L$gcc -L$root/lib -isystem $root/include "\$@"
+END
+chmod +x "bin/$triple-clang"
+
+echo "=== Cross-clang time_t macro check ==="
+"$work/bin/$triple-clang" -dM -E -x c /dev/null | grep -E '_TIME_BITS|__TIMESIZE' || true
+
+export BLOOD_CACHE_DIR="$work/cache" BLOOD_TOOLCHAIN=local
+rm -rf tree
+mkdir -p tree/omarchy-shell-blood
+cp -r "$src"/{package.blood,c,src,README.md} tree/omarchy-shell-blood
+
+(
+    cd tree/omarchy-shell-blood
+    BLOOD_KEEP_SYMS=1 BLOOD_CC="$work/bin/$triple-clang" "$work/blood-$version/blood" build \
+        --target linux-armv7 --cpu cortex-a9 --opt s --lto full --strip-blame \
+        -o omarchy-shell-blood.unstripped
+)
+arm-linux-gnueabihf-strip -s \
+    -o tree/omarchy-shell-blood/omarchy-shell-blood \
+    tree/omarchy-shell-blood/omarchy-shell-blood.unstripped
+
+audit_elf() {
+    local bin=$1
+    local label=$2
+    echo "=== ELF + Cortex-A9 ISA audit ($label) ==="
+    arm-linux-gnueabihf-readelf -A "$bin"
+    arm-linux-gnueabihf-readelf -d "$bin" | grep -E 'NEEDED|RELR' || true
+
+    local attrs
+    attrs=$(arm-linux-gnueabihf-readelf -A "$bin")
+    echo "$attrs" | grep -qi 'Tag_CPU_name:.*cortex-a9' || { echo "::error::missing Cortex-A9 Tag_CPU_name in $label" >&2; exit 1; }
+    echo "$attrs" | grep -qE 'Tag_FP_arch: VFPv3[[:space:]]*$' || { echo "::error::expected Tag_FP_arch: VFPv3 in $label" >&2; exit 1; }
+    echo "$attrs" | grep -qE 'Tag_Advanced_SIMD_arch: NEONv1[[:space:]]*$' || { echo "::error::expected Tag_Advanced_SIMD_arch: NEONv1 in $label" >&2; exit 1; }
+    echo "$attrs" | grep -q 'Tag_ABI_VFP_args: VFP registers' || { echo "::error::expected hard-float ABI in $label" >&2; exit 1; }
+
+    local relr_count time64_count atomic_count
+    relr_count=$(arm-linux-gnueabihf-readelf -d "$bin" | grep -c 'RELR' || true)
+    time64_count=$(arm-linux-gnueabihf-readelf --dyn-syms -W "$bin" | grep -c '_time64' || true)
+    atomic_count=$(arm-linux-gnueabihf-readelf -Ws "$bin" | grep -c '__atomic' || true)
+    echo "audit($label): relr=$relr_count time64_syms=$time64_count atomic_syms=$atomic_count"
+    [ "$relr_count" -eq 0 ] || { echo "::error::found DT_RELR entries in $label" >&2; exit 1; }
+    [ "$time64_count" -eq 0 ] || { echo "::error::found *_time64 symbols in $label" >&2; arm-linux-gnueabihf-readelf --dyn-syms -W "$bin" | grep '_time64' >&2; exit 1; }
+    [ "$atomic_count" -eq 0 ] || { echo "::error::found __atomic* symbols in $label" >&2; arm-linux-gnueabihf-readelf -Ws "$bin" | grep '__atomic' >&2; exit 1; }
+
+    echo "GLIBC symbol versions ($label):"
+    arm-linux-gnueabihf-readelf --dyn-syms -W "$bin" | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | sort -Vu || true
+}
+
+audit_isa() {
+    local unstripped=$1
+    local stripped=$2
+    echo "=== Whole-text Cortex-A9 ISA audit (unstripped) ==="
+    python3 - "$unstripped" <<'PY'
+import re, subprocess, sys
+
+bin_path = sys.argv[1]
+proc = subprocess.run(
+    [
+        "llvm-objdump", "-d", "--section=.text", "--no-show-raw-insn",
+        "--mattr=+v7,+neon,+vfp3,+d32,+vfp4,+hwdiv,+hwdiv-arm,+fp16,+crypto,+crc,+dotprod",
+        bin_path,
+    ],
+    check=True,
+    capture_output=True,
+    text=True,
+)
+sym_re = re.compile(r"^[0-9a-f]+\s+<(.+)>:$")
+insn_re = re.compile(r"^\s*([0-9a-f]+):\s+(\S+)")
+cond = r"(?:eq|ne|cs|hs|cc|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al)?"
+forbidden_re = re.compile(
+    r"^(?:"
+    r"<unknown>|"
+    r"(?:sdiv|udiv)" + cond + r"(?:\.w)?|"
+    r"(?:vfma|vfms|vfnma|vfnms)(?:\.[a-z0-9]+)*|"
+    r"(?:aese|aesd|aesmc|aesimc|sha1c|sha1p|sha1m|sha1h|sha1su0|sha1su1|"
+    r"sha256h|sha256h2|sha256su0|sha256su1|crc32c?[bhw]|vudot|vsdot|vsudot|vusdot|"
+    r"lda|ldab|ldah|ldaex|ldaexb|ldaexh|ldaexd|stl|stlb|stlh|stlex|stlexb|stlexh|stlexd|"
+    r"sevl|hlt|vrint[anpmxzr]|vsel(?:eq|ge|gt|vs)|vmaxnm|vminnm)(?:\.[a-z0-9]+)*|"
+    r"[a-z0-9_]+\.f16(?:\.[a-z0-9]+)*"
+    r")$"
+)
+
+total = 0
+neon = 0
+bad = []
+cur_sym = "<none>"
+for line in proc.stdout.splitlines():
+    sm = sym_re.match(line)
+    if sm:
+        cur_sym = sm.group(1)
+        continue
+    m = insn_re.match(line)
+    if not m:
+        continue
+    mnem = m.group(2).lower()
+    if mnem.startswith("."):
+        continue
+    total += 1
+    if mnem.startswith("v"):
+        neon += 1
+    if forbidden_re.match(mnem):
+        bad.append((cur_sym, line.strip()))
+
+print(f"audit(isa): text_insns={total} vfp_neon_insns={neon} forbidden_insns={len(bad)}")
+if total == 0:
+    print("ERROR: disassembled 0 instructions from unstripped binary", file=sys.stderr)
+    sys.exit(1)
+if bad:
+    for sym, sample in bad[:25]:
+        print(f"FORBIDDEN [{sym}]: {sample}", file=sys.stderr)
+    first_addr = int(bad[0][1].split(":")[0], 16)
+    ctx = subprocess.run(
+        [
+            "llvm-objdump", "-d", "--section=.text",
+            f"--start-address={hex(max(0, first_addr - 16))}",
+            f"--stop-address={hex(first_addr + 48)}",
+            "--mattr=+v7,+neon,+vfp3,+d32,+vfp4,+hwdiv,+hwdiv-arm,+fp16,+crypto,+crc,+dotprod",
+            bin_path,
+        ],
+        capture_output=True,
+        text=True,
+    )
+    print(ctx.stdout, file=sys.stderr)
+    sys.exit(1)
+PY
+
+    # Confirm stripping preserved .text bytes identically.
+    arm-linux-gnueabihf-objcopy -O binary -j .text "$unstripped" "$work/text.unstripped"
+    arm-linux-gnueabihf-objcopy -O binary -j .text "$stripped" "$work/text.stripped"
+    cmp "$work/text.unstripped" "$work/text.stripped"
+    rm -f "$work/text.unstripped" "$work/text.stripped"
+    echo "audit(isa): stripped .text matches unstripped .text byte-for-byte"
+}
+
+audit_elf tree/omarchy-shell-blood/omarchy-shell-blood.unstripped unstripped
+audit_elf tree/omarchy-shell-blood/omarchy-shell-blood stripped
+audit_isa tree/omarchy-shell-blood/omarchy-shell-blood.unstripped tree/omarchy-shell-blood/omarchy-shell-blood
+
+# Smoke check and full isolated --self-test under qemu-arm Cortex-A9.
+. "$src/pkgbuild/PKGBUILD"
+said=$(qemu-arm -cpu cortex-a9 -L "$root" tree/omarchy-shell-blood/omarchy-shell-blood --version)
+[ "$said" = "omarchy-shell-blood $pkgver" ] || { echo "unexpected --version output: $said" >&2; exit 1; }
+
+# Stage Ubuntu noble armhf libjpeg.so.8 into a QEMU-only directory so the
+# Wave 12 JPEG thumbnail cache self-test exercises real dlopen + Q=85 encode/decode.
+mkdir -p "$work/qemu-libs"
+if [ ! -e "$work/qemu-libs/usr/lib/arm-linux-gnueabihf/libjpeg.so.8" ]; then
+    python3 - "$work/qemu-libs" <<'PY'
+import gzip, hashlib, os, subprocess, sys, urllib.request
+base = "http://ports.ubuntu.com/ubuntu-ports/"
+data = gzip.decompress(
+    urllib.request.urlopen(base + "dists/noble/main/binary-armhf/Packages.gz", timeout=30).read()
+).decode()
+filename = sha256 = None
+for stanza in data.split("\n\n"):
+    fields = {}
+    for line in stanza.splitlines():
+        if ": " in line:
+            k, v = line.split(": ", 1)
+            fields[k] = v
+    if fields.get("Package") == "libjpeg-turbo8":
+        filename = fields["Filename"]
+        sha256 = fields["SHA256"]
+        break
+assert filename and sha256, "libjpeg-turbo8 not found in Ubuntu noble armhf Packages.gz"
+deb = os.path.join(sys.argv[1], "libjpeg-turbo8.deb")
+urllib.request.urlretrieve(base + filename, deb)
+got = hashlib.sha256(open(deb, "rb").read()).hexdigest()
+assert got == sha256, f"checksum mismatch for {filename}: {got} != {sha256}"
+subprocess.run(["dpkg-deb", "-x", deb, sys.argv[1]], check=True)
+os.remove(deb)
+PY
+fi
+
+self_tmp=$(mktemp -d)
+trap 'rm -rf "$self_tmp"' EXIT
+echo "=== Running isolated --self-test under qemu-arm -cpu cortex-a9 ==="
+env -i HOME="$self_tmp" PATH=/usr/bin:/bin LANG=C.UTF-8 \
+    XDG_STATE_HOME="$self_tmp/.local/state" \
+    XDG_CONFIG_HOME="$self_tmp/.config" \
+    XDG_CACHE_HOME="$self_tmp/.cache" \
+    XDG_RUNTIME_DIR="$self_tmp/runtime" \
+    TMPDIR="$self_tmp/tmp" \
+    qemu-arm -cpu cortex-a9 -L "$root" \
+    -E LD_LIBRARY_PATH="$work/qemu-libs/usr/lib/arm-linux-gnueabihf" \
+    tree/omarchy-shell-blood/omarchy-shell-blood --self-test
+
+# Assemble the Arch Linux ARM armv7h package using package() from PKGBUILD.
+srcdir=$work/tree
+pkgdir=$work/package
+rm -rf "$pkgdir"
+mkdir "$pkgdir"
+(package)
+date=${SOURCE_DATE_EPOCH:-$(date +%s)}
+{
+    echo "pkgname = $pkgname"
+    echo "pkgbase = $pkgname"
+    echo "xdata = pkgtype=pkg"
+    echo "pkgver = $pkgver-$pkgrel"
+    echo "pkgdesc = $pkgdesc"
+    echo "url = $url"
+    echo "builddate = $date"
+    echo "packager = Unknown Packager"
+    echo "size = $(du -sb --apparent-size "$pkgdir" | cut -f1)"
+    echo "arch = armv7h"
+    printf 'license = %s\n' "${license[@]}"
+    printf 'depend = %s\n' "${depends[@]}"
+    printf 'optdepend = %s\n' "${optdepends[@]}"
+} > "$pkgdir/.PKGINFO"
+find "$pkgdir" -exec touch -h -d "@$date" {} +
+mkdir -p "$src/dist"
+cd "$pkgdir"
+LC_ALL=C bsdtar --uid 0 --gid 0 --uname root --gname root -czf .MTREE --format=mtree \
+    --options='!all,use-set,type,uid,gid,mode,time,size,sha256,link' .PKGINFO usr
+touch -d "@$date" .MTREE
+LC_ALL=C bsdtar --uid 0 --gid 0 --uname root --gname root -cf - .MTREE .PKGINFO usr |
+    zstd -q -19 -f -o "$src/dist/omarchy-shell-blood-armv7h.pkg.tar.zst"
+
+cp "$work/tree/omarchy-shell-blood/omarchy-shell-blood" "$src/dist/omarchy-shell-blood-armv7h"
+chmod 0755 "$src/dist/omarchy-shell-blood-armv7h"
+ls -lh "$src/dist/omarchy-shell-blood-armv7h.pkg.tar.zst" "$src/dist/omarchy-shell-blood-armv7h"

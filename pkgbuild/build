@@ -1,0 +1,93 @@
+#!/bin/bash
+# Builds the package in an Arch Linux container, runs the tests, audits the
+# binary, and leaves the package and stripped executable in dist/.
+#
+#   docker run --rm -v "$PWD:/src" "$(cat pkgbuild/image.$(uname -m))" /src/pkgbuild/build
+#
+# On an Arch Linux host, run makepkg in pkgbuild/ instead (see PKGBUILD).
+set -euo pipefail
+src=$(cd "$(dirname "$0")/.." && pwd)
+arch=$(uname -m)
+
+# pacman confines downloads in ways a container does not allow.
+grep -q '^DisableSandbox' /etc/pacman.conf ||
+    sed -i '/^DownloadUser = /d; /^CheckSpace/a DisableSandboxFilesystem\nDisableSandboxSyscalls' /etc/pacman.conf
+pacman-key --init
+pacman-key --populate
+
+# Bring the pinned container up to date and install dependencies.
+needs=$(. "$src/pkgbuild/PKGBUILD" && echo "${depends[@]} ${makedepends[@]} ${checkdepends[@]}")
+for attempt in 1 2 3; do
+    # shellcheck disable=SC2086
+    pacman -Syu --noconfirm --needed --ignore 'linux-aarch64,linux-firmware*' base-devel python $needs && break
+    [ "$attempt" -lt 3 ] || { echo 'pacman failed three times' >&2; exit 1; }
+    sleep 10
+done
+
+# dbus-daemon --session expects a non-empty machine-id inside minimal containers.
+if [ ! -s /etc/machine-id ]; then
+    rm -f /etc/machine-id
+    dbus-uuidgen --ensure=/etc/machine-id
+fi
+
+# makepkg refuses to run as root, so build in an unprivileged copy.
+id build >/dev/null 2>&1 || useradd -m build
+work=/home/build/omarchy-shell-blood
+rm -rf "$work"
+mkdir "$work"
+tar -C "$src" --exclude=./.git --exclude=./target --exclude=./dist --exclude=./pkgbuild/src --exclude=./pkgbuild/pkg -cf - . | tar -C "$work" -xf -
+chown -R build:build "$work"
+su build -c "cd '$work/pkgbuild' && SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-$(date +%s)} PKGEXT=.pkg.tar.zst makepkg --noconfirm --force"
+
+# Publish both the Arch package and the exact stripped binary extracted from it.
+mkdir -p "$src/dist"
+pkg="$src/dist/omarchy-shell-blood-$arch.pkg.tar.zst"
+bin="$src/dist/omarchy-shell-blood-$arch"
+cp "$work"/pkgbuild/omarchy-shell-blood-*-"$arch".pkg.tar.zst "$pkg"
+bsdtar -xOf "$pkg" usr/bin/omarchy-shell-blood > "$bin"
+chmod 0755 "$bin"
+pacman -Qip "$pkg"
+
+echo "=== Dynamic dependencies ($arch) ==="
+readelf -d "$bin" | grep NEEDED
+
+if [ "$arch" = aarch64 ]; then
+    echo "=== ARMv8.0-A generic ISA audit (zero LSE/CRC32/dotprod) ==="
+    python3 - "$bin" <<'PY'
+import re, subprocess, sys
+
+bin_path = sys.argv[1]
+proc = subprocess.run(
+    ["objdump", "-d", "--section=.text", "--no-show-raw-insn", bin_path],
+    check=True,
+    capture_output=True,
+    text=True,
+)
+insn_re = re.compile(r"^\s*[0-9a-f]+:\s+([a-z0-9_.<>-]+)")
+lse_re = re.compile(
+    r"^(cas[abhlp]*|swp[abhl]*|ld(add|clr|eor|set|smax|smin|umax|umin)[abhl]*|"
+    r"st(add|clr|eor|set|smax|smin|umax|umin)[abhl]*|crc32c?[bhwx]|"
+    r"[us]dot|usdot|sudot)$"
+)
+total = 0
+bad = []
+for line in proc.stdout.splitlines():
+    m = insn_re.match(line)
+    if not m:
+        continue
+    mnem = m.group(1).lower()
+    if mnem.startswith("."):
+        continue
+    total += 1
+    if lse_re.match(mnem):
+        bad.append(line.strip())
+
+print(f"aarch64 .text instructions={total}, forbidden_armv81_insns={len(bad)}")
+if bad:
+    for sample in bad[:20]:
+        print("FORBIDDEN:", sample, file=sys.stderr)
+    sys.exit(1)
+PY
+fi
+
+ls -lh "$pkg" "$bin"
