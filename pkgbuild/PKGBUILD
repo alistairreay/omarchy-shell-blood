@@ -57,6 +57,12 @@ prepare() {
     mkdir "$srcdir/omarchy-shell-blood"
     cd "$_root"
     cp -r package.blood c src README.md "$srcdir/omarchy-shell-blood"
+    # Upstream 64-bit Blood does not define the 32-bit port's CU64/CI64 types.
+    # On LP64 Linux (x86_64 and aarch64), CULong and CLong are exact 64-bit C
+    # integers with the same from_u64/to_u64 and from_i64/to_i64 methods.
+    cd "$srcdir/omarchy-shell-blood"
+    sed -i 's/std\.ffi\.CU64/std.ffi.CULong/g; s/std\.ffi\.CI64/std.ffi.CLong/g' \
+        src/ffi.blood src/dictation.blood src/shell_home.blood src/verify.blood src/wallpaper.blood
 }
 
 build() {

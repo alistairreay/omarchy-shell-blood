@@ -24,8 +24,11 @@ for attempt in 1 2 3; do
     sleep 10
 done
 
-# dbus-daemon --session expects a machine-id file inside minimal containers.
-[ -s /etc/machine-id ] || dbus-uuidgen --ensure=/etc/machine-id
+# dbus-daemon --session expects a non-empty machine-id inside minimal containers.
+if [ ! -s /etc/machine-id ]; then
+    rm -f /etc/machine-id
+    dbus-uuidgen --ensure=/etc/machine-id
+fi
 
 # makepkg refuses to run as root, so build in an unprivileged copy.
 id build >/dev/null 2>&1 || useradd -m build

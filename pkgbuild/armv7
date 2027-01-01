@@ -85,18 +85,28 @@ audit_elf() {
 
     echo "GLIBC symbol versions ($label):"
     arm-linux-gnueabihf-readelf --dyn-syms -W "$bin" | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | sort -Vu || true
+}
 
-    python3 - "$bin" "$label" <<'PY'
+audit_isa() {
+    local unstripped=$1
+    local stripped=$2
+    echo "=== Whole-text Cortex-A9 ISA audit (unstripped) ==="
+    python3 - "$unstripped" <<'PY'
 import re, subprocess, sys
 
-bin_path, label = sys.argv[1], sys.argv[2]
+bin_path = sys.argv[1]
 proc = subprocess.run(
-    ["llvm-objdump", "-d", "--section=.text", "--no-show-raw-insn", bin_path],
+    [
+        "llvm-objdump", "-d", "--section=.text", "--no-show-raw-insn",
+        "--mattr=+v7,+neon,+vfp3,+d32,+vfp4,+hwdiv,+hwdiv-arm,+fp16,+crypto,+crc,+dotprod",
+        bin_path,
+    ],
     check=True,
     capture_output=True,
     text=True,
 )
-insn_re = re.compile(r"^\s*[0-9a-f]+:\s+(\S+)")
+sym_re = re.compile(r"^[0-9a-f]+\s+<(.+)>:$")
+insn_re = re.compile(r"^\s*([0-9a-f]+):\s+(\S+)")
 cond = r"(?:eq|ne|cs|hs|cc|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al)?"
 forbidden_re = re.compile(
     r"^(?:"
@@ -114,32 +124,58 @@ forbidden_re = re.compile(
 total = 0
 neon = 0
 bad = []
+cur_sym = "<none>"
 for line in proc.stdout.splitlines():
+    sm = sym_re.match(line)
+    if sm:
+        cur_sym = sm.group(1)
+        continue
     m = insn_re.match(line)
     if not m:
         continue
-    mnem = m.group(1).lower()
+    mnem = m.group(2).lower()
     if mnem.startswith("."):
         continue
     total += 1
     if mnem.startswith("v"):
         neon += 1
     if forbidden_re.match(mnem):
-        bad.append(line.strip())
+        bad.append((cur_sym, line.strip()))
 
-print(f"audit({label}): text_insns={total} vfp_neon_insns={neon} forbidden_insns={len(bad)}")
+print(f"audit(isa): text_insns={total} vfp_neon_insns={neon} forbidden_insns={len(bad)}")
 if total == 0:
-    print(f"ERROR: disassembled 0 instructions from {label}", file=sys.stderr)
+    print("ERROR: disassembled 0 instructions from unstripped binary", file=sys.stderr)
     sys.exit(1)
 if bad:
-    for sample in bad[:20]:
-        print("FORBIDDEN:", sample, file=sys.stderr)
+    for sym, sample in bad[:25]:
+        print(f"FORBIDDEN [{sym}]: {sample}", file=sys.stderr)
+    first_addr = int(bad[0][1].split(":")[0], 16)
+    ctx = subprocess.run(
+        [
+            "llvm-objdump", "-d", "--section=.text",
+            f"--start-address={hex(max(0, first_addr - 16))}",
+            f"--stop-address={hex(first_addr + 48)}",
+            "--mattr=+v7,+neon,+vfp3,+d32,+vfp4,+hwdiv,+hwdiv-arm,+fp16,+crypto,+crc,+dotprod",
+            bin_path,
+        ],
+        capture_output=True,
+        text=True,
+    )
+    print(ctx.stdout, file=sys.stderr)
     sys.exit(1)
 PY
+
+    # Confirm stripping preserved .text bytes identically.
+    arm-linux-gnueabihf-objcopy -O binary -j .text "$unstripped" "$work/text.unstripped"
+    arm-linux-gnueabihf-objcopy -O binary -j .text "$stripped" "$work/text.stripped"
+    cmp "$work/text.unstripped" "$work/text.stripped"
+    rm -f "$work/text.unstripped" "$work/text.stripped"
+    echo "audit(isa): stripped .text matches unstripped .text byte-for-byte"
 }
 
 audit_elf tree/omarchy-shell-blood/omarchy-shell-blood.unstripped unstripped
 audit_elf tree/omarchy-shell-blood/omarchy-shell-blood stripped
+audit_isa tree/omarchy-shell-blood/omarchy-shell-blood.unstripped tree/omarchy-shell-blood/omarchy-shell-blood
 
 # Smoke check and full isolated --self-test under qemu-arm Cortex-A9.
 . "$src/pkgbuild/PKGBUILD"
