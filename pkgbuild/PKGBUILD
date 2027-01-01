@@ -1,0 +1,87 @@
+# Builds the package from this checkout. As a normal user:
+#
+#   cd pkgbuild && makepkg -si
+#
+# The Blood compiler is fetched for the build only; nothing of it is installed.
+pkgname=omarchy-shell-blood
+pkgver=0.2.0
+pkgrel=1
+pkgdesc='Native Blood OpenGL ES 2.0 and Wayland shell for Omarchy A'
+arch=('x86_64' 'aarch64')
+url='https://github.com/alistairreay/omarchy-shell-blood'
+license=('MIT')
+# The executable links glibc and libm directly and loads the remaining libraries via dlopen.
+depends=(
+    'glibc'
+    'wayland'
+    'libxkbcommon'
+    'libglvnd'
+    'freetype2'
+    'fontconfig'
+    'systemd-libs'
+    'pam'
+    'libpng'
+    'libjpeg-turbo'
+    'libwebp'
+    'librsvg'
+)
+makedepends=('clang' 'lld' 'git')
+checkdepends=('dbus' 'systemd' 'ttf-dejavu')
+optdepends=(
+    'libpulse: charging chime sound via PulseAudio or PipeWire'
+    'mesa: GPU-accelerated OpenGL ES 2.0 rendering'
+    'curl: live weather fetching in the Today view'
+    'systemd: Stay Awake inhibitor'
+)
+options=('!debug')
+
+_blood=0.0.29
+_from="https://github.com/anomalyco/blood/releases/download/v$_blood"
+source_x86_64=("$_from/blood-$_blood-linux-x86_64.tar.gz")
+source_aarch64=("$_from/blood-$_blood-linux-arm64.tar.gz")
+sha256sums_x86_64=('9b79537d6096747979ea1d63d92a14aacd4a041ab8e1b4c6e8e74329ab421083')
+sha256sums_aarch64=('7d89c373b932ae318c022644e7101fa9a2cd792ff293e76012c19abcc5b51025')
+
+_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+
+# Run the fetched Blood compiler with BLOOD_CPU=generic so aarch64 output stays
+# ARMv8.0-A safe (for example Apple A7 on iPad Mini 2 without LSE atomics).
+_blood() {
+    local at
+    at=$(dirname "$(find "$srcdir" -maxdepth 3 -name blood -type f -perm -u+x -print -quit)")
+    PATH="$at:$PATH" BLOOD_TOOLCHAIN=local BLOOD_CPU=generic blood "$@"
+}
+
+prepare() {
+    rm -rf "$srcdir/omarchy-shell-blood"
+    mkdir "$srcdir/omarchy-shell-blood"
+    cd "$_root"
+    cp -r package.blood c src README.md "$srcdir/omarchy-shell-blood"
+}
+
+build() {
+    cd "$srcdir/omarchy-shell-blood"
+    _blood build -o omarchy-shell-blood --opt s --lto full --strip-blame
+}
+
+check() {
+    cd "$srcdir/omarchy-shell-blood"
+    [ "$(./omarchy-shell-blood --version)" = "omarchy-shell-blood $pkgver" ]
+    BLOOD_NO_VERDICT_CACHE=1 _blood test
+    local self_tmp
+    self_tmp=$(mktemp -d)
+    trap 'rm -rf "$self_tmp"' RETURN
+    env -i HOME="$self_tmp" PATH=/usr/bin:/bin LANG=C.UTF-8 \
+        XDG_STATE_HOME="$self_tmp/.local/state" \
+        XDG_CONFIG_HOME="$self_tmp/.config" \
+        XDG_CACHE_HOME="$self_tmp/.cache" \
+        XDG_RUNTIME_DIR="$self_tmp/runtime" \
+        TMPDIR="$self_tmp/tmp" \
+        ./omarchy-shell-blood --self-test
+}
+
+package() {
+    cd "$srcdir/omarchy-shell-blood"
+    install -Dm755 omarchy-shell-blood -t "$pkgdir/usr/bin"
+    install -Dm644 README.md -t "$pkgdir/usr/share/doc/$pkgname"
+}

@@ -67,7 +67,7 @@ pub fn parse_options() -> Options needs { std.sys.Env, std.sys.Stdio } {
                 return move opts
             },
             "--version" | "-V" => {
-                let _ = try std.sys.Stdio.write_out("omarchy-shell-blood 0.1.0\n")
+                let _ = try std.sys.Stdio.write_out("omarchy-shell-blood 0.2.0\n")
                 opts.exit_early = true
                 return move opts
             },
