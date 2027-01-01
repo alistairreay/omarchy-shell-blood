@@ -1,0 +1,1253 @@
+namespace omarchy_shell
+
+pub const DICTATION_BAR_COUNT: u64 = 20
+pub const DICTATION_SCOPE_COLS: u64 = 20
+pub const DICTATION_SCOPE_ROWS: u64 = 7
+pub const DICTATION_SCOPE_DOTS: u64 = 140
+pub const DICTATION_PREVIEW_INTERVAL_MS: u64 = 900
+pub const DICTATION_PREVIEW_WARMUP_MS: u64 = 700
+pub const DICTATION_PREVIEW_TIMEOUT_MS: u64 = 12000
+pub const DICTATION_PREVIEW_MIN_GROWTH: i64 = 12800
+pub const DICTATION_MAX_MS: u64 = 45000
+pub const DICTATION_SAMPLE_MS: u64 = 33
+pub const DICTATION_ANIM_MS: u64 = 16
+pub const DICTATION_TRANSCRIBE_ANIM_MS: u64 = 33
+pub const DICTATION_ERROR_MS: u64 = 2500
+pub const DICTATION_STOP_GRACE_MS: u64 = 1500
+pub const DICTATION_PREP_TIMEOUT_MS: u64 = 2000
+pub const DICTATION_TRANSCRIBE_TIMEOUT_MS: u64 = 60000
+pub const DICTATION_STDOUT_MAX: u64 = 65536
+
+pub const DICTATION_DEFAULT_BIN: str = "/usr/local/bin/blood-hex"
+pub const DICTATION_TINYASR_SUFFIX: str = ".local/share/tinyasr/en-es-it-pt.tzf"
+pub const DICTATION_TINYASR_FALLBACK: str = "/home/tablet/.local/share/tinyasr/en-es-it-pt.tzf"
+pub const DICTATION_MODEL_SUFFIX: str = ".local/share/hex/models/moonshine-tiny-Q8_0.gguf"
+pub const DICTATION_MODEL_FALLBACK: str = "/home/tablet/.local/share/hex/models/moonshine-tiny-Q8_0.gguf"
+priv const DICTATION_SOURCE: str = "@DEFAULT_AUDIO_SOURCE@"
+
+@derive(Copy, Eq)
+pub enum DictationPhase { Idle, Listening, Transcribing, Error }
+
+@derive(Copy, Eq)
+pub enum DictationStep { None, WaitMuteRestore, ProbeMute, Unmuting, Recording, StoppingRecorder, RunningHex }
+
+pub struct DictationView {
+    pub phase: DictationPhase = .Idle,
+    pub bars: Vec<f32> = [],
+    pub scope_power: Vec<f32> = [],
+    pub scope_fresh: Vec<f32> = [],
+    pub voice_level: f32 = 0.0,
+    pub capsule_open: f32 = 1.0,
+    pub syllable_pulse: f32 = 0.0,
+    pub comet_phase: f32 = 0.0,
+    pub word_pop_ms: u64 = 0,
+    pub preview_text: str = "",
+    pub preview_reveal: f32 = 0.0,
+    pub elapsed_ms: u64 = 0,
+    pub anim_ms: u64 = 0,
+    pub status_text: str = "",
+    pub error_until: u64 = 0,
+}
+
+pub fn dictation_view_default() -> DictationView {
+    DictationView {
+        phase: .Idle,
+        bars: Vec.filled<f32>(DICTATION_BAR_COUNT, 0.12),
+        scope_power: Vec.filled<f32>(DICTATION_SCOPE_DOTS, 0.0),
+        scope_fresh: Vec.filled<f32>(DICTATION_SCOPE_DOTS, 0.0),
+        voice_level: 0.0,
+        capsule_open: 1.0,
+        syllable_pulse: 0.0,
+        comet_phase: 0.0,
+        word_pop_ms: 0,
+        preview_text: "",
+        preview_reveal: 0.0,
+        elapsed_ms: 0,
+        anim_ms: 0,
+        status_text: "",
+        error_until: 0,
+    }
+}
+
+pub struct DictationRuntime {
+    pub step: DictationStep = .None,
+    pub child_pid: i32 = 0,
+    pub pipe_fd: i32 = -1,
+    pub pipe_eof: bool = false,
+    pub mute_pid: i32 = 0,
+    pub was_muted: bool = false,
+    pub wav_path: str = "",
+    pub bin_path: str = "",
+    pub model_path: str = "",
+    pub rec_bin: str = "pw-record",
+    pub wpctl_bin: str = "wpctl",
+    pub stdout_buf: Vec<u8> = [],
+    pub started_ms: u64 = 0,
+    pub step_since_ms: u64 = 0,
+    pub last_sample_ms: u64 = 0,
+    pub last_anim_ms: u64 = 0,
+    pub targets: Vec<f32> = [],
+    pub scope_head: Vec<f32> = [],
+    pub scope_tail: Vec<f32> = [],
+    pub scope_amp: f32 = 0.0,
+    pub scope_phase: f32 = 0.0,
+    pub preview_pid: i32 = 0,
+    pub preview_fd: i32 = -1,
+    pub preview_eof: bool = true,
+    pub preview_wav: str = "",
+    pub preview_buf: Vec<u8> = [],
+    pub preview_since_ms: u64 = 0,
+    pub last_preview_ms: u64 = 0,
+    pub last_preview_size: i64 = 0,
+    pub speech_seen: bool = false,
+    pub live_mic: bool = false,
+    pub want_live_mic: bool = false,
+    pub mute_sentinel: str = "/run/user/1000/omarchy-dictation-restore-mute",
+    pub live_line_buf: Vec<u8> = [],
+    pub live_transcript: str = "",
+    pub slow_env: f32 = 0.0,
+    pub open_start_ms: u64 = 0,
+    pub reaping: Vec<i32> = [],
+    pub seq: u64 = 0,
+}
+
+pub fn dictation_runtime_new() -> DictationRuntime {
+    DictationRuntime {
+        targets: Vec.filled<f32>(DICTATION_BAR_COUNT, 0.12),
+        scope_head: Vec.filled<f32>(DICTATION_SCOPE_DOTS, 0.0),
+        scope_tail: Vec.filled<f32>(DICTATION_SCOPE_DOTS, 0.0),
+    }
+}
+
+// Smoothstepped triangle pulse in 0.0..=1.0 without libm trig calls.
+pub fn dictation_pulse(ms: u64, period: u64) -> f32 {
+    if period == 0 { return 0.5 }
+    let p = (ms % period).to_f32() / period.to_f32()
+    let tri = 1.0 - std.f32.abs(p * 2.0 - 1.0)
+    tri * tri * (3.0 - 2.0 * tri)
+}
+
+pub fn dictation_format_timer(elapsed_ms: u64) -> str {
+    let secs = elapsed_ms / 1000
+    let m = secs / 60
+    let s = secs % 60
+    if s < 10 { "$m:0$s" } else { "$m:$s" }
+}
+
+priv fn dictation_is_word_scalar(cp: u32) -> bool {
+    if (cp >= 48 && cp <= 57) || (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) { return true }
+    if cp < 0xC0 { return false }
+    // Exclude common Unicode punctuation & symbols that appear in silence hallucinations.
+    if cp == 0x00A1 || cp == 0x00AB || cp == 0x00BB || cp == 0x00BF { return false }
+    if cp >= 0x2000 && cp <= 0x206F { return false }
+    true
+}
+
+pub fn dictation_has_speech(text: str) -> bool {
+    for cp in text.chars() {
+        if dictation_is_word_scalar(cp.to_u64().to_u32()) { return true }
+    }
+    false
+}
+
+priv fn dictation_normalize_spaces(text: str) -> str {
+    let out = ""
+    let pending_space = false
+    for cp in text.chars() {
+        let sc = cp.to_u64().to_u32()
+        if sc <= 32 {
+            if !out.is_empty() { pending_space = true }
+            continue
+        }
+        if pending_space {
+            out.push(" ")
+            pending_space = false
+        }
+        std.text.push_scalar(mut out, sc)
+    }
+    move out
+}
+
+pub fn dictation_parse_transcript(raw: str) -> Option<str> {
+    let found = false
+    let acc = ""
+    for raw_line in raw.lines() {
+        let line = raw_line.trim()
+        if !found {
+            if (try std.text.strip_prefix(line, "transcript:")) is .Ok(rest) {
+                found = true
+                let clean = rest.trim()
+                if !clean.is_empty() { acc.push(clean) }
+            }
+            continue
+        }
+        if (try std.text.strip_prefix(line, "meta:")).is_ok()
+            || (try std.text.strip_prefix(line, "error:")).is_ok()
+            || (try std.text.strip_prefix(line, "warn:")).is_ok()
+            || (try std.text.strip_prefix(line, "info:")).is_ok() {
+            break
+        }
+        if !line.is_empty() {
+            if !acc.is_empty() { acc.push(" ") }
+            acc.push(line)
+        }
+    }
+    if !found { return .None }
+    let normalized = dictation_normalize_spaces(acc)
+    if normalized.is_empty() || !dictation_has_speech(normalized) { return .None }
+    .Some(move normalized)
+}
+
+pub fn dictation_pcm16_rms_linear(pcm: [u8]) -> f32 {
+    let pairs = pcm.len() / 2
+    if pairs == 0 { return 0.0 }
+    let sum = 0.0f32
+    for i in 0..pairs {
+        let lo = pcm[i * 2].to_u32()
+        let hi = pcm[i * 2 + 1].to_u32()
+        let raw = lo | (hi << 8)
+        let sample: f32 = if raw >= 32768 { (raw.to_i32() - 65536).to_f32() } else { raw.to_f32() }
+        let norm = sample / 32768.0
+        sum += norm * norm
+    }
+    std.num.clamp(std.f32.sqrt(sum / pairs.to_f32()), 0.0, 1.0)
+}
+
+pub fn dictation_meter_level(rms_linear: f32) -> f32 {
+    if rms_linear <= 0.0005 { return 0.08 }
+    std.num.clamp(std.f32.sqrt(rms_linear * 4.5), 0.08, 1.0)
+}
+
+pub fn dictation_pcm16_rms(pcm: [u8]) -> f32 {
+    dictation_meter_level(dictation_pcm16_rms_linear(pcm))
+}
+
+pub fn dictation_push_level(mut targets: Vec<f32>, level: f32) {
+    if targets.len() != DICTATION_BAR_COUNT {
+        targets = Vec.filled<f32>(DICTATION_BAR_COUNT, 0.12)
+    }
+    for i in 0..(DICTATION_BAR_COUNT - 1) {
+        targets[i] = targets[i + 1]
+    }
+    targets[DICTATION_BAR_COUNT - 1] = std.num.clamp(level, 0.08, 1.0)
+}
+
+pub fn dictation_step_bars(mut bars: Vec<f32>, targets: [f32], dt_ms: u64, anim_ms: u64) {
+    if bars.len() != DICTATION_BAR_COUNT {
+        bars = Vec.filled<f32>(DICTATION_BAR_COUNT, 0.12)
+    }
+    let dt_scale = std.num.clamp(dt_ms.to_f32() / 16.0, 0.25, 3.0)
+    let attack = std.num.clamp(0.45 * dt_scale, 0.1, 1.0)
+    let decay = std.num.clamp(0.18 * dt_scale, 0.05, 1.0)
+    for i in 0..DICTATION_BAR_COUNT {
+        let breath = 0.08 + 0.05 * dictation_pulse(anim_ms + i * 95, 1400)
+        let tgt = if i < targets.len() { std.f32.max(targets[i], breath) } else { breath }
+        let cur = bars[i]
+        let alpha = if tgt > cur { attack } else { decay }
+        bars[i] = std.num.clamp(cur + (tgt - cur) * alpha, 0.08, 1.0)
+    }
+}
+
+// Fast parabolic sine in [-1, 1] for phase u in turns (0..1 -> 0..2pi), no libm trig needed.
+priv fn dictation_sin_turns(u: f32) -> f32 {
+    let frac = u - std.f32.floor(u)
+    let x = frac * 2.0 - 1.0
+    let y = 4.0 * x * (1.0 - std.f32.abs(x))
+    // Extra precision refinement (max error < 0.0011)
+    -(0.225 * (y * std.f32.abs(y) - y) + y)
+}
+
+priv fn dictation_tanh_fast(x: f32) -> f32 {
+    let cx = std.num.clamp(x, -3.0, 3.0)
+    let x2 = cx * cx
+    cx * (27.0 + x2) / (27.0 + 9.0 * x2)
+}
+
+// Port of Blood-Hex `meeting_capsule_wave.h` dual-helix phosphor dot-scope:
+// two counter-rotating multi-harmonic traces with tanh compression and exponential phosphor persistence.
+pub fn dictation_step_hex_scope(
+    mut view: DictationView,
+    mut head: Vec<f32>,
+    mut tail: Vec<f32>,
+    mut amp: f32,
+    mut phase: f32,
+    level: f32,
+    dt_ms: u64,
+    anim_ms: u64,
+) {
+    if view.scope_power.len() != DICTATION_SCOPE_DOTS {
+        view.scope_power = Vec.filled<f32>(DICTATION_SCOPE_DOTS, 0.0)
+    }
+    if view.scope_fresh.len() != DICTATION_SCOPE_DOTS {
+        view.scope_fresh = Vec.filled<f32>(DICTATION_SCOPE_DOTS, 0.0)
+    }
+    if head.len() != DICTATION_SCOPE_DOTS { head = Vec.filled<f32>(DICTATION_SCOPE_DOTS, 0.0) }
+    if tail.len() != DICTATION_SCOPE_DOTS { tail = Vec.filled<f32>(DICTATION_SCOPE_DOTS, 0.0) }
+
+    let dt = std.num.clamp(dt_ms.to_f32() / 1000.0, 0.004, 0.05)
+    let voice = std.num.clamp((level - 0.09) / 0.72, 0.0, 1.0)
+    let attack = std.num.clamp(dt * 18.0, 0.1, 1.0)
+    let release = std.num.clamp(dt * 6.5, 0.05, 1.0)
+    amp += (voice - amp) * (if voice > amp { attack } else { release })
+    view.voice_level = std.num.clamp(amp, 0.0, 1.0)
+
+    let target_rev = if view.preview_text.is_empty() { 0.0f32 } else { 1.0f32 }
+    view.preview_reveal = std.num.clamp(view.preview_reveal + (target_rev - view.preview_reveal) * std.num.clamp(dt * 11.0, 0.08, 1.0), 0.0, 1.0)
+
+    phase += dt * (0.42 + 1.15 * amp)
+    if phase > 1000.0 { phase -= 1000.0 }
+
+    let syl_keep = 1.0 / (1.0 + dt / 0.18)
+    view.syllable_pulse *= syl_keep
+    if view.syllable_pulse < 0.005 { view.syllable_pulse = 0.0 }
+    view.comet_phase += dt * (2.6 + 4.4 * view.voice_level + 3.8 * view.syllable_pulse)
+    if view.comet_phase > 6.2831853 { view.comet_phase -= 6.2831853 }
+
+    let cols = DICTATION_SCOPE_COLS
+    let rows = DICTATION_SCOPE_ROWS
+    let mid = (rows - 1).to_f32() * 0.5
+    let half = mid - 0.35
+    let breath = 0.5 + 0.5 * dictation_pulse(anim_ms, 3800)
+    let rest = 0.45 + 0.30 * breath
+    // Exponential phosphor decay (head ~140 ms, tail ~480 ms)
+    let head_keep = 1.0 / (1.0 + dt / 0.14)
+    let tail_keep = 1.0 / (1.0 + dt / 0.48)
+
+    for i in 0..cols {
+        let xn = i.to_f32() / (cols - 1).to_f32()
+        let edge_l = std.num.clamp(xn * 5.0, 0.0, 1.0)
+        let edge_r = std.num.clamp((1.0 - xn) * 5.0, 0.0, 1.0)
+        let e = std.f32.min(edge_l, edge_r)
+        let ends = e * e * (3.0 - 2.0 * e)
+        let center_bias = 1.0 - 0.55 * std.f32.abs(xn * 2.0 - 1.0)
+
+        let h0 = 0.55 * dictation_sin_turns(1.35 * xn - phase * 0.85)
+               + 0.35 * dictation_sin_turns(2.40 * xn - phase * 1.32 + 0.27)
+               + 0.22 * dictation_sin_turns(3.75 * xn - phase * 1.90 + 0.53)
+        let h1 = 0.55 * dictation_sin_turns(1.35 * xn + phase * 0.78 + 0.38)
+               + 0.35 * dictation_sin_turns(2.40 * xn - phase * 1.18 + 0.69)
+               + 0.22 * dictation_sin_turns(3.75 * xn + phase * 1.65 + 0.14)
+
+        let carrier0 = (rest + half * 0.65 * amp * center_bias) * dictation_sin_turns(1.55 * xn - phase)
+        let carrier1 = (rest + half * 0.65 * amp * center_bias) * dictation_sin_turns(1.55 * xn - phase + 0.50)
+
+        let y0 = mid - half * dictation_tanh_fast((carrier0 + half * 0.80 * amp * h0 * center_bias) / half) * ends
+        let y1 = mid + half * dictation_tanh_fast((carrier1 + half * 0.80 * amp * h1 * center_bias) / half) * ends
+        let br = (0.38 + 0.62 * std.f32.min(1.0, amp * 1.7 + 0.15)) * (0.45 + 0.55 * ends)
+
+        for j in 0..rows {
+            let idx = j * cols + i
+            let d0 = j.to_f32() - y0
+            let d1 = j.to_f32() - y1
+            let b0 = 1.0 / (1.0 + d0 * d0 * 2.8)
+            let b1 = 1.0 / (1.0 + d1 * d1 * 2.8)
+            let beam = std.f32.min(1.0, (b0 + b1 * 0.85) * br)
+
+            let hd = head[idx] * head_keep
+            if beam > hd { hd = beam }
+            head[idx] = hd
+
+            let tl = tail[idx] * tail_keep
+            if beam > tl { tl = beam }
+            tail[idx] = tl
+
+            let pwr = std.f32.max(beam, std.f32.max(hd, tl * 0.55))
+            view.scope_power[idx] = std.num.clamp(pwr, 0.0, 1.0)
+            let fr = if pwr > 0.001 { std.f32.min(1.0, beam / pwr) } else { 0.0 }
+            view.scope_fresh[idx] = fr
+        }
+    }
+}
+
+pub fn dictation_needs_leading_space(prev_char: u32, next_text: str) -> bool {
+    if prev_char <= 32 { return false }
+    // Do not insert a space after opening brackets, quotes, slash or hyphen.
+    if prev_char == 40 || prev_char == 91 || prev_char == 123 || prev_char == 34
+        || prev_char == 39 || prev_char == 47 || prev_char == 45 {
+        return false
+    }
+    for cp in next_text.chars() {
+        let sc = cp.to_u64().to_u32()
+        if sc <= 32 { return false }
+        // Do not insert a space before closing punctuation.
+        if sc == 46 || sc == 44 || sc == 33 || sc == 63 || sc == 59 || sc == 58
+            || sc == 41 || sc == 93 || sc == 125 || sc == 34 || sc == 39 {
+            return false
+        }
+        return true
+    }
+    false
+}
+
+pub fn dictation_cap_reached(started_ms: u64, now_ms: u64) -> bool {
+    started_ms != 0 && now_ms >= started_ms + DICTATION_MAX_MS
+}
+
+pub fn dictation_resolve_bin() -> Option<str> needs { std.sys.Env, OsSys } {
+    let env_bin = shell_env("OMARCHY_DICTATION_BIN").trim()
+    let path = if !env_bin.is_empty() { env_bin } else { DICTATION_DEFAULT_BIN }
+    if OsSys.is_executable(std.bytes.of_str(path)) == 1 { .Some(move path) } else { .None }
+}
+
+pub fn dictation_resolve_model() -> Option<str> needs { std.sys.Env, OsSys } {
+    let candidates: Vec<str> = []
+    let a = shell_env("OMARCHY_DICTATION_MODEL").trim()
+    if !a.is_empty() { candidates.push(move a) }
+    let b = shell_env("BLOOD_HEX_MODEL").trim()
+    if !b.is_empty() { candidates.push(move b) }
+    let home = shell_env("HOME").trim()
+    if !home.is_empty() {
+        candidates.push("$home/$DICTATION_TINYASR_SUFFIX")
+        candidates.push("$home/$DICTATION_MODEL_SUFFIX")
+    }
+    candidates.push(DICTATION_TINYASR_FALLBACK.clone())
+    candidates.push(DICTATION_MODEL_FALLBACK.clone())
+    for path in candidates {
+        if OsSys.is_file(std.bytes.of_str(path)) == 1 { return .Some(path.clone()) }
+    }
+    .None
+}
+
+// Pure phase transitions shared by live runtime and unit tests.
+pub fn dictation_set_phase(mut osk: OskState, mut view: DictationView, phase: DictationPhase, status: str, now_ms: u64) {
+    osk.dictation = phase
+    view.phase = phase
+    view.status_text = status.clone()
+    view.anim_ms = now_ms
+    if phase == .Listening {
+        view.elapsed_ms = 0
+        view.error_until = 0
+        view.preview_text = ""
+        view.preview_reveal = 0.0
+        view.voice_level = 0.0
+        view.capsule_open = 1.0
+        view.syllable_pulse = 0.0
+        view.comet_phase = 0.0
+        view.word_pop_ms = 0
+        view.bars = Vec.filled<f32>(DICTATION_BAR_COUNT, 0.12)
+        view.scope_power = Vec.filled<f32>(DICTATION_SCOPE_DOTS, 0.0)
+        view.scope_fresh = Vec.filled<f32>(DICTATION_SCOPE_DOTS, 0.0)
+    } else if phase == .Error {
+        view.error_until = now_ms + DICTATION_ERROR_MS
+        view.preview_text = ""
+        view.preview_reveal = 0.0
+        view.capsule_open = 1.0
+        view.syllable_pulse = 0.0
+    } else if phase == .Idle {
+        view.elapsed_ms = 0
+        view.error_until = 0
+        view.preview_text = ""
+        view.preview_reveal = 0.0
+        view.voice_level = 0.0
+        view.capsule_open = 1.0
+        view.syllable_pulse = 0.0
+        view.comet_phase = 0.0
+        view.word_pop_ms = 0
+        view.bars = Vec.filled<f32>(DICTATION_BAR_COUNT, 0.12)
+        view.scope_power = Vec.filled<f32>(DICTATION_SCOPE_DOTS, 0.0)
+        view.scope_fresh = Vec.filled<f32>(DICTATION_SCOPE_DOTS, 0.0)
+    } else {
+        // Keep preview_text visible during Transcribing!
+        view.error_until = 0
+        view.capsule_open = 1.0
+    }
+}
+
+priv fn dictation_spawn(args: Vec<str>, env_key: str, env_val: str, capture_stdout: bool) -> Option<(i32, i32)> needs { OsSys } {
+    let argv = pack_argv(args)?
+    let pair = Vec.filled<i32>(2, -1)
+    let key_bytes = std.bytes.of_str(env_key)
+    let val_bytes = std.bytes.of_str(env_val)
+    let rc = OsSys.spawn_pipe(argv, args.len().to_i32(), key_bytes, val_bytes,
+        if capture_stdout { 1 } else { 0 }, mut pair.slice_mut(0, 2))
+    if rc < 0 { return .None }
+    .Some((pair[0], pair[1]))
+}
+
+priv fn dictation_close_pipe(mut rt: DictationRuntime) needs { OsSys } {
+    if rt.pipe_fd >= 0 {
+        OsSys.fd_close(rt.pipe_fd)
+        rt.pipe_fd = -1
+    }
+    rt.pipe_eof = true
+}
+
+priv fn dictation_unlink_wav(mut rt: DictationRuntime) needs { OsSys } {
+    if !rt.wav_path.is_empty() {
+        let _ = OsSys.unlink(std.bytes.of_str(rt.wav_path))
+        rt.wav_path = ""
+    }
+}
+
+priv fn dictation_queue_kill(mut rt: DictationRuntime, pid: i32, sig: i32) needs { OsSys } {
+    if pid <= 1 { return }
+    let _ = OsSys.child_signal(pid, sig)
+    let code = Vec.filled<i32>(1, 0)
+    if OsSys.child_try_wait(pid, mut code.slice_mut(0, 1)) == 0 {
+        rt.reaping.push(pid)
+    }
+}
+
+pub fn dictation_reap(mut s: Shell) needs { OsSys } {
+    let code = Vec.filled<i32>(1, 0)
+    if s.dictation.mute_pid > 1 {
+        let rc = OsSys.child_try_wait(s.dictation.mute_pid, mut code.slice_mut(0, 1))
+        if rc != 0 { s.dictation.mute_pid = 0 }
+    }
+    if s.dictation.reaping.is_empty() { return }
+    let keep: Vec<i32> = []
+    for pid in s.dictation.reaping {
+        if pid > 1 && OsSys.child_try_wait(pid, mut code.slice_mut(0, 1)) == 0 {
+            keep.push(pid)
+        }
+    }
+    s.dictation.reaping = move keep
+}
+
+priv fn dictation_mute_sentinel_path() -> str needs { std.sys.Env } {
+    let rt = shell_env("XDG_RUNTIME_DIR").trim()
+    if !rt.is_empty() { return "$rt/omarchy-dictation-restore-mute" }
+    "/run/user/1000/omarchy-dictation-restore-mute"
+}
+
+pub fn dictation_reconcile_mute_sentinel() needs { std.sys.Env, OsSys } {
+    let path = dictation_mute_sentinel_path()
+    let bytes = std.bytes.of_str(path)
+    if OsSys.is_file(bytes) != 1 { return }
+    let _ = OsSys.unlink(bytes)
+    let wpctl = shell_env("OMARCHY_DICTATION_WPCTL_BIN").trim()
+    let bin = if !wpctl.is_empty() { move wpctl }
+        else if OsSys.is_executable(std.bytes.of_str("/usr/bin/wpctl")) == 1 { "/usr/bin/wpctl" }
+        else { "wpctl" }
+    if pack_argv([move bin, "set-mute", DICTATION_SOURCE, "1"]) is .Some(argv) {
+        let _ = OsSys.spawn_detached(argv, 4, [])
+    }
+}
+
+priv fn dictation_use_live_mic(bin_path: str) -> bool needs { std.sys.Env } {
+    let flag = shell_env("OMARCHY_DICTATION_LIVE_MIC").trim()
+    if flag == "0" { return false }
+    if flag == "1" { return true }
+    bin_path == DICTATION_DEFAULT_BIN
+}
+
+priv fn dictation_feed_rms(mut s: Shell, rms_lin: f32) {
+    let r = std.num.clamp(rms_lin, 0.0, 1.0)
+    if r > 0.010 { s.dictation.speech_seen = true }
+    if r > s.dictation.slow_env + 0.015 {
+        let kick = std.num.clamp((r - s.dictation.slow_env) * 8.0, 0.25, 1.0)
+        if kick > s.model.dictation.syllable_pulse { s.model.dictation.syllable_pulse = kick }
+    }
+    s.dictation.slow_env += (r - s.dictation.slow_env) * 0.14
+    let level = dictation_meter_level(r)
+    dictation_push_level(mut s.dictation.targets, level)
+}
+
+priv fn dictation_process_live_line(mut s: Shell, raw: str, now: u64) {
+    let line = raw.trim()
+    if line.is_empty() { return }
+    if (try std.text.strip_prefix(line, "rms:")) is .Ok(rest) {
+        if (try std.num.parse_f32(rest.trim())) is .Ok(val) {
+            dictation_feed_rms(mut s, val)
+        }
+        return
+    }
+    if (try std.text.strip_prefix(line, "partial:")) is .Ok(rest) {
+        let clean = dictation_normalize_spaces(rest.trim())
+        if !clean.is_empty() && clean != s.model.dictation.preview_text {
+            s.model.dictation.preview_text = move clean
+            s.model.dictation.word_pop_ms = now
+            shell_dirty(mut s, .Osk)
+        }
+        return
+    }
+    if (try std.text.strip_prefix(line, "transcript:")) is .Ok(rest) {
+        let clean = dictation_normalize_spaces(rest.trim())
+        if !clean.is_empty() && dictation_has_speech(clean) {
+            s.dictation.live_transcript = move clean
+        }
+    }
+}
+
+priv fn dictation_drain_live_mic(mut s: Shell, now: u64, flush_tail: bool) needs { OsSys } {
+    if s.dictation.pipe_fd >= 0 {
+        let chunk = Vec.filled<u8>(4096, 0)
+        loop {
+            let n = OsSys.fd_read(s.dictation.pipe_fd, mut chunk.slice_mut(0, 4096))
+            if n > 0 {
+                let take = n.to_u64()
+                for i in 0..take {
+                    let b = chunk[i]
+                    if b == 10 {
+                        let line = std.text.from_utf8_lossy(s.dictation.live_line_buf.view_of())
+                        s.dictation.live_line_buf.clear()
+                        dictation_process_live_line(mut s, line, now)
+                    } else if s.dictation.live_line_buf.len() < DICTATION_STDOUT_MAX {
+                        s.dictation.live_line_buf.push(b)
+                    }
+                }
+                continue
+            }
+            if n == 0 {
+                dictation_close_pipe(mut s.dictation)
+                break
+            }
+            if n == -std.os.EAGAIN || n == -std.os.EINTR { break }
+            dictation_close_pipe(mut s.dictation)
+            break
+        }
+    }
+    if flush_tail && !s.dictation.live_line_buf.is_empty() {
+        let tail = std.text.from_utf8_lossy(s.dictation.live_line_buf.view_of())
+        s.dictation.live_line_buf.clear()
+        dictation_process_live_line(mut s, tail, now)
+    }
+}
+
+priv fn dictation_restore_mute(mut s: Shell) needs { OsSys } {
+    if !s.dictation.mute_sentinel.is_empty() {
+        let _ = OsSys.unlink(std.bytes.of_str(s.dictation.mute_sentinel))
+    }
+    if !s.dictation.was_muted { return }
+    s.dictation.was_muted = false
+    if s.dictation.mute_pid > 1 {
+        let code = Vec.filled<i32>(1, 0)
+        if OsSys.child_try_wait(s.dictation.mute_pid, mut code.slice_mut(0, 1)) == 0 {
+            s.dictation.reaping.push(s.dictation.mute_pid)
+        }
+        s.dictation.mute_pid = 0
+    }
+    if dictation_spawn([s.dictation.wpctl_bin.clone(), "set-mute", DICTATION_SOURCE, "1"], "", "", false) is .Some((pid, _)) {
+        s.dictation.mute_pid = pid
+    }
+    s.model.hw.mic_muted = true
+    shell_dirty(mut s, .Control)
+    shell_dirty(mut s, .Settings)
+}
+
+priv fn dictation_drain_pipe(mut rt: DictationRuntime) needs { OsSys } {
+    if rt.pipe_fd < 0 { return }
+    let chunk = Vec.filled<u8>(4096, 0)
+    loop {
+        let n = OsSys.fd_read(rt.pipe_fd, mut chunk.slice_mut(0, 4096))
+        if n > 0 {
+            let take = n.to_u64()
+            let room = if rt.stdout_buf.len() < DICTATION_STDOUT_MAX { DICTATION_STDOUT_MAX - rt.stdout_buf.len() } else { 0u64 }
+            let keep = std.num.min(take, room)
+            for i in 0..keep { rt.stdout_buf.push(chunk[i]) }
+            continue
+        }
+        if n == 0 {
+            dictation_close_pipe(mut rt)
+            break
+        }
+        if n == -std.os.EAGAIN || n == -std.os.EINTR { break }
+        dictation_close_pipe(mut rt)
+        break
+    }
+}
+
+priv fn dictation_close_preview_pipe(mut rt: DictationRuntime) needs { OsSys } {
+    if rt.preview_fd >= 0 {
+        OsSys.fd_close(rt.preview_fd)
+        rt.preview_fd = -1
+    }
+    rt.preview_eof = true
+}
+
+priv fn dictation_unlink_preview_wav(mut rt: DictationRuntime) needs { OsSys } {
+    if !rt.preview_wav.is_empty() {
+        let _ = OsSys.unlink(std.bytes.of_str(rt.preview_wav))
+        rt.preview_wav = ""
+    }
+}
+
+priv fn dictation_cancel_preview(mut rt: DictationRuntime) needs { OsSys } {
+    dictation_close_preview_pipe(mut rt)
+    if rt.preview_pid > 1 {
+        dictation_queue_kill(mut rt, rt.preview_pid, OS_SIGKILL)
+        rt.preview_pid = 0
+    }
+    dictation_unlink_preview_wav(mut rt)
+    rt.preview_buf.clear()
+    rt.preview_since_ms = 0
+}
+
+priv fn dictation_drain_preview_pipe(mut rt: DictationRuntime) needs { OsSys } {
+    if rt.preview_fd < 0 { return }
+    let chunk = Vec.filled<u8>(4096, 0)
+    loop {
+        let n = OsSys.fd_read(rt.preview_fd, mut chunk.slice_mut(0, 4096))
+        if n > 0 {
+            let take = n.to_u64()
+            let room = if rt.preview_buf.len() < DICTATION_STDOUT_MAX { DICTATION_STDOUT_MAX - rt.preview_buf.len() } else { 0u64 }
+            let keep = std.num.min(take, room)
+            for i in 0..keep { rt.preview_buf.push(chunk[i]) }
+            continue
+        }
+        if n == 0 {
+            dictation_close_preview_pipe(mut rt)
+            break
+        }
+        if n == -std.os.EAGAIN || n == -std.os.EINTR { break }
+        dictation_close_preview_pipe(mut rt)
+        break
+    }
+}
+
+priv fn dictation_tick_preview(mut s: Shell, now: u64) needs { OsSys } {
+    // 1. Poll any in-flight live preview worker.
+    if s.dictation.preview_pid > 1 {
+        dictation_drain_preview_pipe(mut s.dictation)
+        let code = Vec.filled<i32>(1, 0)
+        let done = OsSys.child_try_wait(s.dictation.preview_pid, mut code.slice_mut(0, 1))
+        if done != 0 {
+            dictation_drain_preview_pipe(mut s.dictation)
+            dictation_close_preview_pipe(mut s.dictation)
+            s.dictation.preview_pid = 0
+            dictation_unlink_preview_wav(mut s.dictation)
+            let out = std.text.from_utf8_lossy(s.dictation.preview_buf.view_of())
+            s.dictation.preview_buf.clear()
+            s.dictation.last_preview_ms = now
+            if (done < 0 || code[0] == 0) && dictation_parse_transcript(out) is .Some(text) {
+                if text != s.model.dictation.preview_text {
+                    s.model.dictation.preview_text = move text
+                    s.model.dictation.word_pop_ms = now
+                    shell_dirty(mut s, .Osk)
+                }
+            }
+            return
+        }
+        if now >= s.dictation.preview_since_ms + DICTATION_PREVIEW_TIMEOUT_MS {
+            dictation_cancel_preview(mut s.dictation)
+            s.dictation.last_preview_ms = now
+        }
+        return
+    }
+    // 2. Launch a fresh rolling live preview when speech was heard & audio grew.
+    let elapsed = if now >= s.dictation.started_ms { now - s.dictation.started_ms } else { 0u64 }
+    if elapsed < DICTATION_PREVIEW_WARMUP_MS || !s.dictation.speech_seen { return }
+    if s.dictation.last_preview_ms != 0 && now < s.dictation.last_preview_ms + DICTATION_PREVIEW_INTERVAL_MS {
+        return
+    }
+    let st = Vec.filled<std.ffi.CI64>(2, std.ffi.CI64.from_i64(0))
+    if OsSys.stat_mtime_size(std.bytes.of_str(s.dictation.wav_path), mut st.slice_mut(0, 2)) != 0 { return }
+    let sz = st[1].to_i64()
+    if sz <= 44 || sz < s.dictation.last_preview_size + DICTATION_PREVIEW_MIN_GROWTH { return }
+
+    let pwav = "${s.dictation.wav_path}.preview.wav"
+    if OsSys.snapshot_wav(std.bytes.of_str(s.dictation.wav_path), std.bytes.of_str(pwav)) <= 44 { return }
+    s.dictation.preview_buf.clear()
+    let args: Vec<str> = [
+        s.dictation.bin_path.clone(),
+        "--transcribe-wav",
+        pwav.clone(),
+        "--beam",
+        "1",
+        "--cpu",
+    ]
+    if dictation_spawn(args, "BLOOD_HEX_MODEL", s.dictation.model_path, true) is .Some((pid, fd)) {
+        s.dictation.preview_pid = pid
+        s.dictation.preview_fd = fd
+        s.dictation.preview_eof = false
+        s.dictation.preview_wav = move pwav
+        s.dictation.preview_since_ms = now
+        s.dictation.last_preview_ms = now
+        s.dictation.last_preview_size = sz
+        s.dictation.speech_seen = false
+    } else {
+        let _ = OsSys.unlink(std.bytes.of_str(pwav))
+        s.dictation.last_preview_ms = now
+    }
+}
+
+priv fn dictation_fail(mut s: Shell, msg: str, now: u64) needs { OsSys } {
+    dictation_cancel_preview(mut s.dictation)
+    dictation_close_pipe(mut s.dictation)
+    if s.dictation.child_pid > 1 {
+        dictation_queue_kill(mut s.dictation, s.dictation.child_pid, OS_SIGKILL)
+        s.dictation.child_pid = 0
+    }
+    dictation_unlink_wav(mut s.dictation)
+    dictation_restore_mute(mut s)
+    s.dictation.step = .None
+    s.dictation.live_mic = false
+    s.dictation.live_line_buf.clear()
+    s.dictation.live_transcript = ""
+    s.dictation.stdout_buf.clear()
+    s.dictation.started_ms = 0
+    s.dictation.step_since_ms = now
+    dictation_set_phase(mut s.model.osk, mut s.model.dictation, .Error, msg, now)
+    osk_relayout(mut s)
+}
+
+priv fn dictation_begin_recording(mut s: Shell, now: u64) needs { OsSys } {
+    let use_live = s.dictation.want_live_mic
+    s.dictation.live_mic = use_live
+    s.dictation.live_line_buf.clear()
+    s.dictation.live_transcript = ""
+    s.dictation.slow_env = 0.0
+    s.dictation.open_start_ms = now
+    s.model.dictation.capsule_open = 0.0
+    s.model.dictation.syllable_pulse = 0.0
+    s.model.dictation.comet_phase = 0.0
+    s.model.dictation.word_pop_ms = 0
+    if use_live {
+        let args: Vec<str> = [
+            s.dictation.bin_path.clone(),
+            "--live-mic",
+            "--lang",
+            "en",
+        ]
+        let .Some((pid, fd)) = dictation_spawn(args, "BLOOD_HEX_MODEL", s.dictation.model_path, true) else {
+            return dictation_fail(mut s, "Mic capture unavailable", now)
+        }
+        s.dictation.child_pid = pid
+        s.dictation.pipe_fd = fd
+        s.dictation.pipe_eof = false
+    } else {
+        let args: Vec<str> = [
+            s.dictation.rec_bin.clone(),
+            "--rate=16000",
+            "--channels=1",
+            "--format=s16",
+            s.dictation.wav_path.clone(),
+        ]
+        let .Some((pid, _)) = dictation_spawn(args, "", "", false) else {
+            return dictation_fail(mut s, "Mic capture unavailable", now)
+        }
+        s.dictation.child_pid = pid
+        s.dictation.pipe_fd = -1
+        s.dictation.pipe_eof = true
+    }
+    s.dictation.step = .Recording
+    s.dictation.started_ms = now
+    s.dictation.step_since_ms = now
+    s.dictation.last_sample_ms = now
+    s.dictation.last_anim_ms = now
+    s.dictation.targets = Vec.filled<f32>(DICTATION_BAR_COUNT, 0.12)
+    s.dictation.scope_head = Vec.filled<f32>(DICTATION_SCOPE_DOTS, 0.0)
+    s.dictation.scope_tail = Vec.filled<f32>(DICTATION_SCOPE_DOTS, 0.0)
+    s.dictation.scope_amp = 0.0
+    s.dictation.scope_phase = 0.0
+    s.dictation.last_preview_ms = 0
+    s.dictation.last_preview_size = 0
+    s.dictation.speech_seen = false
+    s.model.dictation.elapsed_ms = 0
+    shell_dirty(mut s, .Osk)
+}
+
+priv fn dictation_begin_probe_mute(mut s: Shell, now: u64) needs { OsSys } {
+    s.dictation.stdout_buf.clear()
+    if dictation_spawn([s.dictation.wpctl_bin.clone(), "get-volume", DICTATION_SOURCE], "", "", true) is .Some((pid, fd)) {
+        s.dictation.child_pid = pid
+        s.dictation.pipe_fd = fd
+        s.dictation.pipe_eof = false
+        s.dictation.step = .ProbeMute
+        s.dictation.step_since_ms = now
+        return
+    }
+    // wpctl missing: proceed directly to audio capture without mute management.
+    s.dictation.was_muted = false
+    dictation_begin_recording(mut s, now)
+}
+
+pub fn dictation_start(mut s: Shell, now: u64) needs { std.sys.Env, OsSys } {
+    if s.model.osk.dictation is .Listening | .Transcribing { return }
+    let .Some(bin) = dictation_resolve_bin() else {
+        return dictation_fail(mut s, "blood-hex not found", now)
+    }
+    let .Some(model) = dictation_resolve_model() else {
+        return dictation_fail(mut s, "Dictation model missing", now)
+    }
+    let rec_env = shell_env("OMARCHY_DICTATION_REC_BIN").trim()
+    let wpctl_env = shell_env("OMARCHY_DICTATION_WPCTL_BIN").trim()
+    s.dictation.want_live_mic = dictation_use_live_mic(bin)
+    s.dictation.mute_sentinel = dictation_mute_sentinel_path()
+    s.dictation.bin_path = move bin
+    s.dictation.model_path = move model
+    s.dictation.rec_bin = if !rec_env.is_empty() { move rec_env }
+        else if OsSys.is_executable(std.bytes.of_str("/usr/bin/pw-record")) == 1 { "/usr/bin/pw-record" }
+        else if OsSys.is_executable(std.bytes.of_str("/usr/sbin/pw-record")) == 1 { "/usr/sbin/pw-record" }
+        else { "pw-record" }
+    s.dictation.wpctl_bin = if !wpctl_env.is_empty() { move wpctl_env }
+        else if OsSys.is_executable(std.bytes.of_str("/usr/bin/wpctl")) == 1 { "/usr/bin/wpctl" }
+        else if OsSys.is_executable(std.bytes.of_str("/usr/sbin/wpctl")) == 1 { "/usr/sbin/wpctl" }
+        else { "wpctl" }
+    s.dictation.seq += 1
+    let pid = OsSys.pid()
+    let wav = "/tmp/omarchy-dictation-$pid-${s.dictation.seq}.wav"
+    let _ = OsSys.unlink(std.bytes.of_str(wav))
+    s.dictation.wav_path = move wav
+    s.dictation.was_muted = false
+    s.dictation.stdout_buf.clear()
+    s.dictation.started_ms = 0
+    s.dictation.last_sample_ms = now
+    s.dictation.last_anim_ms = now
+    s.dictation.targets = Vec.filled<f32>(DICTATION_BAR_COUNT, 0.12)
+    dictation_set_phase(mut s.model.osk, mut s.model.dictation, .Listening, "", now)
+    osk_relayout(mut s)
+    dictation_reap(mut s)
+    if s.dictation.mute_pid > 1 {
+        s.dictation.step = .WaitMuteRestore
+        s.dictation.step_since_ms = now
+        return
+    }
+    dictation_begin_probe_mute(mut s, now)
+}
+
+pub fn dictation_finish_listening(mut s: Shell, now: u64) needs { OsSys } {
+    if s.model.osk.dictation != .Listening { return }
+    if s.dictation.step != .Recording || s.dictation.child_pid <= 1 {
+        // User stopped before recording even started; cleanly cancel.
+        return dictation_cancel(mut s)
+    }
+    dictation_cancel_preview(mut s.dictation)
+    let _ = OsSys.child_signal(s.dictation.child_pid, OS_SIGINT)
+    if s.dictation.live_mic {
+        // Keep pipe_fd open so --live-mic flushes its final transcript: line cleanly!
+        s.dictation.step = .RunningHex
+    } else {
+        s.dictation.step = .StoppingRecorder
+    }
+    s.dictation.step_since_ms = now
+    s.dictation.last_anim_ms = now
+    dictation_set_phase(mut s.model.osk, mut s.model.dictation, .Transcribing, "Transcribing…", now)
+    osk_relayout(mut s)
+}
+
+pub fn dictation_cancel(mut s: Shell) needs { OsSys } {
+    let had_ui = s.model.osk.dictation != .Idle || s.model.dictation.phase != .Idle
+    let had_proc = s.dictation.step != .None || s.dictation.child_pid > 1 || s.dictation.pipe_fd >= 0
+        || !s.dictation.wav_path.is_empty() || s.dictation.was_muted
+    if !had_ui && !had_proc && s.dictation.preview_pid <= 1 { return }
+    dictation_cancel_preview(mut s.dictation)
+    dictation_close_pipe(mut s.dictation)
+    if s.dictation.child_pid > 1 {
+        dictation_queue_kill(mut s.dictation, s.dictation.child_pid, OS_SIGKILL)
+        s.dictation.child_pid = 0
+    }
+    dictation_unlink_wav(mut s.dictation)
+    dictation_restore_mute(mut s)
+    s.dictation.step = .None
+    s.dictation.live_mic = false
+    s.dictation.live_line_buf.clear()
+    s.dictation.live_transcript = ""
+    s.dictation.stdout_buf.clear()
+    s.dictation.started_ms = 0
+    s.dictation.step_since_ms = 0
+    dictation_set_phase(mut s.model.osk, mut s.model.dictation, .Idle, "", 0)
+    if had_ui && s.model.osk.visible { osk_relayout(mut s) }
+}
+
+pub fn dictation_shutdown(mut s: Shell) needs { OsSys } {
+    dictation_cancel(mut s)
+    for pid in s.dictation.reaping {
+        if pid > 1 { OsSys.kill_wait(pid) }
+    }
+    s.dictation.reaping.clear()
+    if s.dictation.mute_pid > 1 {
+        let code = Vec.filled<i32>(1, 0)
+        let empty_fds: Vec<OsPollFd> = []
+        for _ in 0..25 {
+            if OsSys.child_try_wait(s.dictation.mute_pid, mut code.slice_mut(0, 1)) != 0 {
+                s.dictation.mute_pid = 0
+                break
+            }
+            let _ = OsSys.poll(mut empty_fds.slice_mut(0, 0), 0, 10)
+        }
+    }
+}
+
+priv fn dictation_begin_hex(mut s: Shell, now: u64) needs { OsSys } {
+    dictation_restore_mute(mut s)
+    let st = Vec.filled<std.ffi.CI64>(2, std.ffi.CI64.from_i64(0))
+    let wav_bytes = std.bytes.of_str(s.dictation.wav_path)
+    if OsSys.stat_mtime_size(wav_bytes, mut st.slice_mut(0, 2)) != 0 || st[1].to_i64() <= 44 {
+        return dictation_fail(mut s, "No audio captured", now)
+    }
+    s.dictation.stdout_buf.clear()
+    let args: Vec<str> = [
+        s.dictation.bin_path.clone(),
+        "--transcribe-wav",
+        s.dictation.wav_path.clone(),
+        "--cpu",
+    ]
+    let .Some((pid, fd)) = dictation_spawn(args, "BLOOD_HEX_MODEL", s.dictation.model_path, true) else {
+        return dictation_fail(mut s, "Transcription failed", now)
+    }
+    s.dictation.child_pid = pid
+    s.dictation.pipe_fd = fd
+    s.dictation.pipe_eof = false
+    s.dictation.step = .RunningHex
+    s.dictation.step_since_ms = now
+    s.dictation.last_anim_ms = now
+}
+
+pub fn dictation_deadline(s: Shell, now: u64, mut deadline: u64) {
+    let phase = s.model.osk.dictation
+    if phase == .Idle { return }
+    if phase == .Error {
+        if s.model.dictation.error_until != 0 {
+            deadline = std.num.min(deadline, s.model.dictation.error_until)
+        }
+        return
+    }
+    if phase == .Listening {
+        if s.dictation.step == .Recording {
+            let next_anim = s.dictation.last_anim_ms + DICTATION_ANIM_MS
+            let next_sample = s.dictation.last_sample_ms + DICTATION_SAMPLE_MS
+            let cap = s.dictation.started_ms + DICTATION_MAX_MS
+            deadline = std.num.min(deadline, std.num.min(next_anim, std.num.min(next_sample, cap)))
+        } else {
+            deadline = std.num.min(deadline, now + DICTATION_ANIM_MS)
+        }
+        return
+    }
+    if phase == .Transcribing {
+        let next_anim = s.dictation.last_anim_ms + DICTATION_TRANSCRIBE_ANIM_MS
+        let limit = if s.dictation.step == .StoppingRecorder {
+            s.dictation.step_since_ms + DICTATION_STOP_GRACE_MS
+        } else {
+            s.dictation.step_since_ms + DICTATION_TRANSCRIBE_TIMEOUT_MS
+        }
+        deadline = std.num.min(deadline, std.num.min(next_anim, limit))
+    }
+}
+
+pub fn dictation_tick(mut s: Shell, mut worker: HwWorker, now: u64)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, OsSys, WlSys, GlSys } {
+    dictation_reap(mut s)
+    let phase = s.model.osk.dictation
+    if phase == .Idle { return }
+    if phase == .Error {
+        if s.model.dictation.error_until != 0 && now >= s.model.dictation.error_until {
+            dictation_set_phase(mut s.model.osk, mut s.model.dictation, .Idle, "", now)
+            if s.model.osk.visible { osk_relayout(mut s) }
+        }
+        return
+    }
+    let exit_code = Vec.filled<i32>(1, 0)
+    match s.dictation.step {
+        .WaitMuteRestore => {
+            if s.dictation.mute_pid <= 1 || now >= s.dictation.step_since_ms + DICTATION_PREP_TIMEOUT_MS {
+                if s.dictation.mute_pid > 1 {
+                    dictation_queue_kill(mut s.dictation, s.dictation.mute_pid, OS_SIGKILL)
+                    s.dictation.mute_pid = 0
+                }
+                dictation_begin_probe_mute(mut s, now)
+            }
+        },
+        .ProbeMute => {
+            dictation_drain_pipe(mut s.dictation)
+            let done = if s.dictation.child_pid > 1 {
+                OsSys.child_try_wait(s.dictation.child_pid, mut exit_code.slice_mut(0, 1))
+            } else { 1 }
+            if done != 0 && s.dictation.pipe_eof {
+                dictation_close_pipe(mut s.dictation)
+                s.dictation.child_pid = 0
+                let out = std.text.from_utf8_lossy(s.dictation.stdout_buf.view_of())
+                s.dictation.stdout_buf.clear()
+                if parse_wpctl_volume(out) is .Some((_, muted)) && muted {
+                    s.dictation.was_muted = true
+                    if !s.dictation.mute_sentinel.is_empty() {
+                        let _ = atomic_write_file(s.dictation.mute_sentinel, std.bytes.of_str("1\n"))
+                    }
+                    if dictation_spawn([s.dictation.wpctl_bin.clone(), "set-mute", DICTATION_SOURCE, "0"], "", "", false) is .Some((pid, _)) {
+                        s.dictation.child_pid = pid
+                        s.dictation.step = .Unmuting
+                        s.dictation.step_since_ms = now
+                        s.model.hw.mic_muted = false
+                        shell_dirty(mut s, .Control)
+                        shell_dirty(mut s, .Settings)
+                    } else {
+                        if !s.dictation.mute_sentinel.is_empty() {
+                            let _ = OsSys.unlink(std.bytes.of_str(s.dictation.mute_sentinel))
+                        }
+                        s.dictation.was_muted = false
+                        dictation_begin_recording(mut s, now)
+                    }
+                } else {
+                    s.dictation.was_muted = false
+                    dictation_begin_recording(mut s, now)
+                }
+            } else if now >= s.dictation.step_since_ms + DICTATION_PREP_TIMEOUT_MS {
+                dictation_close_pipe(mut s.dictation)
+                if s.dictation.child_pid > 1 {
+                    dictation_queue_kill(mut s.dictation, s.dictation.child_pid, OS_SIGKILL)
+                    s.dictation.child_pid = 0
+                }
+                s.dictation.stdout_buf.clear()
+                s.dictation.was_muted = false
+                dictation_begin_recording(mut s, now)
+            }
+        },
+        .Unmuting => {
+            let done = if s.dictation.child_pid > 1 {
+                OsSys.child_try_wait(s.dictation.child_pid, mut exit_code.slice_mut(0, 1))
+            } else { 1 }
+            if done != 0 || now >= s.dictation.step_since_ms + DICTATION_PREP_TIMEOUT_MS {
+                if done == 0 && s.dictation.child_pid > 1 {
+                    dictation_queue_kill(mut s.dictation, s.dictation.child_pid, OS_SIGKILL)
+                }
+                s.dictation.child_pid = 0
+                dictation_begin_recording(mut s, now)
+            }
+        },
+        .Recording => {
+            if s.dictation.live_mic {
+                dictation_drain_live_mic(mut s, now, false)
+            }
+            if s.dictation.child_pid > 1 {
+                let done = OsSys.child_try_wait(s.dictation.child_pid, mut exit_code.slice_mut(0, 1))
+                if done != 0 {
+                    s.dictation.child_pid = 0
+                    if s.dictation.live_mic {
+                        dictation_drain_live_mic(mut s, now, true)
+                        dictation_close_pipe(mut s.dictation)
+                        dictation_restore_mute(mut s)
+                        let final_text = if !s.dictation.live_transcript.is_empty() {
+                            std.mem.take(mut s.dictation.live_transcript)
+                        } else if !s.model.dictation.preview_text.is_empty() {
+                            s.model.dictation.preview_text.clone()
+                        } else { "" }
+                        s.dictation.step = .None
+                        s.dictation.live_mic = false
+                        if !final_text.is_empty() {
+                            dictation_set_phase(mut s.model.osk, mut s.model.dictation, .Idle, "", now)
+                            if s.model.osk.visible { osk_relayout(mut s) }
+                            let _ = osk_commit_text(mut s, mut worker, final_text)
+                            return
+                        }
+                    }
+                    return dictation_fail(mut s, "Mic capture failed", now)
+                }
+            }
+            let elapsed = if now >= s.dictation.started_ms { now - s.dictation.started_ms } else { 0u64 }
+            s.model.dictation.elapsed_ms = elapsed
+            if dictation_cap_reached(s.dictation.started_ms, now) {
+                return dictation_finish_listening(mut s, now)
+            }
+            if !s.dictation.live_mic {
+                if now >= s.dictation.last_sample_ms + DICTATION_SAMPLE_MS {
+                    s.dictation.last_sample_ms = now
+                    let pcm = Vec.filled<u8>(1024, 0)
+                    let n = OsSys.read_wav_tail(std.bytes.of_str(s.dictation.wav_path), mut pcm.slice_mut(0, 1024))
+                    let rms_lin = if n >= 2 { dictation_pcm16_rms_linear(pcm.view_of()[0..n.to_u64()]) } else { 0.0 }
+                    dictation_feed_rms(mut s, rms_lin)
+                }
+                dictation_tick_preview(mut s, now)
+            }
+            if now >= s.dictation.last_anim_ms + DICTATION_ANIM_MS {
+                let dt = now - s.dictation.last_anim_ms
+                s.dictation.last_anim_ms = now
+                s.model.dictation.anim_ms = now
+                let open_elapsed = if now >= s.dictation.open_start_ms { now - s.dictation.open_start_ms } else { 220u64 }
+                let ot = std.num.clamp(open_elapsed.to_f32() / 220.0, 0.0, 1.0)
+                let of = 1.0 - ot
+                s.model.dictation.capsule_open = 1.0 - of * of * of
+                dictation_step_bars(mut s.model.dictation.bars, s.dictation.targets.view_of(), dt, now)
+                let cur_lvl = if !s.dictation.targets.is_empty() { s.dictation.targets[s.dictation.targets.len() - 1] } else { 0.08 }
+                dictation_step_hex_scope(mut s.model.dictation, mut s.dictation.scope_head, mut s.dictation.scope_tail,
+                    mut s.dictation.scope_amp, mut s.dictation.scope_phase, cur_lvl, dt, now)
+                shell_dirty(mut s, .Osk)
+            }
+        },
+        .StoppingRecorder => {
+            let done = if s.dictation.child_pid > 1 {
+                OsSys.child_try_wait(s.dictation.child_pid, mut exit_code.slice_mut(0, 1))
+            } else { 1 }
+            if done != 0 {
+                s.dictation.child_pid = 0
+                dictation_begin_hex(mut s, now)
+                return
+            }
+            if now >= s.dictation.step_since_ms + DICTATION_STOP_GRACE_MS {
+                dictation_queue_kill(mut s.dictation, s.dictation.child_pid, OS_SIGKILL)
+                s.dictation.child_pid = 0
+                dictation_begin_hex(mut s, now)
+                return
+            }
+            if now >= s.dictation.last_anim_ms + DICTATION_TRANSCRIBE_ANIM_MS {
+                s.dictation.last_anim_ms = now
+                s.model.dictation.anim_ms = now
+                shell_dirty(mut s, .Osk)
+            }
+        },
+        .RunningHex => {
+            if s.dictation.live_mic {
+                dictation_drain_live_mic(mut s, now, false)
+                let done = if s.dictation.child_pid > 1 {
+                    OsSys.child_try_wait(s.dictation.child_pid, mut exit_code.slice_mut(0, 1))
+                } else { 1 }
+                if !s.dictation.live_transcript.is_empty() || done != 0 {
+                    dictation_drain_live_mic(mut s, now, true)
+                    dictation_close_pipe(mut s.dictation)
+                    if done == 0 && s.dictation.child_pid > 1 {
+                        s.dictation.reaping.push(s.dictation.child_pid)
+                    }
+                    s.dictation.child_pid = 0
+                    dictation_restore_mute(mut s)
+                    s.dictation.step = .None
+                    s.dictation.live_mic = false
+                    let text = if !s.dictation.live_transcript.is_empty() {
+                        std.mem.take(mut s.dictation.live_transcript)
+                    } else if !s.model.dictation.preview_text.is_empty() {
+                        s.model.dictation.preview_text.clone()
+                    } else {
+                        return dictation_fail(mut s, "No speech detected", now)
+                    }
+                    dictation_set_phase(mut s.model.osk, mut s.model.dictation, .Idle, "", now)
+                    if s.model.osk.visible { osk_relayout(mut s) }
+                    let _ = osk_commit_text(mut s, mut worker, text)
+                    return
+                }
+            } else {
+                dictation_drain_pipe(mut s.dictation)
+                let done = if s.dictation.child_pid > 1 {
+                    OsSys.child_try_wait(s.dictation.child_pid, mut exit_code.slice_mut(0, 1))
+                } else { 1 }
+                if done != 0 {
+                    // Drain any remaining bytes written right before process exit.
+                    dictation_drain_pipe(mut s.dictation)
+                    dictation_close_pipe(mut s.dictation)
+                    s.dictation.child_pid = 0
+                    dictation_unlink_wav(mut s.dictation)
+                    let out = std.text.from_utf8_lossy(s.dictation.stdout_buf.view_of())
+                    s.dictation.stdout_buf.clear()
+                    s.dictation.step = .None
+                    if done > 0 && exit_code[0] != 0 {
+                        return dictation_fail(mut s, "Transcription failed", now)
+                    }
+                    let parsed = dictation_parse_transcript(out)
+                    let text = match parsed {
+                        .Some(t) => move t,
+                        .None => if !s.model.dictation.preview_text.is_empty() {
+                            s.model.dictation.preview_text.clone()
+                        } else {
+                            return dictation_fail(mut s, "No speech detected", now)
+                        },
+                    }
+                    dictation_set_phase(mut s.model.osk, mut s.model.dictation, .Idle, "", now)
+                    if s.model.osk.visible { osk_relayout(mut s) }
+                    let _ = osk_commit_text(mut s, mut worker, text)
+                    return
+                }
+            }
+            if now >= s.dictation.step_since_ms + DICTATION_TRANSCRIBE_TIMEOUT_MS {
+                return dictation_fail(mut s, "Transcription timed out", now)
+            }
+            if now >= s.dictation.last_anim_ms + DICTATION_TRANSCRIBE_ANIM_MS {
+                let dt_s = std.num.clamp((now - s.dictation.last_anim_ms).to_f32() / 1000.0, 0.008, 0.06)
+                s.dictation.last_anim_ms = now
+                s.model.dictation.anim_ms = now
+                s.model.dictation.voice_level *= 1.0 / (1.0 + dt_s * 5.0)
+                s.model.dictation.syllable_pulse *= 1.0 / (1.0 + dt_s * 6.0)
+                s.model.dictation.comet_phase += dt_s * 3.2
+                if s.model.dictation.comet_phase > 6.2831853 { s.model.dictation.comet_phase -= 6.2831853 }
+                shell_dirty(mut s, .Osk)
+            }
+        },
+        .None => (),
+    }
+}

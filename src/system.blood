@@ -4,8 +4,13 @@ namespace omarchy_shell
 pub struct Hardware {
     pub battery: Option<u8>,
     pub status: str,
+    pub voltage_mv: u32 = 0,
+    pub current_ma: i32 = 0,
+    pub cycle_count: Option<u32> = .None,
+    pub battery_health_pct: Option<u8> = .None,
     pub power_mw: u32 = 0,
     pub plugged: bool,
+    pub plugged_draining: bool = false,
     pub brightness: u8,
     pub volume: u8,
     pub muted: bool,
@@ -21,11 +26,18 @@ pub struct Hardware {
     pub text_size: u8 = 12,
     pub audio_sinks: Vec<(str, str, bool)> = [],
     pub audio_sources: Vec<(str, str, bool)> = [],
+    pub audio_receiver: bool = false,
     pub wifi: bool,
     pub ssid: str,
     pub signal: u8,
+    pub ip_addr: str = "",
+    pub gateway: str = "",
+    pub dns_server: str = "",
+    pub wifi_iface: str = "",
+    pub wifi_conn: str = "",
     pub bluetooth: bool,
     pub inhibited: bool,
+    pub ws_json: str = "",
 }
 
 pub fn hardware_default() -> Hardware {
@@ -65,6 +77,8 @@ pub fn hardware_battery_summary(hw: Hardware) -> str {
     if hw.plugged && hw.status != "Charging" {
         summary.push(" · Plugged in")
         if hw.status == "Discharging" && !watts.is_empty() { return "$summary (-$watts)" }
+    } else if !hw.plugged && hw.status == "Charging" {
+        summary.push(" · Discharging")
     } else if !hw.status.is_empty() { summary.push(" · ${hw.status}") }
     if !watts.is_empty() { summary.push(" · $watts") }
     move summary
@@ -96,6 +110,7 @@ priv fn power_milliwatts(uw: u64, ua: u64, uv: u64) -> u32 {
 pub enum HwChange {
     PowerSample,
     Wifi { on: bool },
+    SetDns { provider: u8 },
     Bluetooth { on: bool },
     Brightness { level: u8 },
     Volume { level: u8 },
@@ -104,6 +119,10 @@ pub enum HwChange {
     MicVolume { level: u8 },
     SetSink { id: str },
     SetSource { id: str },
+    AudioReceiver { on: bool },
+    LowPower { cmd: str },
+    LabwcCtl { args: Vec<str> },
+    WorkspacesRefresh,
     RotationLock { on: bool },
     PowerProfile { profile: str },
     AutoBrightness { on: bool },
@@ -112,7 +131,11 @@ pub enum HwChange {
     CopyClipboard { text: str },
     Changed { mask: u32 },
     Inhibit { on: bool },
+    PowerdSync { cmd: str },
     Power { action: str },
+    WindowMode { mode: WindowMode, dir: str },
+    ToggleMaximize { dir: str },
+    ToggleTitlebars { dir: str },
     Refresh,
 }
 
@@ -169,7 +192,23 @@ pub fn read_clock() -> (str, str) needs { OsSys } {
 priv const HW_SETTINGS: u32 = 0x10000
 priv const HW_POWER_SYSFS: u32 = 0x20000
 priv const HW_LOCAL: u32 = 0x40000
-priv const HW_ALL: u32 = DBUS_HW_BLUETOOTH | DBUS_HW_NETWORK | DBUS_HW_POWER | DBUS_HW_POWER_PROFILE | HW_LOCAL
+priv const HW_WORKSPACES: u32 = 0x80000
+priv const HW_ALL: u32 = DBUS_HW_BLUETOOTH | DBUS_HW_NETWORK | DBUS_HW_POWER | DBUS_HW_POWER_PROFILE | HW_LOCAL | HW_WORKSPACES
+priv const LABWC_CTL: str = "/usr/local/bin/omarchy-labwc-ctl"
+
+priv fn hw_labwc_ctl(args: Vec<str>) -> Option<str> needs { std.sys.Fs, OsSys } {
+    let bin = if std.sys.Fs.exists(LABWC_CTL) ?? false { LABWC_CTL } else { "omarchy-labwc-ctl" }
+    let cmd: Vec<str> = [bin.clone()]
+    for a in args { cmd.push(a.clone()) }
+    hw_cli(cmd)
+}
+
+priv fn hw_labwc_status() -> Option<str> needs { std.sys.Fs, OsSys } {
+    let raw = hw_labwc_ctl(["status"]) ?? return .None
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || !trimmed.starts_with("{") { return .None }
+    .Some(move trimmed)
+}
 priv const HW_SINK: str = "@DEFAULT_AUDIO_SINK@"
 priv const HW_OUTPUT_BYTES: u64 = 65536
 
@@ -203,6 +242,35 @@ pub fn hw_has_active_wifi_iface(net_root: str) -> bool needs { std.sys.Fs } {
     false
 }
 
+pub fn parse_nmcli_ip_info(output: str) -> (str, str, str) {
+    let ip = ""
+    let gw = ""
+    let dns = ""
+    for line in output.lines() {
+        let trimmed = line.trim()
+        let pair = std.text.split_once(trimmed, ":") ?? continue
+        let key = pair.before.trim()
+        let val = pair.after.trim()
+        if val.is_empty() || val == "--" { continue }
+        if key.starts_with("IP4.ADDRESS") && ip.is_empty() {
+            let slash = val.find("/") ?? val.len()
+            ip = val[..slash].trim()
+        } else if key.starts_with("IP4.GATEWAY") && gw.is_empty() {
+            gw = move val
+        } else if key.starts_with("IP4.DNS") && dns.is_empty() {
+            dns = move val
+        }
+    }
+    (move ip, move gw, move dns)
+}
+
+pub fn hw_dns_provider_id(dns: str) -> u8 {
+    let d = dns.trim()
+    if d == "1.1.1.1" || d == "1.0.0.1" { 1 }
+    else if d == "8.8.8.8" || d == "8.8.4.4" { 2 }
+    else { 0 }
+}
+
 pub fn hw_apply_wifi_sample(
     mut hw: Hardware, radio_out: Option<str>, dev_status_out: Option<str>, wifi_list_out: Option<str>, net_root: str,
 ) needs { std.sys.Fs } {
@@ -210,12 +278,19 @@ pub fn hw_apply_wifi_sample(
     // A cached scan cannot establish that its device is still connected.
     hw.ssid.clear()
     hw.signal = 0
+    hw.ip_addr.clear()
+    hw.gateway.clear()
+    hw.dns_server.clear()
+    hw.wifi_iface.clear()
+    hw.wifi_conn.clear()
     if !hw.wifi { return }
     let has_sysfs = (try std.sys.Fs.list(net_root)).is_ok()
     if has_sysfs && !hw_has_active_wifi_iface(net_root) { return }
     let .Some(status_lines) = dev_status_out else { return }
     let .Some((dev, conn)) = parse_nmcli_active_wifi_dev(status_lines) else { return }
     if has_sysfs && !hw_wifi_iface_active(net_root, dev) { return }
+    hw.wifi_iface = dev.clone()
+    hw.wifi_conn = conn.clone()
     if wifi_list_out is .Some(lines) && parse_nmcli_network(lines) is .Some((ssid, signal)) {
         hw.ssid = move ssid
         hw.signal = signal
@@ -257,11 +332,18 @@ priv fn hw_set_brightness(level: u8) -> bool needs { std.sys.Fs } {
 }
 
 pub fn hw_sample_power_in(mut hw: Hardware, power_base: str, backlight_base: str) needs { std.sys.Fs } {
+    hw.voltage_mv = 0
+    hw.current_ma = 0
+    hw.cycle_count = .None
+    hw.battery_health_pct = .None
     hw.power_mw = 0
     hw.plugged = false
+    hw.plugged_draining = false
     hw.battery = .None
     hw.status = ""
     let has_online = false
+    let has_external_online = false
+    let bat_current_ua: i64 = 0
     let base = power_base.clone()
     let entries = std.sys.Fs.list(base) ?? []
     for entry in entries {
@@ -270,24 +352,39 @@ pub fn hw_sample_power_in(mut hw: Hardware, power_base: str, backlight_base: str
         match sysfs_read(dir, "type") {
             "Battery" => {
                 let capacity: Option<u8> = try std.num.parse_u8(sysfs_read(dir, "capacity"))
-                hw.battery = if capacity is .Some(v) { .Some(std.num.min(v, 100)) } else { .None }
+                hw.battery = if capacity is .Some(v) { .Some(std.num.min(v, 100)) } else { Option.None }
                 hw.status = sysfs_read(dir, "status")
                 let uw = power_magnitude(sysfs_read(dir,"power_now"))
-                hw.power_mw = if uw > 0 { power_milliwatts(uw,0,0) } else {
-                    power_milliwatts(0,power_magnitude(sysfs_read(dir,"current_now")),
-                        power_magnitude(sysfs_read(dir,"voltage_now")))
+                let raw = sysfs_read(dir,"current_now")
+                let ua = power_magnitude(raw)
+                let uv = power_magnitude(sysfs_read(dir,"voltage_now"))
+                hw.power_mw = power_milliwatts(uw,ua,uv)
+                hw.voltage_mv = std.num.min(4294967295u64,uv/1000).to_u32()
+                let ma = std.num.min(2147483647u64,ua/1000).to_i32()
+                hw.current_ma = if raw.starts_with("-") { -ma } else { ma }
+                let clamped_ua = std.num.min(9000000000000u64, ua).to_i64()
+                bat_current_ua = if raw.starts_with("-") { -clamped_ua } else { clamped_ua }
+                hw.cycle_count = try std.num.parse_u32(sysfs_read(dir,"cycle_count"))
+                hw.battery_health_pct = .None
+                for key in ["charge_full","energy_full"] {
+                    let full = std.num.parse_u32(sysfs_read(dir,key)) ?? continue
+                    let design = std.num.parse_u32(sysfs_read(dir,"${key}_design")) ?? continue
+                    if design == 0 { continue }
+                    hw.battery_health_pct = .Some(std.num.clamp(full.to_u64()*100/design.to_u64(),1,100).to_u8())
+                    break
                 }
             },
             "USB" | "Mains" | "USB_DCP" | "USB_CDP" | "USB_ACA" | "USB_PD" | "USB_PD_DRP" | "USB_C" | "Wireless" | "BrickID" => {
                 let online = sysfs_read(dir, "online")
                 if online == "0" || online == "1" { has_online = true }
-                if online == "1" { hw.plugged = true }
+                if online == "1" { hw.plugged = true; has_external_online = true }
             },
             _ => (),
         }
     }
-    // The gas gauge can still say Charging for seconds after VBUS falls.
     if !has_online && (hw.status == "Charging" || hw.status == "Full") { hw.plugged = true }
+    hw.plugged_draining = has_external_online && hw.status != "Full"
+        && (hw.status == "Discharging" || bat_current_ua < -15000)
     if hw_backlight(backlight_base) is .Some((dir, max)) {
         let raw = std.num.parse_u32(sysfs_read(dir, "brightness")) ?? return
         hw.brightness = hw_percent(100.0 * raw.to_f32() / max.to_f32())
@@ -324,18 +421,27 @@ priv fn hw_sample(mut hw: Hardware, mask: u32, home: str, state: str, config: st
         hw.bt_connected_name = if connected.is_empty() { "" } else { connected[0].1.clone() }
     }
     if (mask & DBUS_HW_NETWORK) != 0 { hw_sample_network(mut hw) }
+    if (mask & HW_WORKSPACES) != 0 {
+        if hw_labwc_status() is .Some(ws_raw) { hw.ws_json = move ws_raw }
+    }
     if (mask & (HW_LOCAL | HW_SETTINGS)) != 0 { hw_settings(mut hw,home,state,config) }
     if (mask & HW_LOCAL) == 0 { return }
     if hw_cli(["wpctl","get-volume",HW_MIC]) is .Some(mic) && parse_wpctl_volume(mic) is .Some((level, muted)) {
         hw.mic_muted = muted
         hw.mic_volume = level
     }
-    if hw_cli(["wpctl","status"]) is .Some(output) { hw_audio_devices(mut hw,output) }
+    if hw_cli(["wpctl","status"]) is .Some(output) {
+        hw_audio_devices(mut hw,output.clone())
+        hw_audio_resolve_raw(mut hw,output)
+    }
     if hw_cli(["wpctl", "get-volume", HW_SINK]) is .Some(line) {
         if parse_wpctl_volume(line) is .Some((level, muted)) {
             hw.volume = level
             hw.muted = muted
         }
+    }
+    if hw_audio_receiver_status() is .Some(on) {
+        hw.audio_receiver = on
     }
 }
 
@@ -344,6 +450,14 @@ priv fn hw_sample_network(mut hw: Hardware) needs { OsSys, std.sys.Fs } {
     let status = hw_cli(["nmcli", "-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "dev", "status"])
     let networks = hw_cli(["nmcli", "-t", "-f", "ACTIVE,SSID,SIGNAL", "dev", "wifi", "list", "--rescan", "no"])
     hw_apply_wifi_sample(mut hw, radio, status, networks, "/sys/class/net")
+    if hw.wifi && !hw.wifi_iface.is_empty() {
+        if hw_cli(["nmcli", "-t", "-f", "IP4.ADDRESS,IP4.GATEWAY,IP4.DNS", "dev", "show", hw.wifi_iface.clone()]) is .Some(info) {
+            let (ip, gw, dns) = parse_nmcli_ip_info(info)
+            hw.ip_addr = move ip
+            hw.gateway = move gw
+            hw.dns_server = move dns
+        }
+    }
 }
 
 priv enum HwJob {
@@ -373,6 +487,7 @@ priv linear struct HwEndpoints {
     priv state_root: str,
     priv config_root: str,
     priv brightness_cmd: str,
+    priv self_test: bool = false,
 }
 
 priv fn hw_release_endpoints(move endpoints: HwEndpoints) {
@@ -382,19 +497,19 @@ priv fn hw_release_endpoints(move endpoints: HwEndpoints) {
 }
 
 pub fn hw_worker_start() -> Option<HwWorker> needs { std.sys.Threads, std.sys.Fs, std.sys.Env, OsSys } {
-    hw_worker_with_sample(move .None, shell_env("HOME"), shell_env("OMARCHY_BRIGHTNESS_CMD"),shell_env("XDG_STATE_HOME"),shell_env("XDG_CONFIG_HOME"))
+    hw_worker_with_sample(move .None, shell_env("HOME"), shell_env("OMARCHY_BRIGHTNESS_CMD"),shell_env("XDG_STATE_HOME"),shell_env("XDG_CONFIG_HOME"),shell_env("OMARCHY_SELF_TEST") == "1")
 }
 
-priv fn hw_worker_with_sample(move fixed: Option<Hardware>, home: str = "", brightness_cmd: str = "",state_root: str = "",config_root: str = "") -> Option<HwWorker> needs { std.sys.Threads, std.sys.Fs, OsSys } {
+priv fn hw_worker_with_sample(move fixed: Option<Hardware>, home: str = "", brightness_cmd: str = "",state_root: str = "",config_root: str = "", self_test: bool = false) -> Option<HwWorker> needs { std.sys.Threads, std.sys.Fs, OsSys } {
     // Capacity zero is growable. The UI never waits for a hardware command.
     let jobs = std.sync.Channel.new<HwJob>(0)
     let _ = jobs.try_send(HwJob.Update { seq: 0, change: HwChange.Refresh })
     let samples = std.sync.Channel.new<HwSample>(0)
     let receiver = jobs.with_receiver { rx => rx.share() }
-    let endpoints = HwEndpoints { jobs: move receiver, samples: samples.sink(), fixed: move fixed, state_root:state_root.clone(),config_root:config_root.clone(), home: home.clone(), brightness_cmd: brightness_cmd.clone() }
+    let endpoints = HwEndpoints { jobs: move receiver, samples: samples.sink(), fixed: move fixed, state_root:state_root.clone(),config_root:config_root.clone(), home: home.clone(), brightness_cmd: brightness_cmd.clone(), self_test }
     let options = std.sys.Thread.Options { name: .Some("hardware") }
     match std.sys.Thread.spawn(move endpoints, options, { move arg =>
-        hw_run(arg.jobs, arg.samples, arg.fixed, arg.home, arg.brightness_cmd,arg.state_root,arg.config_root)
+        hw_run(arg.jobs, arg.samples, arg.fixed, arg.home, arg.brightness_cmd,arg.state_root,arg.config_root,arg.self_test)
         hw_release_endpoints(move arg)
     }) {
         .Ok(thread) => .Some(HwWorker {
@@ -447,11 +562,15 @@ pub fn hw_worker_stop(move w: HwWorker) {
 priv struct HwState {
     priv home: str = "",
     priv state_root: str = "",
+    priv config_root: str = "",
     priv stream: Option<(i32,i32)> = .None,
     priv brightness_cmd: str = "",
     priv hw: Hardware,
     priv seq: u64,
     priv inhibitor: Option<(i32, i32)>,
+    priv want_inhibit: bool = false,
+    priv idle_restore_cmd: str = "idle-config 300 0",
+    priv self_test: bool = false,
 }
 
 priv struct HwBatch {
@@ -461,7 +580,34 @@ priv struct HwBatch {
     priv mask: u32 = 0,
 }
 
+priv fn hw_powerd_send_cmd(cmd: str) -> bool needs { OsSys } {
+    if cmd.is_empty() { return false }
+    OsSys.powerd_send(std.bytes.of_str(cmd)) == 0
+}
+
+priv fn hw_compute_restore_idle_cmd(state: HwState) -> str needs { std.sys.Fs } {
+    let dirs: Vec<str> = []
+    if !state.config_root.is_empty() { dirs.push(state.config_root.clone()) }
+    if !state.home.is_empty() { dirs.push("${state.home}/.config") }
+    let lp = lowpower_default()
+    for dir in dirs {
+        let raw = std.sys.Fs.read_text("$dir/omarchy/lowpower.json") ?? continue
+        lp = parse_lowpower_json(raw)
+        break
+    }
+    if lp.enabled && lp.aggressive_sleep { return "idle-config 90 90" }
+    for name in ["omarchy", "omarchy-ipad"] {
+        for dir in dirs {
+            let raw = std.sys.Fs.read_text("$dir/$name/shell.json") ?? continue
+            let cfg = parse_shell_config_json(raw)
+            return powerd_idle_command(false, cfg.lock, cfg.blank, lp)
+        }
+    }
+    if !state.idle_restore_cmd.is_empty() { state.idle_restore_cmd.clone() } else { "idle-config 300 0" }
+}
+
 priv fn hw_inhibit(mut state: HwState, on: bool) needs { OsSys } {
+    state.want_inhibit = on
     if on && state.inhibitor.is_none() {
         let pair = Vec.filled<i32>(2, -1)
         if OsSys.inhibit_start(mut pair.slice_mut(0, 2)) == 0 {
@@ -504,18 +650,44 @@ priv fn hw_process(mut state: HwState, mut batch: HwBatch, job: HwJob, live: boo
                     let _ = hw_cli(["nmcli", "radio", "wifi", hw_switch(on)])
                     batch.refresh = true
                 },
-                .Bluetooth { on } => {
-                    if hw_cli(["bluetoothctl", "power", hw_switch(on)]).is_none() {
-                        let op = if on { "unblock" } else { "block" }
-                        let _ = hw_cli(["rfkill", move op, "bluetooth"])
+                .SetDns { provider } => {
+                    if !state.self_test {
+                        let conn = if !state.hw.wifi_conn.is_empty() { state.hw.wifi_conn.clone() } else { state.hw.ssid.clone() }
+                        if !conn.is_empty() {
+                            if provider == 1 {
+                                let _ = hw_cli(["nmcli", "con", "mod", conn.clone(), "ipv4.ignore-auto-dns", "yes", "ipv4.dns", "1.1.1.1 1.0.0.1"])
+                            } else if provider == 2 {
+                                let _ = hw_cli(["nmcli", "con", "mod", conn.clone(), "ipv4.ignore-auto-dns", "yes", "ipv4.dns", "8.8.8.8 8.8.4.4"])
+                            } else {
+                                let _ = hw_cli(["nmcli", "con", "mod", conn.clone(), "ipv4.ignore-auto-dns", "no", "ipv4.dns", ""])
+                            }
+                            let _ = hw_cli(["nmcli", "con", "up", conn])
+                        }
+                        batch.mask = batch.mask | DBUS_HW_NETWORK
                     }
+                },
+                .Bluetooth { on } => {
+                    let _ = hw_bt_power(on)
                     batch.refresh = true
                 },
-                .Inhibit { on } => hw_inhibit(mut state, on),
+                .Inhibit { on } => {
+                    hw_inhibit(mut state, on)
+                    let cmd = if on { "active 0 0" } else { hw_compute_restore_idle_cmd(state) }
+                    let _ = hw_powerd_send_cmd(cmd)
+                },
+                .PowerdSync { cmd } => {
+                    if !cmd.starts_with("active ") && !cmd.starts_with("idle-config 0 ") {
+                        state.idle_restore_cmd = cmd.clone()
+                    }
+                    let _ = hw_powerd_send_cmd(cmd)
+                },
                 .Power { action } => {
                     if action == "logout" { let _ = hw_cli(["omarchy-system","logout"]) }
                     else { let _ = hw_cli(["systemctl",action.clone()]) }
                 },
+                .WindowMode { mode, dir } => { let _ = window_mode_set_in(mode, dir, true) },
+                .ToggleMaximize { dir } => { let _ = window_mode_toggle_maximize(dir, true) },
+                .ToggleTitlebars { dir } => { let _ = window_mode_toggle_titlebars(dir, true) },
                 .Refresh => batch.refresh = true,
                 .PowerSample => batch.mask = batch.mask | HW_POWER_SYSFS,
                 .Changed(mask) => batch.mask = batch.mask | mask,
@@ -528,6 +700,30 @@ priv fn hw_process(mut state: HwState, mut batch: HwBatch, job: HwJob, live: boo
                 .SetSink(id) | .SetSource(id) => {
                     let _ = hw_cli(["wpctl","set-default",id.clone()])
                     batch.mask = batch.mask | HW_LOCAL
+                },
+                .AudioReceiver(on) => {
+                    state.hw.audio_receiver = on
+                    if !state.self_test && (std.sys.Fs.exists(AUDIO_RECEIVER_CTL) ?? false) {
+                        let _ = hw_cli([AUDIO_RECEIVER_CTL, if on { "enable" } else { "disable" }])
+                        if hw_audio_receiver_status() is .Some(actual) { state.hw.audio_receiver = actual }
+                    }
+                },
+                .LowPower(cmd) => {
+                    if !state.self_test && (std.sys.Fs.exists(LOWPOWER_CTL) ?? false) {
+                        let _ = hw_cli([LOWPOWER_CTL, cmd.clone()])
+                        batch.mask = batch.mask | HW_LOCAL | HW_POWER_SYSFS
+                    }
+                },
+                .LabwcCtl(args) => {
+                    if !state.self_test {
+                        let _ = hw_labwc_ctl(args)
+                        if hw_labwc_status() is .Some(ws_raw) { state.hw.ws_json = move ws_raw }
+                    }
+                },
+                .WorkspacesRefresh => {
+                    if !state.self_test {
+                        if hw_labwc_status() is .Some(ws_raw) { state.hw.ws_json = move ws_raw }
+                    }
                 },
                 .RotationLock(on) => {
                     if hw_cli(["omarchy-rotation-lock",hw_switch(on)]).is_some() { state.hw.rotation_locked = on }
@@ -570,8 +766,8 @@ priv fn hw_apply_batch(mut state: HwState, batch: HwBatch) needs { std.sys.Fs, O
     }
 }
 
-priv fn hw_run(jobs: std.sync.Receiver<HwJob>, samples: std.sync.Sink<HwSample>, fixed: Option<Hardware>, home: str, command: str,state_root: str,config_root: str) needs { std.sys.Fs, OsSys } {
-    let state = HwState { state_root:state_root.clone(), home: home.clone(), brightness_cmd: command.clone(), hw: hardware_default(), seq: 0, inhibitor: .None }
+priv fn hw_run(jobs: std.sync.Receiver<HwJob>, samples: std.sync.Sink<HwSample>, fixed: Option<Hardware>, home: str, command: str,state_root: str,config_root: str, self_test: bool = false) needs { std.sys.Fs, OsSys } {
+    let state = HwState { state_root:state_root.clone(), config_root:config_root.clone(), home: home.clone(), brightness_cmd: command.clone(), hw: hardware_default(), seq: 0, inhibitor: .None, self_test }
     let live = fixed.is_none()
     if fixed is .Some(hw) { state.hw = hw.clone() }
     let last: Option<HwSample> = .None
@@ -593,6 +789,9 @@ priv fn hw_run(jobs: std.sync.Receiver<HwJob>, samples: std.sync.Sink<HwSample>,
                 OsSys.fd_close(fd)
                 state.inhibitor = .None
             }
+            if state.want_inhibit && state.inhibitor.is_none() {
+                hw_inhibit(mut state, true)
+            }
             OsSys.reap_children()
         }
         state.hw.inhibited = state.inhibitor.is_some()
@@ -610,6 +809,7 @@ priv fn hw_run(jobs: std.sync.Receiver<HwJob>, samples: std.sync.Sink<HwSample>,
 }
 
 pub enum DeviceRequest {
+    ReadNtp { seq: u64 },
     WifiList { rescan: bool },
     WifiConnect { ssid: str, password: Option<str> },
     WifiSaved { ssid: str },
@@ -622,6 +822,7 @@ pub enum DeviceRequest {
 }
 
 pub enum DeviceEvent {
+    Ntp { seq: u64, enabled: bool },
     WifiList { saved: Vec<str>, ok: bool, networks: Vec<WifiNetwork>, error: str },
     WifiResult { ssid: str, ok: bool, error: str },
     BtPower { ok: bool, error: str },
@@ -785,9 +986,10 @@ priv fn device_list_networks(ep: DeviceEndpoints, rescan: bool) -> Option<Device
                 .Err(.Timeout) => (),
             }
         }
-        if attempt > 0 { let _ = device_tool(ep, 10, ["nmcli", "dev", "wifi", "rescan"]) }
-        let result = device_wifi_list(ep, attempt == 0)
-        if !result.0 && attempt > 0 { result = device_wifi_list(ep, true) }
+        let rescanned = false
+        if attempt > 0 { rescanned = device_tool(ep, 15, ["nmcli", "dev", "wifi", "rescan"]).0 }
+        let result = device_wifi_list(ep, attempt == 0 || rescanned)
+        if !result.0 && attempt > 0 && !rescanned { result = device_wifi_list(ep, true) }
         let (ok, text) = move result
         if !ok {
             device_emit(ep, move DeviceEvent.WifiList { saved: [], ok, networks: [], error: move text })
@@ -811,13 +1013,43 @@ priv fn device_disconnect_wifi(ep: DeviceEndpoints, ssid: str) -> (bool, str) ne
     device_tool(ep, 10, ["nmcli", "dev", "disconnect", move device])
 }
 
-priv fn device_bt_power(ep: DeviceEndpoints, on: bool) -> (bool, str) needs { OsSys } {
-    let result = device_tool(ep, 5, ["bluetoothctl", "power", hw_switch(on)])
-    if !result.0 {
-        let block = if on { "unblock" } else { "block" }
-        if device_tool(ep, 2, ["rfkill", move block, "bluetooth"]).0 { return (true, "") }
+priv const BT_POWER_HELPER: str = "/usr/share/omarchy/bin/omarchy-bluetooth-power"
+
+pub fn bt_power_run_with(helper: str, on: bool) -> bool needs { OsSys } {
+    if !helper.is_empty() && OsSys.is_executable(std.bytes.of_str(helper)) == 1 {
+        if hw_cli([helper.clone(), hw_switch(on)]).is_some() { return true }
     }
-    move result
+    if on {
+        let _ = hw_cli(["rfkill", "unblock", "bluetooth"])
+        hw_cli(["bluetoothctl", "power", "on"]).is_some()
+    } else {
+        let off = hw_cli(["bluetoothctl", "power", "off"]).is_some()
+        let blk = hw_cli(["rfkill", "block", "bluetooth"]).is_some()
+        off || blk
+    }
+}
+
+priv fn hw_bt_power(on: bool) -> bool needs { OsSys } {
+    bt_power_run_with(BT_POWER_HELPER, on)
+}
+
+pub fn device_bt_power_with(ep: DeviceEndpoints, helper: str, on: bool) -> (bool, str) needs { OsSys } {
+    if ep.replies.is_none() && !helper.is_empty() && OsSys.is_executable(std.bytes.of_str(helper)) == 1 {
+        let res = device_tool(ep, 8, [helper.clone(), hw_switch(on)])
+        if res.0 { return move res }
+    }
+    if on {
+        let _ = device_tool(ep, 2, ["rfkill", "unblock", "bluetooth"])
+        device_tool(ep, 5, ["bluetoothctl", "power", "on"])
+    } else {
+        let off = device_tool(ep, 5, ["bluetoothctl", "power", "off"])
+        let blk = device_tool(ep, 2, ["rfkill", "block", "bluetooth"])
+        if off.0 || blk.0 { (true, "") } else { move off }
+    }
+}
+
+priv fn device_bt_power(ep: DeviceEndpoints, on: bool) -> (bool, str) needs { OsSys } {
+    device_bt_power_with(ep, BT_POWER_HELPER, on)
 }
 
 priv fn device_connect_bt(ep: DeviceEndpoints, mac: str, paired: bool) -> (bool, str) needs { OsSys } {
@@ -940,6 +1172,10 @@ priv fn device_run(ep: DeviceEndpoints) needs { OsSys } {
                 device_emit(ep, move DeviceEvent.WifiResult { ssid: move ssid, ok, error: move msg })
                 pending = device_list_networks(ep, false)
             },
+            .ReadNtp(seq) => {
+                let (ok,value) = device_tool(ep,2,["timedatectl","show","-p","NTP","--value"])
+                if ok { device_emit(ep,move DeviceEvent.Ntp { seq,enabled:value.trim() == "yes" || value.trim() == "true" }) }
+            },
             .BtRefresh => pending = device_refresh_bt(ep, scan.pid > 0),
             .BtPower { on } => {
                 if !on { device_scan_stop(ep, mut scan) }
@@ -968,28 +1204,422 @@ priv fn device_run(ep: DeviceEndpoints) needs { OsSys } {
 
 priv const HW_MIC: str = "@DEFAULT_AUDIO_SOURCE@"
 
+priv fn audio_is_limiter(name: str) -> bool {
+    let lo = std.text.lower(name.trim())
+    lo.contains("speaker-limiter") || lo.contains("speaker_limiter") || lo.contains("speaker.limiter")
+}
+
+pub const AUDIO_RECEIVER_CTL: str = "/usr/local/bin/omarchy-audio-receiver-ctl"
+pub const LOWPOWER_CTL: str = "/usr/local/bin/omarchy-lowpower-ctl"
+
+@derive(Copy, Eq)
+pub enum AudioSinkKind { Local, Bluetooth, AirPlay, Cast }
+
+pub fn audio_sink_kind(raw: str) -> AudioSinkKind {
+    let lo = std.text.lower(raw.trim())
+    if lo.starts_with("raop_sink") || lo.starts_with("raop.") || lo.contains("raop_sink")
+        || lo.starts_with("airplay") || lo.contains(".airplay") || lo.contains("_airplay") {
+        return .AirPlay
+    }
+    if lo.starts_with("omarchy.cast.") || lo.starts_with("cast_sink") || lo.starts_with("cast.")
+        || lo.starts_with("chromecast") || lo.contains("chromecast") {
+        return .Cast
+    }
+    if lo.starts_with("bluez_output.") || lo.starts_with("bluez_input.") || lo.starts_with("bluez_") {
+        return .Bluetooth
+    }
+    .Local
+}
+
+pub fn audio_split_tag(label: str) -> (str, str) {
+    if (try std.text.strip_suffix(label, " · AirPlay")) is .Ok(base) {
+        return (base.trim(), "AirPlay")
+    }
+    if (try std.text.strip_suffix(label, " · Cast")) is .Ok(base) {
+        return (base.trim(), "Cast")
+    }
+    (label.clone(), "")
+}
+
+pub fn parse_audio_receiver_status(output: str) -> bool {
+    let lo = std.text.lower(output.trim())
+    lo == "enabled" || lo == "active" || lo == "running" || lo == "on" || lo == "1" || lo == "true"
+        || lo.starts_with("enabled") || lo.starts_with("active") || lo.starts_with("running")
+}
+
+priv fn hw_audio_receiver_status() -> Option<bool> needs { OsSys, std.sys.Fs } {
+    if !(std.sys.Fs.exists(AUDIO_RECEIVER_CTL) ?? false) { return .None }
+    let out = hw_cli([AUDIO_RECEIVER_CTL, "status"])?
+    .Some(parse_audio_receiver_status(out))
+}
+
+pub fn audio_is_raw_id(name: str) -> bool {
+    let trimmed = name.trim()
+    if trimmed.is_empty() { return false }
+    let lo = std.text.lower(trimmed)
+    if lo.starts_with("omarchy.") || lo.starts_with("alsa_output.") || lo.starts_with("alsa_input.")
+        || lo.starts_with("bluez_output.") || lo.starts_with("bluez_input.") || lo.starts_with("bluez_")
+        || lo.starts_with("raop_sink") || lo.starts_with("raop.")
+        || lo.starts_with("airplay_") || lo.starts_with("airplay.")
+        || lo.starts_with("cast_sink") || lo.starts_with("cast.")
+        || lo.starts_with("chromecast_") || lo.starts_with("chromecast.")
+        || lo.starts_with("effect_input.") || lo.starts_with("effect_output.")
+        || lo.starts_with("filter-chain-") || audio_is_limiter(lo) {
+        return true
+    }
+    !trimmed.contains(" ") && trimmed.contains(".")
+}
+
+priv fn audio_is_all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return false }
+    }
+    true
+}
+
+priv fn audio_humanize_slug(raw: str) -> str {
+    let cleaned = raw.replace("_", " ").replace("-", " ")
+    let words = std.text.split_whitespace(cleaned)
+    let out = ""
+    for w in words {
+        if w.is_empty() { continue }
+        let has_upper = false
+        for i in 0..w.len() {
+            let b = w.byte(i)
+            if b >= 'A' && b <= 'Z' { has_upper = true; break }
+        }
+        if !out.is_empty() { out.push(" ") }
+        if has_upper {
+            out.push(w)
+        } else {
+            let first = std.text.decode_char(w, 0)
+            out.push(std.text.upper(w[..first.len]))
+            out.push(w[first.len..])
+        }
+    }
+    move out
+}
+
+priv fn audio_strip_wireless_prefix(name: str) -> str {
+    let s = name.trim()
+    let friendly_prefixes: Vec<str> = [
+        "chromecast · ", "chromecast - ", "chromecast: ",
+        "cast · ", "cast - ", "cast: ",
+        "airplay · ", "airplay - ", "airplay: ",
+        "raop to ", "raop · ", "raop - ",
+    ]
+    for _ in 0..3 {
+        let lo = std.text.lower(s)
+        let stripped = false
+        for pref in friendly_prefixes {
+            if lo.starts_with(pref) {
+                s = s[pref.len()..].trim()
+                stripped = true
+                break
+            }
+        }
+        if !stripped { break }
+    }
+    move s
+}
+
+priv fn audio_strip_wireless_suffix(name: str) -> str {
+    let s = audio_strip_wireless_prefix(name)
+    for suf in [" (AirPlay)", " [AirPlay]", " · AirPlay", " (Cast)", " [Cast]", " · Cast", " (Chromecast)", " [Chromecast]"] {
+        if (try std.text.strip_suffix(s, suf)) is .Ok(trimmed) {
+            s = trimmed.trim()
+        }
+    }
+    move s
+}
+
+priv fn audio_extract_wireless_name(raw: str, kind: AudioSinkKind) -> str {
+    let trimmed = raw.trim()
+    let stripped_friendly = audio_strip_wireless_prefix(trimmed)
+    if stripped_friendly != trimmed && !stripped_friendly.is_empty() && !audio_is_raw_id(stripped_friendly) {
+        return audio_strip_wireless_suffix(stripped_friendly)
+    }
+    let lo = std.text.lower(trimmed)
+    let body = trimmed.clone()
+    let prefixes: Vec<str> = if kind == .AirPlay {
+        ["raop_sink.", "raop_sink_", "raop.", "raop_", "airplay_sink.", "airplay_sink_", "airplay.", "airplay_"]
+    } else {
+        ["omarchy.cast.", "cast_sink.", "cast_sink_", "cast.", "cast_", "chromecast_sink.", "chromecast.", "chromecast_"]
+    }
+    for pref in prefixes {
+        if lo.starts_with(pref) {
+            body = trimmed[pref.len()..].trim()
+            break
+        }
+    }
+    if body.is_empty() { return "" }
+    // For RAOP names like Living-Room-HomePod.local.192.168.1.42.7000, keep only the device host segment.
+    let segs = body.split(".")
+    let kept: Vec<str> = []
+    for seg in segs {
+        let part = seg.trim()
+        let plo = std.text.lower(part)
+        if part.is_empty() { continue }
+        if plo == "local" || plo == "lan" || plo == "home" || plo == "sink" || audio_is_all_digits(part) {
+            if !kept.is_empty() { break }
+            continue
+        }
+        kept.push(move part)
+    }
+    if kept.is_empty() { return "" }
+    let human = audio_humanize_slug(std.text.join(kept, " "))
+    let hlo = std.text.lower(human)
+    if hlo == "raop" || hlo == "airplay" || hlo == "cast" || hlo == "chromecast" || hlo == "sink" {
+        return ""
+    }
+    move human
+}
+
+priv fn audio_format_wireless(base: str, kind: AudioSinkKind) -> str {
+    let clean = audio_strip_wireless_suffix(base)
+    if kind == .AirPlay {
+        let name = if clean.is_empty() { "AirPlay Speaker" } else { clean }
+        "$name · AirPlay"
+    } else {
+        let name = if clean.is_empty() { "Cast Speaker" } else { clean }
+        "$name · Cast"
+    }
+}
+
+priv fn wpctl_prop_value(line: str, key: str) -> Option<str> {
+    let trimmed = line.trim()
+    let body = if trimmed.starts_with("*") { trimmed[1..trimmed.len()].trim() } else { trimmed }
+    let pair = std.text.split_once(body, "=") ?? return .None
+    if pair.before.trim() != key { return .None }
+    let val = pair.after.trim()
+    if val.len() >= 2 && val.starts_with("\"") && val.ends_with("\"") {
+        val = val[1..val.len() - 1].trim()
+    }
+    if val.is_empty() { .None } else { .Some(move val) }
+}
+
+pub fn parse_wpctl_inspect_name(output: str) -> Option<str> {
+    let alias = ""
+    let raop_name = ""
+    let nick = ""
+    let dev_desc = ""
+    let node_desc = ""
+    for line in output.lines() {
+        if alias.is_empty() && wpctl_prop_value(line, "device.alias") is .Some(v) && !audio_is_raw_id(v) {
+            alias = move v
+        } else if raop_name.is_empty() && wpctl_prop_value(line, "raop.name") is .Some(v) && !audio_is_raw_id(v) {
+            raop_name = move v
+        } else if nick.is_empty() && wpctl_prop_value(line, "node.nick") is .Some(v) && !audio_is_raw_id(v) {
+            let lo = std.text.lower(v)
+            if lo != "stereo" && lo != "audio" && lo != "mono" { nick = move v }
+        } else if dev_desc.is_empty() && wpctl_prop_value(line, "device.description") is .Some(v) && !audio_is_raw_id(v) {
+            dev_desc = move v
+        } else if node_desc.is_empty() && wpctl_prop_value(line, "node.description") is .Some(v) && !audio_is_raw_id(v) {
+            node_desc = move v
+        }
+    }
+    if !alias.is_empty() { return .Some(move alias) }
+    if !raop_name.is_empty() { return .Some(move raop_name) }
+    if !nick.is_empty() { return .Some(move nick) }
+    if !dev_desc.is_empty() { return .Some(move dev_desc) }
+    if !node_desc.is_empty() { return .Some(move node_desc) }
+    .None
+}
+
+pub fn parse_wpctl_inspect_kind(output: str) -> AudioSinkKind {
+    let fallback: AudioSinkKind = .Local
+    for line in output.lines() {
+        if wpctl_prop_value(line, "omarchy.cast.protocol") is .Some(proto) {
+            let lo = std.text.lower(proto)
+            if lo == "airplay" || lo == "raop" { return .AirPlay }
+            if lo == "chromecast" || lo == "cast" { return .Cast }
+        } else if wpctl_prop_value(line, "sess.media") is .Some(sm) {
+            if std.text.lower(sm) == "raop" { return .AirPlay }
+        } else if wpctl_prop_value(line, "node.name") is .Some(nn) {
+            let k = audio_sink_kind(nn)
+            if k != .Local { fallback = k }
+        } else if wpctl_prop_value(line, "media.name") is .Some(mn) {
+            if std.text.lower(mn).starts_with("raop ") && fallback == .Local { fallback = .AirPlay }
+        }
+    }
+    fallback
+}
+
+pub fn audio_sort_sinks(mut sinks: Vec<(str, str, bool)>) {
+    let active: Vec<(str, str, bool)> = []
+    let local_ipad: Vec<(str, str, bool)> = []
+    let other_local: Vec<(str, str, bool)> = []
+    let wireless: Vec<(str, str, bool)> = []
+    for item in sinks {
+        if item.2 {
+            active.push(item.clone())
+        } else if item.1 == "iPad Speakers" || item.1 == "Headphones" {
+            local_ipad.push(item.clone())
+        } else if audio_split_tag(item.1).1.is_empty() {
+            other_local.push(item.clone())
+        } else {
+            wireless.push(item.clone())
+        }
+    }
+    sinks.clear()
+    for item in move active { sinks.push(move item) }
+    for item in move local_ipad { sinks.push(move item) }
+    for item in move other_local { sinks.push(move item) }
+    for item in move wireless { sinks.push(move item) }
+}
+
+pub fn friendly_audio_name(raw: str, is_output: bool, inspected: Option<str> = .None, bt_alias: str = "") -> str {
+    let trimmed = raw.trim()
+    let lo = std.text.lower(trimmed)
+    if audio_is_limiter(lo) { return "iPad Speakers" }
+    let kind = audio_sink_kind(trimmed)
+    if kind is .AirPlay | .Cast {
+        if inspected is .Some(nice) {
+            let clean = nice.trim()
+            if !clean.is_empty() && !audio_is_raw_id(clean) {
+                return audio_format_wireless(clean, kind)
+            }
+        }
+        let extracted = audio_extract_wireless_name(trimmed, kind)
+        return audio_format_wireless(extracted, kind)
+    }
+    if is_output && (lo.starts_with("alsa_output.") || lo.starts_with("built-in audio"))
+        && (lo.contains("headphone") || lo.contains("headset")) {
+        return "Headphones"
+    }
+    if inspected is .Some(nice) {
+        let clean = nice.trim()
+        if !clean.is_empty() && !audio_is_raw_id(clean) {
+            let nlo = std.text.lower(clean)
+            if is_output && (lo.starts_with("alsa_") || lo.starts_with("built-in audio"))
+                && (nlo.contains("headphone") || nlo.contains("headset")) {
+                return "Headphones"
+            }
+            return move clean
+        }
+    }
+    if lo.starts_with("alsa_output.") {
+        if lo.contains("headphone") || lo.contains("headset") { return "Headphones" }
+        if lo.contains("hdmi") || lo.contains("displayport") { return "External Display" }
+        if lo.contains("usb") { return "USB Audio" }
+        return "iPad Speakers"
+    }
+    if lo.starts_with("alsa_input.") {
+        if lo.contains("usb") { return "USB Microphone" }
+        if lo.contains("headset") { return "Headset Microphone" }
+        return "Built-in Microphone"
+    }
+    if kind == .Bluetooth {
+        if !bt_alias.trim().is_empty() { return bt_alias.trim() }
+        return if is_output { "Bluetooth Audio" } else { "Bluetooth Microphone" }
+    }
+    if audio_is_raw_id(trimmed) {
+        return if is_output { "iPad Speakers" } else { "Built-in Microphone" }
+    }
+    move trimmed
+}
+
+priv fn audio_strip_wpctl_tail(after: str) -> str {
+    let s = after.trim()
+    for marker in [" [vol:", " [Audio/", " [Stream/"] {
+        if (try std.text.split_once(s, marker)) is .Ok(parts) {
+            s = parts.before.trim()
+        }
+    }
+    move s
+}
+
 priv fn hw_audio_devices(mut hw: Hardware, output: str) {
     hw.audio_sinks.clear()
     hw.audio_sources.clear()
     hw.audio_output_name = ""
     let section = ""
+    let has_limiter = false
+    let limiter_id = ""
     for line in output.lines() {
         if line.trim() == "Video" { break }
         if line.contains("Sinks:") { section = "out" }
         else if line.contains("Sources:") { section = "in" }
+        else if line.contains("Filters:") { section = "filter" }
         else if line.contains(":") && !line.contains(". ") { section = "" }
         if section.is_empty() { continue }
+        if section == "filter" && !line.trim().ends_with("[Audio/Sink]") { continue }
         let pair = std.text.split_once(line,". ") ?? continue
         let words = std.text.split_whitespace(pair.before)
         if words.is_empty() { continue }
         let id = std.num.parse_u32(words[words.len()-1]) ?? continue
-        let name = pair.after.split(" [")[0].trim()
+        let raw_name = audio_strip_wpctl_tail(pair.after)
         let selected = pair.before.contains("*")
-        if section == "out" {
+        if section == "out" || section == "filter" {
+            let is_lim = section == "filter" && audio_is_limiter(raw_name)
+            if is_lim {
+                has_limiter = true
+                limiter_id = "$id"
+            }
+            let name = friendly_audio_name(raw_name, true, .None, hw.bt_connected_name)
             if selected { hw.audio_output_name = name.clone() }
             hw.audio_sinks.push(move ("$id",move name,selected))
-        } else { hw.audio_sources.push(move ("$id",move name,selected)) }
+        } else {
+            let name = friendly_audio_name(raw_name, false, .None, hw.bt_connected_name)
+            hw.audio_sources.push(move ("$id",move name,selected))
+        }
     }
+    if has_limiter {
+        // Never let raw ALSA sink override or expose bypass over the protected speaker limiter.
+        hw.audio_sinks.retain { d => d.0 == limiter_id || !d.1.contains("Built-in Audio") }
+    }
+    audio_sort_sinks(mut hw.audio_sinks)
+}
+
+priv fn hw_audio_resolve_raw(mut hw: Hardware, status_output: str) needs { OsSys, std.sys.Fs } {
+    let section = ""
+    for line in status_output.lines() {
+        if line.trim() == "Video" { break }
+        if line.contains("Sinks:") { section = "out" }
+        else if line.contains("Sources:") { section = "in" }
+        else if line.contains("Filters:") { section = "filter" }
+        else if line.contains(":") && !line.contains(". ") { section = "" }
+        if section.is_empty() { continue }
+        if section == "filter" && !line.trim().ends_with("[Audio/Sink]") { continue }
+        let pair = std.text.split_once(line,". ") ?? continue
+        let words = std.text.split_whitespace(pair.before)
+        if words.is_empty() { continue }
+        let id = std.num.parse_u32(words[words.len()-1]) ?? continue
+        let raw_name = audio_strip_wpctl_tail(pair.after)
+        if audio_is_limiter(raw_name) { continue }
+        let is_output = section == "out" || section == "filter"
+        let rlo = std.text.lower(raw_name)
+        let need_inspect = audio_is_raw_id(raw_name)
+            || (is_output && audio_sink_kind(raw_name) == .Local && !rlo.starts_with("built-in audio"))
+        if !need_inspect { continue }
+        let id_str = "$id"
+        let info = hw_cli(["wpctl","inspect",id_str.clone()]) ?? continue
+        let inspected = parse_wpctl_inspect_name(info)
+        let kind = parse_wpctl_inspect_kind(info)
+        let resolved = if is_output && (kind is .AirPlay | .Cast) {
+            let base = if inspected is .Some(nice) && !nice.trim().is_empty() { nice } else { raw_name.clone() }
+            audio_format_wireless(base, kind)
+        } else if audio_is_raw_id(raw_name) && inspected.is_some() {
+            friendly_audio_name(raw_name, is_output, inspected, hw.bt_connected_name)
+        } else {
+            continue
+        }
+        if is_output {
+            for sink in mut hw.audio_sinks {
+                if sink.0 == id_str {
+                    sink.1 = resolved.clone()
+                    if sink.2 { hw.audio_output_name = resolved.clone() }
+                }
+            }
+        } else {
+            for src in mut hw.audio_sources {
+                if src.0 == id_str { src.1 = resolved.clone() }
+            }
+        }
+    }
+    audio_sort_sinks(mut hw.audio_sinks)
 }
 
 priv fn stream_start(args: Vec<str>) -> Option<(i32,i32)> needs { OsSys } {
@@ -1017,6 +1647,51 @@ priv fn hw_brightness(mut state: HwState, value: u8, fallback: str = "brightness
     hw_cli([fallback.clone(),"set","$level%"]).is_some() || hw_set_brightness(level)
 }
 
+pub fn hw_filter_battery_sample(
+    mut last_good: Option<u8>, mut drop_streak: u8, mut drain_streak: u8,
+    prev_plugged_draining: bool, mut hw: Hardware,
+) {
+    if hw.battery is .Some(pct) {
+        if last_good is .Some(prev) {
+            let suspect = (pct == 0 && (prev >= 5 || hw.voltage_mv >= 3450))
+                || (prev > pct && prev - pct > 12)
+            if suspect {
+                drop_streak = drop_streak.saturating_add(1)
+                if drop_streak < 3 {
+                    hw.battery = .Some(prev)
+                } else {
+                    last_good = .Some(pct)
+                    drop_streak = 0
+                }
+            } else {
+                drop_streak = 0
+                last_good = .Some(pct)
+            }
+        } else if pct == 0 && hw.voltage_mv >= 3450 {
+            drop_streak = drop_streak.saturating_add(1)
+            if drop_streak < 3 {
+                hw.battery = .None
+            } else {
+                last_good = .Some(pct)
+                drop_streak = 0
+            }
+        } else {
+            drop_streak = 0
+            last_good = .Some(pct)
+        }
+    }
+    if hw.plugged && hw.plugged_draining {
+        if !prev_plugged_draining {
+            drain_streak = drain_streak.saturating_add(1)
+            if drain_streak < 2 {
+                hw.plugged_draining = false
+            }
+        }
+    } else {
+        drain_streak = 0
+    }
+}
+
 pub struct BatterySmoother {
     pub shown: Option<u8> = .None,
     pub plugged: bool = false,
@@ -1029,8 +1704,9 @@ pub struct BatterySmoother {
 // accelerate the gauge or postpone the next one-point step indefinitely.
 pub fn battery_sample(mut s: BatterySmoother, mut hw: Hardware, now: u64) -> bool {
     let .Some(raw) = hw.battery else { return false }
-    let discharging = !hw.plugged && hw.status == "Discharging"
-    if hw.plugged || raw > 12 { s.alerted = false }
+    let rising = hw.plugged && !hw.plugged_draining
+    let discharging = !rising && hw.status == "Discharging"
+    if rising || raw > 12 { s.alerted = false }
     let warn = !s.alerted && raw <= 10 && discharging
     if warn { s.alerted = true }
     let old = s.shown ?? raw
@@ -1044,7 +1720,7 @@ pub fn battery_sample(mut s: BatterySmoother, mut hw: Hardware, now: u64) -> boo
         else if s.behind.is_none() { s.behind = .Some(now) }
         let fast = now >= (s.behind ?? now) + 120000
         let interval = if fast { 12000u64 } else { 60000u64 }
-        if gap == 0 || (raw > old) != hw.plugged {
+        if gap == 0 || (raw > old) != rising {
             s.changed = now
             s.behind = .None
         } else if now >= s.changed + interval {

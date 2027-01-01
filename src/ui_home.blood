@@ -1,16 +1,22 @@
 namespace omarchy_shell
 
+pub const HOME_HOLD_DRAG_MS: u64 = 380
+pub const HOME_HOLD_MENU_MS: u64 = 580
+pub const HOME_DRAG_SLOP: f32 = 14.0
+pub const DOCK_REMOVE_DY: f32 = -64.0
+pub const DOCK_BOUNCE_DURATION_MS: u64 = 1800
+
 @derive(Copy)
 pub struct HomeLayout {
     pub w: f32, pub h: f32, pub top_inset: f32,
     pub is_phone: bool, pub side_margin: f32, pub cols: u64, pub rows: u64, pub per_page: u64,
     pub cell_w: f32, pub cell_h: f32, pub icon_size: f32, pub app_area_h: f32,
     pub page_top_margin: f32 = 20.0, pub row_spacing: f32 = 18.0,
-    pub dock_h: f32, pub dock_w: f32, pub dock_bottom_margin: f32 = 18.0,
+    pub dock_h: f32, pub dock_w: f32, pub dock_icon_size: f32, pub dock_bottom_margin: f32 = 18.0,
     pub capacity: u64, pub slot_limit: f32,
 }
 
-pub fn home_layout_compute(w: f32, h: f32, bar_h: f32) -> HomeLayout {
+pub fn home_layout_compute_sized(w: f32, h: f32, bar_h: f32, dock_size: DockSize) -> HomeLayout {
     let short = std.f32.min(w, h)
     let phone = short < 600.0
     let wide = w > h
@@ -19,26 +25,148 @@ pub fn home_layout_compute(w: f32, h: f32, bar_h: f32) -> HomeLayout {
     let cell_w = std.f32.max(1.0, std.f32.floor((w - 2.0 * side) / cols.to_f32()))
     let icon_size = std.f32.round(std.f32.min(56.0, cell_w * 0.6))
     let cell_h = icon_size + 34.0
-    let dock_h = icon_size + 24.0
-    let slot_limit = std.f32.round(icon_size * 1.5)
-    let capacity: u64 = if phone { 5 } else { std.num.max(5u64, std.f32.floor((short - 28.0)/slot_limit).to_u64()) }
+    let dock_icon_size = std.f32.round(std.num.clamp(icon_size * dock_size_scale(dock_size), 38.0, 72.0))
+    let dock_pad: f32 = match dock_size { .Compact => 22.0, .Standard => 24.0, .Large => 26.0 }
+    let dock_h = dock_icon_size + dock_pad
+    let slot_limit = std.f32.round(dock_icon_size * 1.5)
+    let capacity: u64 = if phone { 5 } else { std.num.max(5u64, std.f32.floor((short - 28.0) / std.f32.max(1.0, std.f32.round(icon_size * 1.5))).to_u64()) }
     let app_area_h = std.f32.max(cell_h, h - bar_h - dock_h - 18.0 - 26.0)
-    let rows = std.f32.max(1.0, std.f32.floor((app_area_h - 20.0 + 18.0)/(cell_h + 18.0))).to_u64()
-    HomeLayout { w, h, top_inset: bar_h, is_phone: phone, cols, rows, per_page: cols * rows,
-        side_margin: side, cell_w, cell_h, icon_size, app_area_h, dock_h, dock_w: w - 20.0, capacity, slot_limit }
+    let rows = std.f32.max(1.0, std.f32.floor((app_area_h - 20.0 + 18.0) / (cell_h + 18.0))).to_u64()
+    HomeLayout {
+        w, h, top_inset: bar_h, is_phone: phone, cols, rows, per_page: cols * rows,
+        side_margin: side, cell_w, cell_h, icon_size, app_area_h,
+        dock_h, dock_w: w - 20.0, dock_icon_size, capacity, slot_limit,
+    }
+}
+
+pub fn home_layout_compute(w: f32, h: f32, bar_h: f32) -> HomeLayout {
+    home_layout_compute_sized(w, h, bar_h, .Standard)
 }
 
 priv fn dock_slot(l: HomeLayout, count: u64) -> f32 {
     std.f32.min(l.slot_limit, (l.dock_w - 8.0) / std.num.max(1u64, count).to_f32())
 }
 
+priv fn home_app_cmd(app: AppEntry) -> str {
+    let i = 0u64
+    while i < app.argv.len() {
+        let tok: view str = app.argv[i]
+        if tok == "env" || tok == "/usr/bin/env" || tok.contains("=") {
+            i += 1
+            continue
+        }
+        return std.text.lower(std.path.file_name(tok) ?? tok)
+    }
+    ""
+}
+
+priv fn home_app_redundant_for_dock(catalog: Catalog, index: u64) -> bool {
+    if catalog.dock.contains(index) { return true }
+    let app: view AppEntry = catalog.apps[index]
+    let id_l = std.text.lower(app.id)
+    let cmd = home_app_cmd(app)
+    let abs_cmd = !app.argv.is_empty() && app.argv[0].starts_with("/") && cmd != "true" && cmd != "false"
+    let dock_has_fm = false
+    for d in catalog.dock {
+        if d >= catalog.apps.len() { continue }
+        let dapp: view AppEntry = catalog.apps[d]
+        let did = std.text.lower(dapp.id)
+        let dname = std.text.lower(dapp.name)
+        if did == "folio" || did == "opah" || did == "pcmanfm" || did == "strata" || dname == "files" {
+            dock_has_fm = true
+        }
+        if !app.desktop_id.is_empty() && app.desktop_id == dapp.desktop_id { return true }
+        if abs_cmd && app.argv == dapp.argv { return true }
+    }
+    if dock_has_fm && (id_l == "pcmanfm" || id_l == "pcmanfm-desktop-pref" || id_l == "libfm-pref-apps" || id_l == "folio" || id_l == "opah") {
+        return true
+    }
+    false
+}
+
 pub fn home_grid_apps(catalog: Catalog) -> Vec<u64> {
     let grid: Vec<u64> = []
     for i in 0..catalog.apps.len() {
-        if !catalog.dock.contains(i) { grid.push(i) }
+        if !home_app_redundant_for_dock(catalog, i) { grid.push(i) }
     }
     grid.sort_by { a, b => std.text.cmp(std.text.lower(catalog.apps[a].name), std.text.lower(catalog.apps[b].name)) }
     move grid
+}
+
+pub fn home_grid_apps_with_layout(catalog: Catalog, layout: DesktopLayout) -> (Vec<u64>, Vec<u64>) {
+    let base: Vec<u64> = []
+    for i in 0..catalog.apps.len() {
+        if home_app_redundant_for_dock(catalog, i) { continue }
+        let app: view AppEntry = catalog.apps[i]
+        if layout.hidden.contains(app.id) || layout.hidden.contains(app.desktop_id) { continue }
+        base.push(i)
+    }
+    base.sort_by { a, b => std.text.cmp(std.text.lower(catalog.apps[a].name), std.text.lower(catalog.apps[b].name)) }
+    let used = std.Set.new<u64>()
+    let assigned: Vec<Option<u64>> = Vec.filled<Option<u64>>(base.len(), .None)
+    for k in 0..base.len() {
+        let app: view AppEntry = catalog.apps[base[k]]
+        let saved: Option<u64> = match layout.positions.lookup(app.id) {
+            .Some(v) => .Some(v),
+            .None => layout.positions.lookup(app.desktop_id),
+        }
+        if saved is .Some(slot) && !used.contains(slot) {
+            let _ = used.insert(slot)
+            assigned[k] = .Some(slot)
+        }
+    }
+    let next_free = 0u64
+    let slots: Vec<u64> = []
+    for k in 0..base.len() {
+        if assigned[k] is .Some(slot) {
+            slots.push(slot)
+        } else {
+            while used.contains(next_free) { next_free += 1 }
+            let _ = used.insert(next_free)
+            slots.push(next_free)
+            next_free += 1
+        }
+    }
+    (move base, move slots)
+}
+
+pub fn home_grid_slot_at(l: HomeLayout, page: u64, has_today: bool, x: f32, y: f32) -> Option<u64> {
+    let first = home_index(has_today)
+    if page < first { return .None }
+    let app_page = page - first
+    let rel_x = x - l.side_margin
+    let rel_y = y - (l.top_inset + l.page_top_margin)
+    if rel_y < -l.page_top_margin || y > l.top_inset + l.app_area_h { return .None }
+    let col = std.num.clamp(std.f32.floor(rel_x / std.f32.max(1.0, l.cell_w)), 0.0, (l.cols - 1).to_f32()).to_u64()
+    let row_step = std.f32.max(1.0, l.cell_h + l.row_spacing)
+    let row = std.num.clamp(std.f32.floor(std.f32.max(0.0, rel_y) / row_step), 0.0, (l.rows - 1).to_f32()).to_u64()
+    .Some(app_page * l.per_page + row * l.cols + col)
+}
+
+pub fn home_move_grid_icon(
+    mut layout: DesktopLayout, catalog: Catalog, grid: Vec<u64>, slots: Vec<u64>, app_index: u64, target_slot: u64,
+) -> bool {
+    if app_index >= catalog.apps.len() { return false }
+    let has_slots = slots.len() == grid.len()
+    let from_slot: Option<u64> = .None
+    let occupant_id = ""
+    // Snapshot every grid app slot so moving one icon into an empty cell never shifts unrelated icons.
+    for i in 0..grid.len() {
+        let idx = grid[i]
+        let slot = if has_slots { slots[i] } else { i }
+        if idx < catalog.apps.len() {
+            layout.positions.insert(catalog.apps[idx].id.clone(), slot)
+            if idx == app_index { from_slot = .Some(slot) }
+            else if slot == target_slot { occupant_id = catalog.apps[idx].id.clone() }
+        }
+    }
+    let old_slot = from_slot ?? return false
+    if old_slot == target_slot { return false }
+    layout.positions.insert(catalog.apps[app_index].id.clone(), target_slot)
+    if !occupant_id.is_empty() {
+        layout.positions.insert(move occupant_id, old_slot)
+    }
+    true
 }
 
 priv fn home_ease(from: f32, to: f32, now: u64, duration: u64) -> EaseTrack {
@@ -48,27 +176,37 @@ priv fn home_ease(from: f32, to: f32, now: u64, duration: u64) -> EaseTrack {
 pub fn home_index(has_today: bool) -> u64 { if has_today { 1 } else { 0 } }
 
 pub fn home_page_count(has_today: bool, app_pages: u64) -> u64 {
-    home_index(has_today) + std.num.max(1u64,app_pages)
+    home_index(has_today) + std.num.max(1u64, app_pages)
+}
+
+priv fn home_grid_extent(m: Model) -> u64 {
+    let extent = m.grid.len()
+    if m.grid_slots.len() == m.grid.len() {
+        for slot in m.grid_slots {
+            if slot + 1 > extent { extent = slot + 1 }
+        }
+    }
+    extent
 }
 
 priv fn home_pages(m: Model, l: HomeLayout) -> u64 {
-    home_page_count(m.home.has_today, ui_page_count(m.grid.len(),l.per_page))
+    home_page_count(m.home.has_today, ui_page_count(home_grid_extent(m), l.per_page))
 }
 
 priv fn home_app_page(h: HomeState, page: u64) -> u64 {
     // Keep the first app page warm while visiting Today.
     let first = home_index(h.has_today)
-    std.num.max(first,page) - first
+    std.num.max(first, page) - first
 }
 
 priv fn on_today(h: HomeState) -> bool { h.has_today && h.page == 0 }
 priv fn today_visible(h: HomeState) -> bool { h.has_today && (h.page == 0 || h.scroll_x < h.w) }
 
 priv fn today_amount(h: HomeState, w: f32) -> f32 {
-    if h.has_today && w > 0.0 { std.num.clamp(1.0 - h.scroll_x / w,0.0,1.0) } else { 0.0 }
+    if h.has_today && w > 0.0 { std.num.clamp(1.0 - h.scroll_x / w, 0.0, 1.0) } else { 0.0 }
 }
 
-priv fn today_fade(amount: f32) -> f32 { std.num.clamp((amount - 0.33) / 0.34,0.0,1.0) }
+priv fn today_fade(amount: f32) -> f32 { std.num.clamp((amount - 0.33) / 0.34, 0.0, 1.0) }
 
 priv fn home_return(mut h: HomeState) {
     h.page = home_index(h.has_today)
@@ -81,7 +219,7 @@ priv fn home_apply_today(mut m: Model, ids: Vec<str>, unit: str = "") {
     if m.home.has_today != enabled {
         m.home.has_today = enabled
         home_return(mut m.home)
-        home_cancel_input(mut m.home,mut m.today)
+        home_cancel_input(mut m.home, mut m.today)
         m.home.scroll_y = 0.0
     }
     m.today.ids = ids.clone()
@@ -90,7 +228,33 @@ priv fn home_apply_today(mut m: Model, ids: Vec<str>, unit: str = "") {
 }
 
 @derive(Copy, Eq)
-priv enum HomeGesture { Idle, Tap, Page, Pull, Scroll, AgentsScroll, Held, Reorder, Cancelled }
+pub enum HomeGesture { Idle, Tap, Page, Pull, Scroll, AgentsScroll, Held, Reorder, GridDrag, Cancelled }
+
+@derive(Copy, Eq)
+pub enum HomeMenuKind {
+    None,
+    Wallpaper { x: f32, y: f32 },
+    Trash,
+    DockPrefs,
+    Properties { index: u64 },
+}
+
+@derive(Copy, Eq)
+priv enum HoldTarget {
+    None,
+    GridIcon { index: u64 },
+    DockIcon { index: u64 },
+    Trash,
+    DockBg,
+    Wallpaper,
+}
+
+@derive(Copy, Eq)
+pub struct DockDynAnim {
+    pub index: u64,
+    pub track: EaseTrack = EaseTrack {},
+    pub closing: bool = false,
+}
 
 pub struct HomeState {
     pub has_today: bool = false,
@@ -102,20 +266,43 @@ pub struct HomeState {
     pub spring: Spring = SPRING_SNAPPY,
     pub last_frame: u64 = 0,
     pub w: f32 = 1024.0, pub h: f32 = 768.0,
-    priv gesture: HomeGesture = .Idle,
+    pub gesture: HomeGesture = .Idle,
     priv start_x: f32 = 0.0, priv start_y: f32 = 0.0,
     priv start_scroll: f32 = 0.0,
     priv last_x: f32 = 0.0, priv last_move: u64 = 0, priv velocity: f32 = 0.0,
     pub press: EaseTrack = EaseTrack { value: 1.0 },
     pub pressed: Option<u64> = .None,
+    pub press_ms: u64 = 0,
+    pub hold_arm_at: Option<u64> = .None,
+    pub drag_armed: bool = false,
     pub hold_at: Option<u64> = .None,
+    priv hold_target: HoldTarget = .None,
     pub origin: Rect = rect(0.0, 0.0, 0.0, 0.0),
     pub menu: Option<u64> = .None,
+    pub home_menu: HomeMenuKind = .None,
+    pub properties_size: str = "—",
     priv menu_page: u64 = 0,
     pub drag_index: Option<u64> = .None,
     pub drag_x: f32 = 0.0,
+    pub drag_y: f32 = 0.0,
     pub drag_target: u64 = 0,
+    pub drag_removing: bool = false,
+    pub drag_grid_app: Option<u64> = .None,
+    pub drag_grid_target: Option<u64> = .None,
+    pub drag_to_dock: bool = false,
+    pub drag_dock_insert: u64 = 0,
     priv shifts: Vec<EaseTrack> = [],
+    pub dock_size: DockSize = .Standard,
+    pub dock_auto_hide: bool = false,
+    pub dock_reveal: Spring = spring_start(SPRING_SNAPPY, 1.0, 1.0, 0.0),
+    pub dock_edge_revealed: bool = false,
+    pub dock_bounce_app: Option<u64> = .None,
+    pub dock_bounce_start_ms: u64 = 0,
+    pub dock_bounce_until_ms: u64 = 0,
+    pub dock_bounce_offset: f32 = 0.0,
+    pub dock_bounce_scale: f32 = 1.0,
+    pub dock_dyn: Vec<DockDynAnim> = [],
+    pub trash_count: u64 = 0,
     pub pull_progress: f32 = 0.0,
     priv pull: EaseTrack = EaseTrack {},
     priv pull_back: Spring = SPRING_CLOSE,
@@ -125,44 +312,121 @@ pub struct HomeState {
     pub wallpaper_requests: u64 = 0,
 }
 
-priv fn home_keyboard(h: HomeState) -> bool { h.search_open || h.menu.is_some() }
-
-priv fn home_layout(m: Model) -> HomeLayout {
-    home_layout_compute(m.home.w, m.home.h, theme_bar_height(m.theme).to_f32())
+priv fn home_keyboard(h: HomeState) -> bool {
+    h.search_open || h.menu.is_some() || h.home_menu != .None
 }
 
-priv fn home_snap(mut h: HomeState, page: u64, velocity: f32, now: u64) {
+priv fn home_layout(m: Model) -> HomeLayout {
+    home_layout_compute_sized(m.home.w, m.home.h, theme_bar_height(m.theme).to_f32(), m.home.dock_size)
+}
+
+pub fn dock_hidden_by_workspace(hide_dock_on_tiled: bool, ws_mode: WsLayoutMode) -> bool {
+    hide_dock_on_tiled && ws_mode != .Windowed
+}
+
+pub fn dock_should_show(h: HomeState, has_visible_window: bool,
+    hide_dock_on_tiled: bool = false, ws_mode: WsLayoutMode = .Windowed) -> bool {
+    if dock_hidden_by_workspace(hide_dock_on_tiled, ws_mode) {
+        return h.dock_edge_revealed || h.drag_to_dock || h.gesture == .Reorder || h.home_menu is .Trash | .DockPrefs
+    }
+    if !h.dock_auto_hide { return true }
+    if !has_visible_window { return true }
+    h.dock_edge_revealed || h.drag_to_dock || h.gesture == .Reorder || h.home_menu is .Trash | .DockPrefs
+}
+
+pub fn dock_update_auto_hide(mut h: HomeState, has_visible_window: bool, now: u64,
+    reduce_motion: bool = false, hide_dock_on_tiled: bool = false, ws_mode: WsLayoutMode = .Windowed) -> bool {
+    let want: f32 = if dock_should_show(h, has_visible_window, hide_dock_on_tiled, ws_mode) { 1.0 } else { 0.0 }
+    if h.dock_reveal.target != want {
+        h.dock_reveal = spring_start_motion(SPRING_SNAPPY, h.dock_reveal.pos, want, h.dock_reveal.vel, reduce_motion)
+        h.last_frame = now
+        return true
+    }
+    false
+}
+
+pub fn dock_bounce_start(mut h: HomeState, index: u64, now: u64) {
+    h.dock_bounce_app = .Some(index)
+    h.dock_bounce_start_ms = now
+    h.dock_bounce_until_ms = now + DOCK_BOUNCE_DURATION_MS
+    h.dock_bounce_offset = 0.0
+    h.dock_bounce_scale = 1.0
+    h.last_frame = now
+}
+
+pub fn dock_bounce_stop(mut h: HomeState) {
+    h.dock_bounce_app = .None
+    h.dock_bounce_start_ms = 0
+    h.dock_bounce_until_ms = 0
+    h.dock_bounce_offset = 0.0
+    h.dock_bounce_scale = 1.0
+}
+
+pub fn dock_sync_dynamic(mut h: HomeState, dynamic_apps: Vec<u64>, now: u64) -> bool {
+    let changed = false
+    for entry in mut h.dock_dyn {
+        let still_open = dynamic_apps.contains(entry.index)
+        if !still_open && !entry.closing {
+            entry.closing = true
+            let cur = entry.track.value
+            entry.track = EaseTrack { from: cur, to: 0.0, start_ms: now, duration_ms: 180, kind: .InCubic, value: cur, active: cur > 0.0 }
+            changed = true
+        } else if still_open && entry.closing {
+            entry.closing = false
+            let cur = entry.track.value
+            entry.track = EaseTrack { from: cur, to: 1.0, start_ms: now, duration_ms: 220, kind: .OutCubic, value: cur, active: cur < 1.0 }
+            changed = true
+        }
+    }
+    for index in dynamic_apps {
+        if !(h.dock_dyn.any { d => d.index == index }) {
+            let start_val: f32 = if now == 0 { 1.0 } else { 0.0 }
+            let track = EaseTrack {
+                from: start_val, to: 1.0, start_ms: now, duration_ms: 220, kind: .OutCubic,
+                value: start_val, active: start_val < 1.0,
+            }
+            h.dock_dyn.push(DockDynAnim { index, track, closing: false })
+            changed = true
+        }
+    }
+    h.dock_dyn.retain { d => !d.closing || d.track.active || d.track.value > 0.01 }
+    if changed { h.last_frame = now }
+    changed
+}
+
+priv fn home_snap(mut h: HomeState, page: u64, velocity: f32, now: u64, reduce_motion: bool = false) {
     h.page = page
-    h.spring = spring_start(SPRING_SNAPPY, h.scroll_x, page.to_f32() * h.w, velocity)
+    h.spring = spring_start_motion(SPRING_SNAPPY, h.scroll_x, page.to_f32() * h.w, velocity, reduce_motion)
+    if reduce_motion { h.scroll_x = h.spring.pos }
     h.last_frame = now
 }
 
 priv fn home_tick(mut h: HomeState, mut a: TodayState, now: u64) -> bool {
-    let dirty = a.agents_spring.active || h.vertical.active || h.spring.active || h.press.active || h.pull.active || h.pull_back.active
+    let dirty = a.agents_spring.active || h.vertical.active || h.spring.active
+        || h.press.active || h.pull.active || h.pull_back.active
+        || h.dock_reveal.active || h.dock_bounce_app.is_some()
     let dt = (std.num.max(now, h.last_frame) - h.last_frame).to_f32() / 1000.0
     h.last_frame = now
     if a.agents_spring.active {
         let start = a.agents_scroll_y
-        let _ = spring_tick(mut a.agents_spring,dt)
+        let _ = spring_tick(mut a.agents_spring, dt)
         let pos = a.agents_spring.pos
-        // Allow a dragged list to bounce back, but never fling past an edge.
         if (start >= 0.0 && pos < 0.0) || (start <= a.agents_max_scroll && pos > a.agents_max_scroll) {
             agents_stop(mut a)
-            a.agents_scroll_y = std.num.clamp(pos,0.0,a.agents_max_scroll)
+            a.agents_scroll_y = std.num.clamp(pos, 0.0, a.agents_max_scroll)
         } else { a.agents_scroll_y = pos }
     }
     if h.vertical.active {
-        let _ = spring_tick(mut h.vertical,dt)
+        let _ = spring_tick(mut h.vertical, dt)
         h.scroll_y = h.vertical.pos
     }
     if h.pull_back.active {
-        let _ = spring_tick(mut h.pull_back,dt)
+        let _ = spring_tick(mut h.pull_back, dt)
         h.pull_progress = h.pull_back.pos
     }
     if h.spring.active {
         let _ = spring_tick(mut h.spring, dt)
-        // A subpixel rebound across Home must not reopen the Today workers.
-        if h.has_today && h.page == home_index(h.has_today) && (h.scroll_x-h.w)*(h.spring.pos-h.w) <= 0.0 {
+        if h.has_today && h.page == home_index(h.has_today) && (h.scroll_x - h.w) * (h.spring.pos - h.w) <= 0.0 {
             h.spring.active = false
             h.spring.pos = h.w
         }
@@ -170,12 +434,35 @@ priv fn home_tick(mut h: HomeState, mut a: TodayState, now: u64) -> bool {
     }
     if h.press.active {
         let _ = ease_tick(mut h.press, now)
-        if !h.press.active && h.press.to == 1.0 { h.pressed = .None }
+        if !h.press.active && h.press.to == 1.0 && !h.drag_armed { h.pressed = .None }
     }
     if h.pull.active {
         let _ = ease_tick(mut h.pull, now)
         h.pull_progress = h.pull.value
     }
+    if h.dock_reveal.active {
+        let _ = spring_tick(mut h.dock_reveal, dt)
+    }
+    if h.dock_bounce_app.is_some() {
+        if now >= h.dock_bounce_until_ms {
+            dock_bounce_stop(mut h)
+        } else {
+            let elapsed_u64 = std.num.max(now, h.dock_bounce_start_ms) - h.dock_bounce_start_ms
+            let total = std.f32.max(1.0, (h.dock_bounce_until_ms - h.dock_bounce_start_ms).to_f32())
+            let u = (elapsed_u64 % 450).to_f32() / 450.0
+            let arc = 4.0 * u * (1.0 - u)
+            let env = 1.0 - 0.55 * std.num.clamp(elapsed_u64.to_f32() / total, 0.0, 1.0)
+            h.dock_bounce_offset = -12.0 * arc * env
+            h.dock_bounce_scale = 1.0 + 0.07 * arc * env
+        }
+    }
+    for entry in mut h.dock_dyn {
+        if entry.track.active {
+            dirty = true
+            let _ = ease_tick(mut entry.track, now)
+        }
+    }
+    h.dock_dyn.retain { d => !d.closing || d.track.active || d.track.value > 0.01 }
     for track in mut h.shifts {
         if track.active { dirty = true; let _ = ease_tick(mut track, now) }
     }
@@ -183,7 +470,9 @@ priv fn home_tick(mut h: HomeState, mut a: TodayState, now: u64) -> bool {
 }
 
 priv fn home_release_scale(mut h: HomeState, now: u64) {
+    h.hold_arm_at = .None
     h.hold_at = .None
+    h.drag_armed = false
     let _ = ease_tick(mut h.press, now)
     h.press = home_ease(h.press.value, 1.0, now, 90)
     if !h.press.active { h.pressed = .None }
@@ -199,67 +488,289 @@ priv fn home_down(mut h: HomeState, hit: Option<Hit>, x: f32, y: f32, now: u64) 
     h.last_x = x
     h.last_move = now
     h.velocity = 0.0
-    if hit is .Some(item) && item.action is .Launch(index) {
-        h.pressed = .Some(index)
-        h.press = home_ease(1.0, 0.88, now, 90)
-        h.origin = item.bounds
-        h.hold_at = .Some(now + 400)
-        h.last_empty = .None
+    h.press_ms = now
+    h.drag_armed = false
+    h.drag_removing = false
+    h.drag_to_dock = false
+    h.drag_grid_app = .None
+    h.drag_grid_target = .None
+    h.hold_arm_at = .None
+    h.hold_at = .None
+    h.hold_target = .None
+    if hit is .Some(item) {
+        match item.action {
+            .Launch(index) => {
+                h.pressed = .Some(index)
+                h.press = home_ease(1.0, 0.88, now, 90)
+                h.origin = item.bounds
+                h.hold_arm_at = .Some(now + HOME_HOLD_DRAG_MS)
+                h.hold_at = .Some(now + HOME_HOLD_MENU_MS)
+                h.hold_target = .GridIcon(index)
+                h.last_empty = .None
+            },
+            .DockClick(index) => {
+                h.pressed = .Some(index)
+                h.press = home_ease(1.0, 0.88, now, 90)
+                h.origin = item.bounds
+                h.hold_arm_at = .Some(now + HOME_HOLD_DRAG_MS)
+                h.hold_at = .Some(now + HOME_HOLD_MENU_MS)
+                h.hold_target = .DockIcon(index)
+                h.last_empty = .None
+            },
+            .OpenTrash => {
+                h.origin = item.bounds
+                h.hold_at = .Some(now + HOME_HOLD_MENU_MS)
+                h.hold_target = .Trash
+                h.last_empty = .None
+            },
+            .DockBg => {
+                h.origin = item.bounds
+                h.hold_at = .Some(now + HOME_HOLD_MENU_MS)
+                h.hold_target = .DockBg
+                h.last_empty = .None
+            },
+            _ => (),
+        }
+    } else if !on_today(h) {
+        h.hold_at = .Some(now + HOME_HOLD_MENU_MS)
+        h.hold_target = .Wallpaper
     }
 }
 
-priv fn home_hold(mut h: HomeState, now: u64) -> bool {
-    if h.hold_at is .Some(at) && now >= at {
-        h.hold_at = .None
-        if h.gesture != .Tap || h.pressed.is_none() { return false }
-        h.menu = h.pressed
-        h.menu_page = 0
-        h.gesture = .Held
-        home_release_scale(mut h, now)
-        return true
+pub fn home_arm(mut h: HomeState, now: u64) -> bool {
+    if h.hold_arm_at is .Some(at) && now >= at {
+        h.hold_arm_at = .None
+        if h.gesture == .Tap && (h.hold_target is .GridIcon(_) | .DockIcon(_)) {
+            h.drag_armed = true
+            let _ = ease_tick(mut h.press, now)
+            h.press = home_ease(h.press.value, 1.06, now, 90)
+            return true
+        }
     }
     false
 }
 
-priv fn dock_shift(mut h: HomeState, count: u64, slot: f32, now: u64) {
+priv fn home_hold(mut h: HomeState, now: u64) -> bool {
+    let _ = home_arm(mut h, now)
+    if h.hold_at is .Some(at) && now >= at {
+        h.hold_at = .None
+        if h.gesture != .Tap { return false }
+        match h.hold_target {
+            .GridIcon(index) | .DockIcon(index) => {
+                h.menu = .Some(index)
+                h.home_menu = .None
+                h.menu_page = 0
+                h.gesture = .Held
+                home_release_scale(mut h, now)
+                return true
+            },
+            .Trash => {
+                h.menu = .None
+                h.home_menu = .Trash
+                h.gesture = .Held
+                return true
+            },
+            .DockBg => {
+                h.menu = .None
+                h.home_menu = .DockPrefs
+                h.gesture = .Held
+                return true
+            },
+            .Wallpaper => {
+                h.menu = .None
+                h.home_menu = .Wallpaper { x: h.start_x, y: h.start_y }
+                h.gesture = .Held
+                h.last_empty = .None
+                return true
+            },
+            .None => return false,
+        }
+    }
+    false
+}
+
+@derive(Copy)
+priv struct DockMetrics {
+    priv pinned_count: u64,
+    priv dyn_weight: f32,
+    priv insert_extra: f32,
+    priv slot: f32,
+    priv pill_x: f32,
+    priv pill_y: f32,
+    priv pill_w: f32,
+    priv pill_h: f32,
+    priv pinned_left: f32,
+    priv dyn_left: f32,
+    priv div_dyn_x: f32,
+    priv div_trash_x: f32,
+    priv trash_x: f32,
+    priv icon_top: f32,
+    priv reveal: f32,
+}
+
+priv fn dock_metrics_compute(h: HomeState, l: HomeLayout, pinned_total: u64) -> DockMetrics {
+    let pinned_count = std.num.min(l.capacity, pinned_total)
+    let dyn_weight = 0.0f32
+    for d in h.dock_dyn { dyn_weight += std.num.clamp(d.track.value, 0.0, 1.0) }
+    let has_dyn = dyn_weight > 0.01
+    let insert_extra: f32 = if h.gesture == .GridDrag && h.drag_to_dock { 1.0 } else { 0.0 }
+    let total_units = pinned_count.to_f32() + insert_extra + dyn_weight + 1.0
+    let dividers_w: f32 = 12.0 + if has_dyn { 12.0 } else { 0.0 }
+    let slot = std.f32.min(l.slot_limit, std.f32.max(44.0, (l.dock_w - 28.0 - dividers_w) / std.f32.max(1.0, total_units)))
+    let content_w = total_units * slot + dividers_w
+    let pill_w = std.f32.min(l.dock_w, content_w + 20.0)
+    let pill_h = l.dock_h
+    let pill_x = (l.w - pill_w) * 0.5
+    let reveal = std.num.clamp(h.dock_reveal.pos, 0.0, 1.0)
+    let hide_shift = (1.0 - reveal) * (l.dock_h + l.dock_bottom_margin + 18.0)
+    let pill_y = l.h - l.dock_bottom_margin - l.dock_h + hide_shift
+    let icon_top = pill_y + (l.dock_h - l.dock_icon_size) * 0.5
+    let pinned_left = pill_x + (pill_w - content_w) * 0.5
+    let pinned_w = (pinned_count.to_f32() + insert_extra) * slot
+    let div_dyn_x = pinned_left + pinned_w + 5.5
+    let dyn_left = pinned_left + pinned_w + if has_dyn { 12.0 } else { 0.0 }
+    let div_trash_x = dyn_left + dyn_weight * slot + 5.5
+    let trash_x = dyn_left + dyn_weight * slot + 12.0 + slot * 0.5
+    DockMetrics {
+        pinned_count, dyn_weight, insert_extra, slot,
+        pill_x, pill_y, pill_w, pill_h,
+        pinned_left, dyn_left, div_dyn_x, div_trash_x, trash_x, icon_top, reveal,
+    }
+}
+
+priv fn dock_shift(mut h: HomeState, count: u64, left: f32, slot: f32, now: u64) {
     let from = h.drag_index ?? return
-    let left = (h.w - slot * count.to_f32()) * 0.5
-    let target = std.num.clamp(std.f32.floor((h.drag_x - left)/slot), 0.0, (count-1).to_f32()).to_u64()
-    if target == h.drag_target { return }
+    if count == 0 { return }
+    let target = std.num.clamp(std.f32.floor((h.drag_x - left) / std.f32.max(1.0, slot)), 0.0, (count - 1).to_f32()).to_u64()
+    let need_sync = target != h.drag_target
+    if !need_sync {
+        for i in 0..std.num.min(count, h.shifts.len()) {
+            let want = if from < i && i <= target { -slot } else if target <= i && i < from { slot } else { 0.0f32 }
+            if h.shifts[i].to != want { need_sync = true; break }
+        }
+        if !need_sync { return }
+    }
     h.drag_target = target
-    for i in 0..count {
+    for i in 0..std.num.min(count, h.shifts.len()) {
         let offset = if from < i && i <= target { -slot } else if target <= i && i < from { slot } else { 0.0f32 }
         if h.shifts[i].to != offset { h.shifts[i] = home_ease(h.shifts[i].value, offset, now, 160) }
     }
 }
 
+priv fn dock_shift_remove(mut h: HomeState, count: u64, slot: f32, now: u64) {
+    let from = h.drag_index ?? return
+    for i in 0..std.num.min(count, h.shifts.len()) {
+        let offset = if i < from { slot * 0.5 } else if i > from { -slot * 0.5 } else { 0.0f32 }
+        if h.shifts[i].to != offset { h.shifts[i] = home_ease(h.shifts[i].value, offset, now, 160) }
+    }
+}
+
+priv fn dock_shift_insert(mut h: HomeState, count: u64, left: f32, slot: f32, x: f32, now: u64) {
+    let insert = std.num.clamp(std.f32.floor((x - left + slot * 0.5) / std.f32.max(1.0, slot)), 0.0, count.to_f32()).to_u64()
+    h.drag_dock_insert = insert
+    for i in 0..std.num.min(count, h.shifts.len()) {
+        let offset = if i >= insert { slot } else { 0.0f32 }
+        if h.shifts[i].to != offset { h.shifts[i] = home_ease(h.shifts[i].value, offset, now, 160) }
+    }
+}
+
 priv fn home_motion(mut h: HomeState, mut a: TodayState, inner: bool, l: HomeLayout, pages: u64, dock: Vec<u64>, x: f32, y: f32, now: u64) {
+    let _ = home_arm(mut h, now)
     let dx = x - h.start_x
     let dy = y - h.start_y
     let ax = std.f32.abs(dx)
     let ay = std.f32.abs(dy)
+    let dist2 = dx * dx + dy * dy
+    let moved_drag = dist2 > HOME_DRAG_SLOP * HOME_DRAG_SLOP
     let count = std.num.min(l.capacity, dock.len())
-    if h.gesture == .Held && ax > 6.0 && ax > ay && h.menu is .Some(index) {
-        for i in 0..count {
-            if dock[i] != index { continue }
-            h.drag_index = .Some(i)
-            h.drag_target = i
-            h.shifts = Vec.filled<EaseTrack>(count, EaseTrack {})
-            h.gesture = .Reorder
-            h.menu = .None
-            break
+
+    // Transition from 380ms armed press OR 450ms held context menu into live drag!
+    let start_drag = (h.gesture == .Tap && h.drag_armed && moved_drag)
+        || (h.gesture == .Held && (moved_drag || (ax > 6.0 && ax > ay)))
+    if start_drag {
+        let app_opt: Option<u64> = match h.menu {
+            .Some(idx) => .Some(idx),
+            .None => match h.hold_target {
+                .GridIcon(idx) | .DockIcon(idx) => .Some(idx),
+                _ => h.pressed,
+            },
+        }
+        if app_opt is .Some(index) {
+            let in_dock: Option<u64> = .None
+            for i in 0..count {
+                if dock[i] == index { in_dock = .Some(i); break }
+            }
+            if in_dock is .Some(pos) {
+                h.drag_index = .Some(pos)
+                h.drag_target = pos
+                h.drag_x = x
+                h.drag_y = y
+                h.drag_removing = false
+                h.shifts = Vec.filled<EaseTrack>(count, EaseTrack {})
+                h.gesture = .Reorder
+                h.menu = .None
+                h.home_menu = .None
+                home_release_scale(mut h, now)
+            } else {
+                h.drag_grid_app = .Some(index)
+                h.drag_x = x
+                h.drag_y = y
+                h.drag_to_dock = false
+                h.drag_dock_insert = count
+                h.drag_grid_target = home_grid_slot_at(l, h.page, h.has_today, x, y)
+                h.shifts = Vec.filled<EaseTrack>(count, EaseTrack {})
+                h.gesture = .GridDrag
+                h.menu = .None
+                h.home_menu = .None
+                home_release_scale(mut h, now)
+            }
         }
     }
+
     if h.gesture == .Reorder {
         h.drag_x = x
-        dock_shift(mut h, count, dock_slot(l, count), now)
+        h.drag_y = y
+        let dm = dock_metrics_compute(h, l, dock.len())
+        if dy < DOCK_REMOVE_DY {
+            h.drag_removing = true
+            dock_shift_remove(mut h, count, dm.slot, now)
+        } else {
+            if h.drag_removing && dy >= -52.0 { h.drag_removing = false }
+            if h.drag_removing {
+                dock_shift_remove(mut h, count, dm.slot, now)
+            } else {
+                dock_shift(mut h, count, dm.pinned_left, dm.slot, now)
+            }
+        }
         return
     }
+
+    if h.gesture == .GridDrag {
+        h.drag_x = x
+        h.drag_y = y
+        let dock_top = l.h - l.dock_bottom_margin - l.dock_h
+        if y >= dock_top - 16.0 && dock.len() < l.capacity {
+            h.drag_to_dock = true
+            h.drag_grid_target = .None
+            let dm = dock_metrics_compute(h, l, dock.len())
+            dock_shift_insert(mut h, count, dm.pinned_left, dm.slot, x, now)
+        } else {
+            if h.drag_to_dock {
+                h.drag_to_dock = false
+                for i in 0..std.num.min(count, h.shifts.len()) {
+                    if h.shifts[i].to != 0.0 { h.shifts[i] = home_ease(h.shifts[i].value, 0.0, now, 160) }
+                }
+            }
+            h.drag_grid_target = home_grid_slot_at(l, h.page, h.has_today, x, y)
+        }
+        return
+    }
+
     if h.gesture == .Tap {
         if on_today(h) && ay > 6.0 && ay > ax { h.gesture = if inner { .AgentsScroll } else { .Scroll } }
-        else if dy > 6.0 && dy > ax { h.gesture = .Pull }
-        else if ax > 6.0 && ax > ay && (h.pressed.is_none() || dx*dx + dy*dy > 144.0) { h.gesture = .Page }
-        else if dx*dx + dy*dy > 144.0 { h.gesture = .Cancelled }
+        else if dy > 6.0 && dy > ax && !h.drag_armed { h.gesture = .Pull }
+        else if ax > 6.0 && ax > ay && (h.pressed.is_none() || dist2 > HOME_DRAG_SLOP * HOME_DRAG_SLOP) { h.gesture = .Page }
+        else if dist2 > HOME_DRAG_SLOP * HOME_DRAG_SLOP { h.gesture = .Cancelled }
         else { return }
         h.last_empty = .None
         home_release_scale(mut h, now)
@@ -268,11 +779,11 @@ priv fn home_motion(mut h: HomeState, mut a: TodayState, inner: bool, l: HomeLay
         h.vertical.active = false
         let list = h.gesture == .AgentsScroll
         let raw = (if list { a.agents_start_scroll } else { h.start_vertical }) - dy
-        let edge = std.num.clamp(raw,0.0,if list { a.agents_max_scroll } else { h.max_scroll })
-        let pos = edge + (raw-edge)*0.28
+        let edge = std.num.clamp(raw, 0.0, if list { a.agents_max_scroll } else { h.max_scroll })
+        let pos = edge + (raw - edge) * 0.28
         if list { a.agents_scroll_y = pos } else { h.scroll_y = pos }
         if now > h.last_move {
-            h.velocity = (h.last_y-y)*1000.0/(now-h.last_move).to_f32()
+            h.velocity = (h.last_y - y) * 1000.0 / (now - h.last_move).to_f32()
             h.last_y = y
             h.last_move = now
         }
@@ -283,7 +794,7 @@ priv fn home_motion(mut h: HomeState, mut a: TodayState, inner: bool, l: HomeLay
     } else if h.gesture == .Page {
         h.spring.active = false
         let raw = h.start_scroll - dx
-        let edge = std.num.clamp(raw, 0.0, (pages-1).to_f32() * l.w)
+        let edge = std.num.clamp(raw, 0.0, (pages - 1).to_f32() * l.w)
         h.scroll_x = edge + (raw - edge) * 0.28
         if now > h.last_move {
             h.velocity = (h.last_x - x) * 1000.0 / (now - h.last_move).to_f32()
@@ -294,36 +805,36 @@ priv fn home_motion(mut h: HomeState, mut a: TodayState, inner: bool, l: HomeLay
 }
 
 priv fn today_scroll_spring(h: HomeState, pos: f32, limit: f32, now: u64) -> Spring {
-    let v = if pos < 0.0 || pos > limit || now > h.last_move+100 { 0.0f32 }
-        else { std.num.clamp(h.velocity,-2400.0,2400.0) }
-    spring_start(SPRING_SNAPPY,pos,std.num.clamp(pos+v*0.14,0.0,limit),v)
+    let v = if pos < 0.0 || pos > limit || now > h.last_move + 100 { 0.0f32 }
+        else { std.num.clamp(h.velocity, -2400.0, 2400.0) }
+    spring_start(SPRING_SNAPPY, pos, std.num.clamp(pos + v * 0.14, 0.0, limit), v)
 }
 
 priv fn today_scroll_release(mut h: HomeState, now: u64) {
-    h.vertical = today_scroll_spring(h,h.scroll_y,h.max_scroll,now)
+    h.vertical = today_scroll_spring(h, h.scroll_y, h.max_scroll, now)
     h.last_frame = now
 }
 
 priv fn today_axis(mut m: Model, x: f32, y: f32, delta: f32, now: u64) {
     if m.home.gesture != .Idle { return }
-    if !agents_at(m,x,y) {
+    if !agents_at(m, x, y) {
         agents_stop(mut m.today)
-        return today_wheel(mut m.home,delta,now)
+        return today_wheel(mut m.home, delta, now)
     }
     m.home.vertical.active = false
-    m.home.scroll_y = std.num.clamp(m.home.scroll_y,0.0,m.home.max_scroll)
+    m.home.scroll_y = std.num.clamp(m.home.scroll_y, 0.0, m.home.max_scroll)
     let pos = m.today.agents_scroll_y
     let from = if m.today.agents_spring.active { m.today.agents_spring.target } else { pos }
-    let target = std.num.clamp(from+delta*3.0,0.0,m.today.agents_max_scroll)
-    m.today.agents_spring = spring_start(SPRING_SNAPPY,pos,target,0.0)
+    let target = std.num.clamp(from + delta * 3.0, 0.0, m.today.agents_max_scroll)
+    m.today.agents_spring = spring_start(SPRING_SNAPPY, pos, target, 0.0)
     m.home.last_frame = now
 }
 
 priv fn today_wheel(mut h: HomeState, delta: f32, now: u64) {
     if h.gesture != .Idle { return }
     let from = if h.vertical.active { h.vertical.target } else { h.scroll_y }
-    let target = std.num.clamp(from+delta*3.0,0.0,h.max_scroll)
-    h.vertical = spring_start(SPRING_SNAPPY,h.scroll_y,target,0.0)
+    let target = std.num.clamp(from + delta * 3.0, 0.0, h.max_scroll)
+    h.vertical = spring_start(SPRING_SNAPPY, h.scroll_y, target, 0.0)
     h.last_frame = now
 }
 
@@ -340,17 +851,44 @@ priv fn home_empty_tap(mut h: HomeState, x: f32, y: f32, now: u64) -> bool {
     if h.last_empty is .Some(last) && now >= last.0 && now - last.0 <= 350 {
         let dx = x - last.1
         let dy = y - last.2
-        if dx*dx + dy*dy <= 576.0 { h.last_empty = .None; return true }
+        if dx * dx + dy * dy <= 576.0 { h.last_empty = .None; return true }
     }
     h.last_empty = .Some((now, x, y))
     false
 }
 
-priv fn home_icon(mut p: Painter, m: Model, mut hits: Vec<Hit>, index: u64, x: f32, top: f32, size: f32) needs { GlSys } {
+priv fn home_icon(mut p: Painter, m: Model, mut hits: Vec<Hit>, index: u64, x: f32, top: f32, size: f32, action: UiAction) needs { GlSys } {
     let scale = if m.home.pressed == .Some(index) { m.home.press.value } else { 1.0f32 }
     ui_app_icon(mut p, m, index, x, top + size * 0.5, size * scale)
-    let touch = std.f32.max(size,44.0)
-    ui_hit(mut hits,rect(x-touch*0.5,top+(size-touch)*0.5,touch,touch),.Launch(index))
+    let touch = std.f32.max(size, 44.0)
+    ui_hit(mut hits, rect(x - touch * 0.5, top + (size - touch) * 0.5, touch, touch), action)
+}
+
+// Pure RoundedFill vector Trash icon (0 opaque_verts, 0 extra border batches, coalesces at 60 FPS).
+priv fn ui_trash_icon(mut p: Painter, t: Theme, x: f32, cy: f32, size: f32, full: bool) {
+    let tile = rect(x - size * 0.5, cy - size * 0.5, size, size)
+    let rad = std.f32.max(4.0, ui_rounded(t, tile))
+    let base = if full { mix_rgb(theme_elevated_rgb(t), t.palette.accent, 0.22) } else { theme_elevated_rgb(t) }
+    let edge = if full { t.palette.accent } else { t.controls.normal_border.rgb }
+    painter_rect_rgba(mut p, tile, rad, edge, if full { 0.45 } else { 0.28 })
+    painter_rect_rgba(mut p, rect_inset(tile, 1.0), std.f32.max(3.0, rad - 1.0), base, 0.94)
+    let ink = theme_text_on(t, t.palette.foreground, base)
+    let s = size / 56.0
+    painter_rect(mut p, rect(x - 5.0 * s, cy - 16.5 * s, 10.0 * s, 3.0 * s), 1.5 * s, ink)
+    painter_rect(mut p, rect(x - 14.0 * s, cy - 12.5 * s, 28.0 * s, 3.2 * s), 1.6 * s, ink)
+    if full {
+        painter_rect_rgba(mut p, rect(x - 8.0 * s, cy - 9.2 * s, 16.0 * s, 5.5 * s), 2.0 * s, t.palette.accent, 0.88)
+    }
+    let body = rect(x - 11.5 * s, cy - 7.5 * s, 23.0 * s, 23.0 * s)
+    painter_rect_rgba(mut p, body, 3.5 * s, ink, 0.90)
+    let inner_fill = if full { mix_rgb(base, ink, 0.14) } else { base }
+    painter_rect(mut p, rect_inset(body, 2.0 * s), 2.0 * s, inner_fill)
+    for dx in [-5.0f32, 0.0f32, 5.0f32] {
+        painter_rect_rgba(mut p, rect(x + dx * s - 1.0 * s, cy - 2.5 * s, 2.0 * s, 13.5 * s), 1.0 * s, ink, 0.78)
+    }
+    if full {
+        painter_rect(mut p, rect(tile.x + tile.w - 10.5 * s, tile.y + 4.5 * s, 6.0 * s, 6.0 * s), 3.0 * s, t.palette.accent)
+    }
 }
 
 pub fn theme_is_light(t: Theme) -> bool { t.palette.mode == .Light }
@@ -359,26 +897,39 @@ priv fn home_draw_grid(mut p: Painter, m: Model, mut hits: Vec<Hit>, l: HomeLayo
     let light = theme_is_light(m.theme)
     let fg: u32 = if light { m.theme.palette.foreground } else { 0xffffff }
     let shadow: u32 = if light { 0xffffff } else { 0 }
-    // During the Today transition the visible app grid fits vertically.
-    // The surface clips its right edge, so dock and grid can share an atlas pass.
-    let fits = l.page_top_margin+l.rows.to_f32()*(l.cell_h+l.row_spacing)-l.row_spacing <= l.app_area_h
+    let fits = l.page_top_margin + l.rows.to_f32() * (l.cell_h + l.row_spacing) - l.row_spacing <= l.app_area_h
     let scrolling = (m.home.gesture == .Page || m.home.spring.active)
         && !(m.home.has_today && m.home.scroll_x < l.w && fits)
     if scrolling { painter_push_clip(mut p, rect(0.0, l.top_inset, l.w, l.app_area_h)) }
     let first = std.f32.max(0.0, std.f32.floor(m.home.scroll_x / l.w)).to_u64()
+    let has_slots = m.grid_slots.len() == m.grid.len()
     for page in first..std.num.min(first + 2, pages) {
         let origin = page.to_f32() * l.w - m.home.scroll_x
         if origin >= l.w || origin <= -l.w { continue }
         if page < home_index(m.home.has_today) { continue }
-        let start = home_app_page(m.home,page) * l.per_page
-        for i in start..std.num.min(start + l.per_page, m.grid.len()) {
+        let start = home_app_page(m.home, page) * l.per_page
+        let end = start + l.per_page
+        if m.home.gesture == .GridDrag && !m.home.drag_to_dock {
+            if m.home.drag_grid_target is .Some(tslot) && tslot >= start && tslot < end {
+                let tcol = (tslot - start) % l.cols
+                let trow = (tslot - start) / l.cols
+                let tleft = origin + l.side_margin + tcol.to_f32() * l.cell_w
+                let ttop = l.top_inset + l.page_top_margin + trow.to_f32() * (l.cell_h + l.row_spacing)
+                let box_r = rect(tleft + (l.cell_w - l.icon_size) * 0.5 - 4.0, ttop - 4.0, l.icon_size + 8.0, l.icon_size + 8.0)
+                painter_border_rgba(mut p, box_r, ui_rounded(m.theme, box_r), m.theme.palette.accent, 0.16, m.theme.palette.accent, 0.85, 2.0)
+            }
+        }
+        for i in 0..m.grid.len() {
+            let slot = if has_slots { m.grid_slots[i] } else { i }
+            if slot < start || slot >= end { continue }
             let index = m.grid[i]
-            let col = (i - start) % l.cols
-            let row = (i - start) / l.cols
+            if m.home.gesture == .GridDrag && m.home.drag_grid_app == .Some(index) { continue }
+            let col = (slot - start) % l.cols
+            let row = (slot - start) / l.cols
             let left = origin + l.side_margin + col.to_f32() * l.cell_w
             if left >= l.w || left + l.cell_w <= 0.0 { continue }
             let top = l.top_inset + l.page_top_margin + row.to_f32() * (l.cell_h + l.row_spacing)
-            home_icon(mut p, m, mut hits, index, left + l.cell_w * 0.5, top, l.icon_size)
+            home_icon(mut p, m, mut hits, index, left + l.cell_w * 0.5, top, l.icon_size, .Launch(index))
             let label = rect(left + 3.0, top + l.icon_size + 10.0, l.cell_w - 6.0, 20.0)
             let opacity = p.opacity
             p.opacity *= if light { 0.7 } else { 0.6 }
@@ -391,34 +942,177 @@ priv fn home_draw_grid(mut p: Painter, m: Model, mut hits: Vec<Hit>, l: HomeLayo
     if scrolling { painter_pop_clip(mut p) }
 }
 
-priv fn home_draw_dock(mut p: Painter, m: Model, mut hits: Vec<Hit>, l: HomeLayout, pages: u64) needs { GlSys } {
-    let top = l.h - l.dock_bottom_margin - l.dock_h
+priv fn dock_draw_dot(mut p: Painter, m: Model, dm: DockMetrics, index: u64, x: f32, presence: f32) {
     let c = m.theme.palette
+    if m.running.lookup(index) is .Some(is_min) {
+        let is_active = m.active_app == .Some(index)
+        let dot_w: f32 = if is_min { 4.0 } else if is_active { 12.0 } else { 5.0 }
+        let dot_h: f32 = if is_min { 4.0 } else { 5.0 }
+        let saved = p.opacity
+        p.opacity = saved * presence
+        painter_rect(mut p, rect(x - dot_w * 0.5, dm.pill_y + dm.pill_h - 8.0, dot_w, dot_h), dot_h * 0.5,
+            if is_min { c.muted } else { c.accent })
+        // Minimized apps also show a subtle twin-bar indicator beside the dot (stays in Pass 1 rounded batch!).
+        if is_min {
+            painter_rect_rgba(mut p, rect(x - 6.0, dm.pill_y + dm.pill_h - 7.0, 12.0, 2.0), 1.0, c.muted, 0.72)
+        }
+        p.opacity = saved
+    }
+}
+
+priv fn dock_draw_app_icon_only(
+    mut p: Painter, m: Model, mut hits: Vec<Hit>, l: HomeLayout, dm: DockMetrics,
+    index: u64, x: f32, presence: f32, allow_hit: bool,
+) needs { GlSys } {
+    let bounce_dy: f32 = if m.home.dock_bounce_app == .Some(index) { m.home.dock_bounce_offset } else { 0.0 }
+    let bounce_scale: f32 = if m.home.dock_bounce_app == .Some(index) { m.home.dock_bounce_scale } else { 1.0 }
+    let press_scale: f32 = if m.home.pressed == .Some(index) { m.home.press.value } else { 1.0 }
+    let minimized = m.running.lookup(index) == .Some(true)
+    let scale = (0.55 + 0.45 * presence) * press_scale * bounce_scale
+    let icon_sz = l.dock_icon_size * scale
+    let cy = dm.icon_top + l.dock_icon_size * 0.5 + bounce_dy
+    let saved_op = p.opacity
+    p.opacity = saved_op * presence * (if minimized { 0.64 } else { 1.0 })
+    ui_app_icon(mut p, m, index, x, cy, icon_sz)
+    p.opacity = saved_op
+    if allow_hit {
+        let touch = std.f32.max(l.dock_icon_size, 44.0)
+        ui_hit(mut hits, rect(x - touch * 0.5, dm.icon_top + (l.dock_icon_size - touch) * 0.5, touch, touch), .DockClick(index))
+    }
+}
+
+priv fn home_draw_dock(mut p: Painter, m: Model, mut hits: Vec<Hit>, l: HomeLayout, pages: u64) needs { GlSys } {
+    let dm = dock_metrics_compute(m.home, l, m.catalog.dock.len())
+    let c = m.theme.palette
+    // Pass 1: ALL rounded-rect primitives (page dots, Dock pill, dividers, Trash icon, running dots)
+    // coalesce into a single SGX543 draw batch!
     if pages > 1 {
         let x = (l.w - (pages.to_f32() * 12.0 + 6.0)) * 0.5
         for page in 0..pages {
             let width: f32 = if page == m.home.page { 18.0 } else { 6.0 }
-            painter_rect(mut p, rect(x, top - 16.0, width, 6.0), 3.0, if page == m.home.page { c.accent } else { c.muted })
+            painter_rect(mut p, rect(x, l.h - l.dock_bottom_margin - l.dock_h - 16.0, width, 6.0), 3.0,
+                if page == m.home.page { c.accent } else { c.muted })
             x += width + 6.0
         }
     }
-    let count = std.num.min(l.capacity, m.catalog.dock.len())
-    let slot = dock_slot(l, count)
-    for pos in 0..count {
-        if m.home.drag_index == .Some(pos) { continue }
+    if dm.reveal <= 0.01 { return }
+    let saved_op = p.opacity
+    p.opacity = saved_op * dm.reveal
+
+    let pill = rect(dm.pill_x, dm.pill_y, dm.pill_w, dm.pill_h)
+    let look = m.theme.popups
+    let pill_rad = std.f32.max(12.0, std.f32.min(20.0, ui_rounded(m.theme, pill)))
+    let bg_alpha = std.num.clamp(look.background.alpha * 0.88, 0.68, 0.92)
+    if m.home.drag_to_dock {
+        painter_rect_rgba(mut p, pill, pill_rad, c.accent, 0.85)
+        painter_rect_rgba(mut p, rect_inset(pill, 2.0), std.f32.max(10.0, pill_rad - 2.0), look.background.rgb, bg_alpha)
+    } else {
+        let bw: f32 = if m.theme.controls.border_width > 0.0 { 1.0 } else { 0.0 }
+        let rim = ground_panel(.Home, m.theme).text
+        if bw > 0.0 {
+            painter_rect_rgba(mut p, pill, pill_rad, rim, if theme_is_light(m.theme) { 0.14 } else { 0.16 })
+        }
+        painter_rect_rgba(mut p, rect_inset(pill, bw), std.f32.max(11.0, pill_rad - bw), look.background.rgb, bg_alpha)
+    }
+    ui_hit(mut hits, pill, .DockBg)
+
+    if m.home.gesture == .GridDrag && m.home.drag_to_dock {
+        let gap_x = dm.pinned_left + (m.home.drag_dock_insert.to_f32() + 0.5) * dm.slot
+        let gap_r = rect(gap_x - l.dock_icon_size * 0.5, dm.icon_top, l.dock_icon_size, l.dock_icon_size)
+        painter_border_rgba(mut p, gap_r, ui_rounded(m.theme, gap_r), c.accent, 0.20, c.accent, 0.90, 2.0)
+    }
+
+    let fg = ground_panel(.Home, m.theme).text
+    if dm.dyn_weight > 0.01 {
+        painter_rect_rgba(mut p, rect(dm.div_dyn_x, dm.pill_y + 16.0, 1.0, dm.pill_h - 32.0), 0.5, fg, 0.22)
+    }
+    painter_rect_rgba(mut p, rect(dm.div_trash_x, dm.pill_y + 16.0, 1.0, dm.pill_h - 32.0), 0.5, fg, 0.24)
+    ui_trash_icon(mut p, m.theme, dm.trash_x, dm.icon_top + l.dock_icon_size * 0.5, l.dock_icon_size, m.home.trash_count > 0)
+
+    // Running dots for pinned + dynamic icons (still in Pass 1 rounded batch!)
+    for pos in 0..dm.pinned_count {
+        if m.home.gesture == .Reorder && m.home.drag_index == .Some(pos) { continue }
         let index = m.catalog.dock[pos]
         let shift: f32 = if pos < m.home.shifts.len() { m.home.shifts[pos].value } else { 0.0 }
-        let x = l.w * 0.5 + (pos.to_f32() + 0.5 - count.to_f32() * 0.5) * slot + shift
-        home_icon(mut p, m, mut hits, index, x, top + 12.0, l.icon_size)
-        if m.running.lookup(index) is .Some(minimized) {
-            let d: f32 = if minimized { 4.0 } else { 5.0 }
-            painter_rect(mut p, rect(x - d*0.5, top + l.dock_h - 8.0, d, d), d*0.5,
-                if minimized { c.muted } else { c.accent })
+        let x = dm.pinned_left + (pos.to_f32() + 0.5) * dm.slot + shift
+        dock_draw_dot(mut p, m, dm, index, x, 1.0)
+    }
+    if dm.dyn_weight > 0.01 {
+        let cursor = dm.dyn_left
+        for d in m.home.dock_dyn {
+            let v = std.num.clamp(d.track.value, 0.0, 1.0)
+            if v <= 0.01 || d.index >= m.catalog.apps.len() { continue }
+            let w = dm.slot * v
+            dock_draw_dot(mut p, m, dm, d.index, cursor + w * 0.5, v)
+            cursor += w
         }
     }
-    if m.home.drag_index is .Some(pos) && pos < count {
-        ui_app_icon(mut p, m, m.catalog.dock[pos], m.home.drag_x, top + l.icon_size * 0.5, l.icon_size * 1.1)
+
+    // Pass 2: ALL Dock RGBA app icons coalesce into a single RGBA batch!
+    for pos in 0..dm.pinned_count {
+        if m.home.gesture == .Reorder && m.home.drag_index == .Some(pos) { continue }
+        let index = m.catalog.dock[pos]
+        let shift: f32 = if pos < m.home.shifts.len() { m.home.shifts[pos].value } else { 0.0 }
+        let x = dm.pinned_left + (pos.to_f32() + 0.5) * dm.slot + shift
+        dock_draw_app_icon_only(mut p, m, mut hits, l, dm, index, x, 1.0, true)
     }
+    if dm.dyn_weight > 0.01 {
+        let cursor = dm.dyn_left
+        for d in m.home.dock_dyn {
+            let v = std.num.clamp(d.track.value, 0.0, 1.0)
+            if v <= 0.01 || d.index >= m.catalog.apps.len() { continue }
+            let w = dm.slot * v
+            dock_draw_app_icon_only(mut p, m, mut hits, l, dm, d.index, cursor + w * 0.5, v, !d.closing)
+            cursor += w
+        }
+    }
+
+    let trash_touch = std.f32.max(l.dock_icon_size, 44.0)
+    ui_hit(mut hits, rect(dm.trash_x - trash_touch * 0.5, dm.icon_top + (l.dock_icon_size - trash_touch) * 0.5, trash_touch, trash_touch), .OpenTrash)
+    p.opacity = saved_op
+}
+
+priv fn home_draw_drag_overlay(mut p: Painter, m: Model, l: HomeLayout) needs { GlSys } {
+    let t: view Theme = m.theme
+    if m.home.gesture == .Reorder {
+        let pos = m.home.drag_index ?? return
+        if pos >= m.catalog.dock.len() { return }
+        let idx = m.catalog.dock[pos]
+        let dm = dock_metrics_compute(m.home, l, m.catalog.dock.len())
+        let lift_sz = l.dock_icon_size * if m.home.drag_removing { 0.96 } else { 1.12 }
+        let cy = if m.home.drag_y > 0.0 { std.f32.min(dm.icon_top + l.dock_icon_size * 0.5, m.home.drag_y) } else { dm.icon_top + l.dock_icon_size * 0.5 }
+        let box_r = rect(m.home.drag_x - lift_sz * 0.5, cy - lift_sz * 0.5, lift_sz, lift_sz)
+        painter_shadow_alpha(mut p, rect(box_r.x, box_r.y + 4.0, box_r.w, box_r.h), ui_rounded(t, box_r), 10.0, 0x000000, 0.36)
+        let saved = p.opacity
+        if m.home.drag_removing { p.opacity = saved * 0.65 }
+        ui_app_icon(mut p, m, idx, m.home.drag_x, cy, lift_sz)
+        p.opacity = saved
+        if m.home.drag_removing {
+            let badge = rect(m.home.drag_x - 42.0, box_r.y - 30.0, 84.0, 24.0)
+            painter_rect_rgba(mut p, badge, 12.0, t.palette.red, 0.92)
+            ui_centered(mut p, badge, "Remove", 12.0, theme_ink_on(t, t.palette.red))
+        }
+    } else if m.home.gesture == .GridDrag {
+        let idx = m.home.drag_grid_app ?? return
+        if idx >= m.catalog.apps.len() { return }
+        let lift_sz = l.icon_size * 1.14
+        let box_r = rect(m.home.drag_x - lift_sz * 0.5, m.home.drag_y - lift_sz * 0.5, lift_sz, lift_sz)
+        painter_shadow_alpha(mut p, rect(box_r.x, box_r.y + 6.0, box_r.w, box_r.h), ui_rounded(t, box_r), 12.0, 0x000000, 0.40)
+        ui_app_icon(mut p, m, idx, m.home.drag_x, m.home.drag_y, lift_sz)
+        if m.home.drag_to_dock {
+            let badge = rect(m.home.drag_x - 52.0, box_r.y - 30.0, 104.0, 24.0)
+            painter_rect_rgba(mut p, badge, 12.0, t.palette.accent, 0.94)
+            ui_centered(mut p, badge, "Pin to Dock", 12.0, theme_on_accent(t))
+        }
+    }
+}
+
+priv fn home_menu_row(mut p: Painter, t: Theme, mut hits: Vec<Hit>, x: f32, y: f32, w: f32, label: str, color: u32, action: UiAction, divider: bool) needs { GlSys } {
+    if divider {
+        painter_rect_rgba(mut p, rect(x + 12.0, y, w - 24.0, 1.0), 0.0, t.controls.normal_border.rgb, 0.22)
+    }
+    painter_label(mut p, rect(x + 16.0, y, w - 32.0, 44.0), label, 15.0, color)
+    ui_hit(mut hits, rect(x, y, w, 44.0), action)
 }
 
 priv fn home_draw_menu(mut p: Painter, m: Model, mut hits: Vec<Hit>, l: HomeLayout, index: u64) needs { GlSys } {
@@ -427,83 +1121,209 @@ priv fn home_draw_menu(mut p: Painter, m: Model, mut hits: Vec<Hit>, l: HomeLayo
     let actions: view Vec<DesktopAction> = m.catalog.apps[index].actions
     let pinned = m.catalog.dock.contains(index)
     let can_pin = pinned || m.catalog.dock.len() < l.capacity
+    let show_remove = !pinned
+    let base_rows: u64 = 3 + (if can_pin { 1 } else { 0 }) + (if show_remove { 1 } else { 0 })
     let o = m.home.origin
     let above = o.y - l.top_inset
     let below = l.h - o.y - o.h
     let room = std.f32.max(above, below)
-    let limit = std.f32.max(1.0, std.f32.floor((room - 108.0)/44.0)).to_u64()
-    let pages = ui_page_count(actions.len(), limit)
-    let page = std.num.min(pages-1, m.home.menu_page)
-    let start = page * limit
-    let end = std.num.min(start + limit, actions.len())
-    let height = 12.0 + (end - start).to_f32() * 44.0
-    if can_pin { height += 44.0 }
-    if pages > 1 { height += 44.0 }
-    if height < 44.0 { height += 44.0 }
-    let w = std.f32.min(268.0, l.w - 24.0)
-    let x = std.num.clamp(o.x + (o.w - w)*0.5, 12.0, l.w - w - 12.0)
-    let y = if below >= height + 8.0 { o.y + o.h + 8.0 } else { o.y - height - 8.0 }
+    let max_rows = std.f32.max(base_rows.to_f32(), std.f32.floor((room - 24.0) / 44.0)).to_u64()
+    let extra_cap = if max_rows > base_rows { max_rows - base_rows } else { 0u64 }
+    let extra_end = std.num.min(extra_cap, actions.len())
+    let total_rows = base_rows + extra_end
+    let height = 12.0 + total_rows.to_f32() * 44.0
+    let gap = std.f32.min(m.theme.spacing.gaps_out, std.f32.min(l.w, l.h) * 0.25)
+    let w = std.f32.min(268.0, l.w - 2.0 * gap)
+    let x = std.num.clamp(o.x + (o.w - w) * 0.5, gap, l.w - w - gap)
+    let y = if below >= height + gap { o.y + o.h + gap } else { o.y - height - gap }
+    y = std.num.clamp(y, l.top_inset + 4.0, std.f32.max(l.top_inset + 4.0, l.h - height - gap))
     let look = m.theme.popups
     let g = ground_panel(.Home, m.theme)
-    ui_sheet(mut p, m.theme, rect(x,y,w,height), 18.0, 6.0, look.background, look.border, look.border_width)
+    ui_sheet(mut p, m.theme, rect(x, y, w, height), 6.0, look.background, look.border, m.theme.popup_control_width)
     y += 6.0
-    for i in start..end {
-        painter_label(mut p, rect(x+16.0,y,w-32.0,44.0), actions[i].name, 15.0, g.text)
-        ui_hit(mut hits, rect(x,y,w,44.0), .DesktopAction { index, action: i })
-        y += 44.0
-    }
-    if pages > 1 {
-        for i in 0..2 {
-            let r = rect(x + i.to_f32()*w*0.5,y,w*0.5,44.0)
-            if i == 0 && page > 0 || i == 1 && page+1 < pages {
-                painter_center(mut p, r, if i == 0 { "Previous" } else { "More" }, 14.0, g.text)
-                ui_hit(mut hits, r, .MenuPage(if i == 0 { -1 } else { 1 }))
-            }
-        }
+    home_menu_row(mut p, m.theme, mut hits, x, y, w, "Open", g.text, .Launch(index), false)
+    y += 44.0
+    home_menu_row(mut p, m.theme, mut hits, x, y, w, "Reveal in File Manager", g.text, .RevealApp(index), true)
+    y += 44.0
+    home_menu_row(mut p, m.theme, mut hits, x, y, w, "Properties", g.text, .AppProperties(index), true)
+    y += 44.0
+    for i in 0..extra_end {
+        home_menu_row(mut p, m.theme, mut hits, x, y, w, actions[i].name, g.text, .DesktopAction { index, action: i }, true)
         y += 44.0
     }
     if can_pin {
         let label = if pinned { "Remove from Dock" } else { "Keep in Dock" }
-        painter_label(mut p, rect(x+16.0,y,w-32.0,44.0), label, 15.0, g.hue(m.theme,m.theme.palette.accent))
-        ui_hit(mut hits, rect(x,y,w,44.0), .Pin(index))
-    } else if actions.is_empty() {
-        painter_center(mut p, rect(x,y,w,44.0), "Dock is full", 14.0, g.text)
+        home_menu_row(mut p, m.theme, mut hits, x, y, w, label, g.hue(m.theme, m.theme.palette.accent), .Pin(index), true)
+        y += 44.0
+    }
+    if show_remove {
+        home_menu_row(mut p, m.theme, mut hits, x, y, w, "Remove Icon", g.hue(m.theme, m.theme.palette.red), .RemoveDesktopIcon(index), true)
     }
 }
 
+priv fn home_draw_wallpaper_menu(mut p: Painter, m: Model, mut hits: Vec<Hit>, l: HomeLayout, ax: f32, ay: f32) needs { GlSys } {
+    hits.clear()
+    ui_hit(mut hits, rect(0.0, 0.0, l.w, l.h), .CloseHomeOverlay)
+    let w = std.f32.min(248.0, l.w - 24.0)
+    let height: f32 = 12.0 + 2.0 * 44.0
+    let x = std.num.clamp(ax - w * 0.5, 12.0, l.w - w - 12.0)
+    let y = std.num.clamp(ay - height * 0.5, l.top_inset + 8.0, std.f32.max(l.top_inset + 8.0, l.h - height - 12.0))
+    let look = m.theme.popups
+    let g = ground_panel(.Home, m.theme)
+    ui_sheet(mut p, m.theme, rect(x, y, w, height), 6.0, look.background, look.border, m.theme.popup_control_width)
+    y += 6.0
+    home_menu_row(mut p, m.theme, mut hits, x, y, w, "Choose Wallpaper", g.text, .OpenSettingsPage(.Background), false)
+    y += 44.0
+    home_menu_row(mut p, m.theme, mut hits, x, y, w, "Change Theme", g.hue(m.theme, m.theme.palette.accent), .OpenSettingsPage(.Theme), true)
+}
+
+priv fn home_draw_trash_menu(mut p: Painter, m: Model, mut hits: Vec<Hit>, l: HomeLayout) needs { GlSys } {
+    hits.clear()
+    ui_hit(mut hits, rect(0.0, 0.0, l.w, l.h), .CloseHomeOverlay)
+    let dm = dock_metrics_compute(m.home, l, m.catalog.dock.len())
+    let w = std.f32.min(232.0, l.w - 24.0)
+    let height: f32 = 12.0 + 2.0 * 44.0
+    let x = std.num.clamp(dm.trash_x - w * 0.5, 12.0, l.w - w - 12.0)
+    let y = std.num.clamp(dm.pill_y - height - 10.0, l.top_inset + 8.0, l.h - height - 12.0)
+    let look = m.theme.popups
+    let g = ground_panel(.Home, m.theme)
+    ui_sheet(mut p, m.theme, rect(x, y, w, height), 6.0, look.background, look.border, m.theme.popup_control_width)
+    y += 6.0
+    home_menu_row(mut p, m.theme, mut hits, x, y, w, "Open Trash", g.text, .OpenTrash, false)
+    y += 44.0
+    let empty_label = if m.home.trash_count > 0 { "Empty Trash (${m.home.trash_count})" } else { "Empty Trash" }
+    let empty_color = if m.home.trash_count > 0 { g.hue(m.theme, m.theme.palette.red) } else { g.subtext(m.theme) }
+    home_menu_row(mut p, m.theme, mut hits, x, y, w, empty_label, empty_color, .EmptyTrash, true)
+}
+
+priv fn home_draw_dock_prefs_menu(mut p: Painter, m: Model, mut hits: Vec<Hit>, l: HomeLayout) needs { GlSys } {
+    hits.clear()
+    ui_hit(mut hits, rect(0.0, 0.0, l.w, l.h), .CloseHomeOverlay)
+    let dm = dock_metrics_compute(m.home, l, m.catalog.dock.len())
+    let w = std.f32.min(288.0, l.w - 24.0)
+    let height: f32 = 12.0 + 30.0 + 48.0 + 44.0 + 44.0
+    let x = std.num.clamp(l.w * 0.5 - w * 0.5, 12.0, l.w - w - 12.0)
+    let y = std.num.clamp(dm.pill_y - height - 10.0, l.top_inset + 8.0, l.h - height - 12.0)
+    let look = m.theme.popups
+    let t: view Theme = m.theme
+    let g = ground_panel(.Home, t)
+    ui_sheet(mut p, t, rect(x, y, w, height), 6.0, look.background, look.border, t.popup_control_width)
+    y += 8.0
+    painter_label(mut p, rect(x + 16.0, y, w - 32.0, 24.0), "Dock Size", t.font.body_small, g.subtext(t))
+    y += 26.0
+    let sizes: Vec<DockSize> = [.Compact, .Standard, .Large]
+    let seg_w = (w - 32.0 - 8.0) / 3.0
+    for i in 0..3 {
+        let sz = sizes[i]
+        let r = rect(x + 16.0 + i.to_f32() * (seg_w + 4.0), y, seg_w, 40.0)
+        let active = m.home.dock_size == sz
+        let fill = if active { t.palette.accent } else { theme_elevated_rgb(t) }
+        let ink = if active { theme_on_accent(t) } else { theme_text_on(t, g.text, fill) }
+        ui_card(mut p, t, r, fill)
+        ui_centered(mut p, r, dock_size_label(sz), t.font.body_small, ink)
+        ui_hit(mut hits, r, .SetDockSize(sz))
+    }
+    y += 48.0
+    let hide_label = if m.home.dock_auto_hide { "Auto-Hide Dock · On" } else { "Auto-Hide Dock · Off" }
+    let hide_color = if m.home.dock_auto_hide { g.hue(t, t.palette.accent) } else { g.text }
+    home_menu_row(mut p, t, mut hits, x, y, w, hide_label, hide_color, .ToggleDockAutoHide, true)
+    y += 44.0
+    home_menu_row(mut p, t, mut hits, x, y, w, "Dock Settings…", g.text, .OpenSettingsPage(.Appearance), true)
+}
+
+priv fn home_draw_properties_modal(mut p: Painter, m: Model, mut hits: Vec<Hit>, l: HomeLayout, index: u64) needs { GlSys } {
+    if index >= m.catalog.apps.len() { return }
+    let app: view AppEntry = m.catalog.apps[index]
+    let t: view Theme = m.theme
+    hits.clear()
+    let scrim = t.menu.scrim
+    painter_rect_rgba(mut p, rect(0.0, 0.0, l.w, l.h), 0.0, scrim.rgb, scrim.alpha)
+    ui_hit(mut hits, rect(0.0, 0.0, l.w, l.h), .CloseHomeOverlay)
+    let w = std.f32.min(440.0, l.w - 32.0)
+    let h: f32 = 344.0
+    let x = (l.w - w) * 0.5
+    let y = std.num.clamp((l.h - h) * 0.5, l.top_inset + 12.0, l.h - h - 12.0)
+    let card = rect(x, y, w, h)
+    let g = ground_panel(.Settings, t)
+    ui_sheet(mut p, t, card, 8.0, t.menu.background, t.controls.normal_border, t.controls.border_width)
+    ui_hit(mut hits, card, .Noop)
+
+    ui_app_icon(mut p, m, index, x + 40.0, y + 42.0, 44.0)
+    ui_clipped(mut p, rect(x + 74.0, y + 20.0, w - 128.0, 26.0), app.name, t.font.heading, g.text)
+    ui_clipped(mut p, rect(x + 74.0, y + 44.0, w - 128.0, 20.0), "Properties", t.font.body_small, g.subtext(t))
+    painter_rect_rgba(mut p, rect(x + 16.0, y + 76.0, w - 32.0, 1.0), 0.0, g.text, 0.14)
+
+    let cmd = if app.argv.is_empty() { "—" } else { std.text.join(app.argv, " ") }
+    let entry_path = if !app.desktop_path.is_empty() { app.desktop_path.clone() } else { "${app.id}.desktop" }
+    let kind_label = if app.desktop_path.contains("/.local/") || app.desktop_path.contains("/Desktop/") {
+        "Desktop Shortcut"
+    } else {
+        "Application"
+    }
+    let rows: Vec<(str, str)> = [
+        ("Name", app.name.clone()),
+        ("Command / Path", move cmd),
+        ("Type", move kind_label),
+        ("Desktop Entry", move entry_path),
+        ("File Size", m.home.properties_size.clone()),
+    ]
+    let ry = y + 86.0
+    for row in rows {
+        let r = rect(x + 16.0, ry, w - 32.0, 36.0)
+        ui_card(mut p, t, r, theme_card_rgb(t))
+        let rg = g.on(t, theme_card_rgb(t))
+        ui_clipped(mut p, rect(r.x + 12.0, r.y, 122.0, r.h), row.0, t.font.body_small, rg.subtext(t))
+        ui_clipped(mut p, rect(r.x + 138.0, r.y, r.w - 150.0, r.h), row.1, t.font.body_small, rg.text)
+        ry += 40.0
+    }
+    let close_r = rect(x + 16.0, y + h - 56.0, w - 32.0, 44.0)
+    ui_primary(mut p, t, close_r, "Close")
+    ui_hit(mut hits, close_r, .CloseHomeOverlay)
+}
+
 pub fn ui_home_draw(mut p: Painter, m: Model, mut hits: Vec<Hit>) needs { GlSys } {
-    let l = home_layout_compute(p.w,p.h,theme_bar_height(m.theme).to_f32())
-    let pages = home_pages(m,l)
-    // Once the curtain covers the grid, avoid rebuilding hundreds of glyphs on every shimmer frame.
+    let l = home_layout_compute_sized(p.w, p.h, theme_bar_height(m.theme).to_f32(), m.home.dock_size)
+    let pages = home_pages(m, l)
     if launch_opaque(m.launch) {
-        return ui_launch_draw_fullscreen(mut p,m,mut hits)
+        return ui_launch_draw_fullscreen(mut p, m, mut hits)
     }
     if m.home.pull_progress < 1.0 {
         p.opacity = 1.0 - m.home.pull_progress
-        home_draw_grid(mut p,m,mut hits,l,pages)
-        let amount = today_amount(m.home,l.w)
+        home_draw_grid(mut p, m, mut hits, l, pages)
+        let amount = today_amount(m.home, l.w)
         let opacity = p.opacity
         if amount < 1.0 {
-            p.opacity = opacity * (1.0-amount)
+            p.opacity = opacity * (1.0 - amount)
             let before = hits.len()
-            home_draw_dock(mut p,m,mut hits,l,pages)
+            home_draw_dock(mut p, m, mut hits, l, pages)
             if amount >= 0.5 { hits.truncate(before) }
         }
         if amount > 0.33 {
             p.opacity = opacity * today_fade(amount)
-            today_draw(mut p,m,mut hits,l)
+            today_draw(mut p, m, mut hits, l)
         }
         p.opacity = 1.0
+        if m.home.gesture is .Reorder | .GridDrag {
+            home_draw_drag_overlay(mut p, m, l)
+        }
     }
     if m.home.menu is .Some(index) && index < m.catalog.apps.len() {
-        home_draw_menu(mut p,m,mut hits,l,index)
+        home_draw_menu(mut p, m, mut hits, l, index)
+    } else {
+        match m.home.home_menu {
+            .Wallpaper { x, y } => home_draw_wallpaper_menu(mut p, m, mut hits, l, x, y),
+            .Trash => home_draw_trash_menu(mut p, m, mut hits, l),
+            .DockPrefs => home_draw_dock_prefs_menu(mut p, m, mut hits, l),
+            .Properties(index) => home_draw_properties_modal(mut p, m, mut hits, l, index),
+            .None => (),
+        }
     }
-    if m.home.pull_progress > 0.0 { ui_search_draw(mut p,m,mut hits,l) }
+    if m.home.pull_progress > 0.0 { ui_search_draw(mut p, m, mut hits, l) }
     if m.launch.active && !m.launch.card {
         let peak: f32 = if theme_is_light(m.theme) { 0.14 } else { 0.24 }
         let recess = peak * launch_fraction(m.launch) * m.launch.alpha
         let top = l.top_inset
-        painter_rect_rgba(mut p,rect(0.0,top,p.w,p.h-top),0.0,0x000000,recess)
-        ui_launch_draw_fullscreen(mut p,m,mut hits)
+        painter_rect_rgba(mut p, rect(0.0, top, p.w, p.h - top), 0.0, 0x000000, recess)
+        ui_launch_draw_fullscreen(mut p, m, mut hits)
     }
 }

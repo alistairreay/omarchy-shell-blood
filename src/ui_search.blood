@@ -113,7 +113,7 @@ pub fn ui_search_draw(mut p: Painter, m: Model, mut hits: Vec<Hit>, l: HomeLayou
     painter_rect_rgba(mut p,screen,0.0,t.palette.background,0.84)
     ui_hit(mut hits,screen,.CloseHomeOverlay)
     let field = rect(b.x,b.y,b.w-88.0,b.h)
-    ui_card(mut p,t,field,16.0,g.base)
+    ui_card(mut p,t,field,g.base)
     ui_hit(mut hits,field,.FocusSearch)
     let cx = b.x+21.0
     let cy = b.y+23.0
@@ -130,7 +130,7 @@ pub fn ui_search_draw(mut p: Painter, m: Model, mut hits: Vec<Hit>, l: HomeLayou
     }
     if m.home.search_field_focused {
         let width = std.f32.min(input.w,painter_text_width(mut p,m.search,17.0))
-        painter_rect(mut p,rect(input.x+width+1.0,b.y+14.0,2.0,22.0),1.0,accent)
+        ui_block(mut p,t,rect(input.x+width+1.0,b.y+14.0,2.0,22.0),1.0,accent)
     }
     let cancel = rect(field.x+field.w+6.0,b.y,82.0,b.h)
     painter_center(mut p,cancel,"Cancel",15.0,t.palette.foreground)
@@ -138,11 +138,11 @@ pub fn ui_search_draw(mut p: Painter, m: Model, mut hits: Vec<Hit>, l: HomeLayou
     let items = search_results(m)
     let title = if m.search.is_empty() { "Recents" } else if items.is_empty() { "No results" } else { "Results" }
     painter_label(mut p,rect(b.x+10.0,b.y+56.0,b.w-20.0,34.0),title,14.0,t.palette.foreground)
-    let bottom = if m.osk.visible { l.h - OSK_HEIGHT } else { l.h }
+    let bottom = if m.osk.visible { l.h - osk_height(m) } else { l.h }
     let limit = std.f32.max(1.0,std.f32.floor((bottom-b.y-106.0)/54.0)).to_u64()
     let n = std.num.min(items.len(),limit)
     if n > 0 {
-        ui_card(mut p,t,rect(b.x,b.y+92.0,b.w,54.0*n.to_f32()),18.0,g.base)
+        ui_card(mut p,t,rect(b.x,b.y+92.0,b.w,54.0*n.to_f32()),g.base)
     }
     for i in 0..n {
         let row = rect(b.x,b.y+92.0+i.to_f32()*54.0,b.w,54.0)

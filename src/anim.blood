@@ -24,6 +24,29 @@ pub fn spring_start(preset: Spring, pos: f32, target: f32, vel: f32) -> Spring {
     s
 }
 
+pub fn spring_start_motion(preset: Spring, pos: f32, target: f32, vel: f32, reduce_motion: bool) -> Spring {
+    if reduce_motion {
+        let s = preset
+        s.pos = target
+        s.target = target
+        s.vel = 0.0
+        s.active = false
+        return s
+    }
+    spring_start(preset, pos, target, vel)
+}
+
+pub fn motion_duration_ms(normal_ms: u64, reduce_motion: bool) -> u64 {
+    if reduce_motion { 0 } else { normal_ms }
+}
+
+pub fn ease_start_motion(from: f32, to: f32, start_ms: u64, duration_ms: u64, kind: EaseKind, reduce_motion: bool) -> EaseTrack {
+    if reduce_motion || duration_ms == 0 {
+        return EaseTrack { from: to, to, start_ms, duration_ms: 0, kind, value: to, active: false }
+    }
+    EaseTrack { from, to, start_ms, duration_ms, kind, value: from, active: from != to }
+}
+
 // Semi-implicit Euler with a bounded step even after missed callbacks.
 pub fn spring_tick(mut s: Spring, elapsed: f32) -> bool {
     if !s.active { return false }

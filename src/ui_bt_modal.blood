@@ -225,16 +225,19 @@ pub fn BtModalState.reset_on_close(mut s: BtModalState) {
 
 priv fn bt_row(mut p: Painter, t: Theme, panel: Ground, x: f32, y: f32, w: f32, index: u64, d: BtDevice, busy: bool, mut hits: Vec<Hit>) needs { GlSys } {
     let c = t.palette
-    let g = panel.on(t, theme_card_rgb(t))
+    let base = theme_card_rgb(t)
+    let light = theme_is_light(t)
+    let fill_bg = if d.connected { mix_rgb(base, c.accent, if light { 0.14 } else { 0.18 }) } else { base }
+    let g = panel.on(t, fill_bg)
     let r = rect(x, y, w, 56.0)
-    if d.connected { ui_outlined(mut p, t, r, 13.0, g.base, c.green) }
-    else { ui_card(mut p, t, r, 13.0, g.base) }
+    if d.connected { ui_framed(mut p, t, r, g.base, swatch(c.accent, 0.92), 1.5) }
+    else { ui_framed(mut p, t, r, g.base, swatch(g.text, 0.12), 1.0) }
     let raised = theme_elevated_rgb(t)
     let hue = if d.connected { c.cyan } else { c.accent }
     ui_pill(mut p, t, rect(x+10.0, y + 15.0, 42.0, 24.0), bt_icon_badge(d.icon), raised, hue, false)
     let (detail, color) = if d.connected {
         let text = if d.battery is .Some(level) { "Connected · $level%" } else { "Connected" }
-        (move text, g.hue(t, c.green))
+        (move text, g.hue(t, c.accent))
     } else if d.paired { ("Paired", g.hue(t, c.accent)) } else { (d.mac.clone(), g.subtext(t)) }
     ui_clipped(mut p, rect(x+60.0, y + 7.0, w-164.0, 23.0), bt_device_title(d), t.font.subtitle, g.text)
     ui_caption(mut p, rect(x+60.0, y + 30.0, w-164.0, 18.0), detail, t.font.body_small, color)
@@ -250,17 +253,18 @@ pub fn ui_bt_modal_draw(mut p: Painter, m: Model, mut hits: Vec<Hit>) needs { Gl
     let t: view Theme = m.theme
     let c = t.palette
     let g = ground_panel(.Control, t)
-    ui_header(mut p, t, g, mut hits, "Bluetooth", .ControlBack)
     let on = m.hw.bluetooth
-    let raised = theme_elevated_rgb(t)
     let s: view BtModalState = m.bt_modal
-    ui_pill(mut p, t, rect(p.w-180.0, 9.0, 48.0, 44.0), ui_toggle_state(on),
-        if on { raised } else { theme_card_rgb(t) }, if on { c.cyan } else { g.text }, on)
-    ui_hit(mut hits, rect(p.w-180.0, 9.0, 48.0, 44.0), .Bluetooth)
+    ui_subpage_header(mut p, t, g, mut hits, "Bluetooth", "UNTANGLING WIRES", .ControlBack, if on { 120.0 } else { 64.0 })
+    settings_draw_switch(mut p, t, g, p.w - 54.0, 28.0, on, false)
+    ui_hit(mut hits, rect(p.w - 60.0, 6.0, 52.0, 44.0), .Bluetooth)
     if !on { return ui_radio_off(mut p, t, g, mut hits, "Bluetooth", .Bluetooth) }
     let (label, hue) = if s.scanning { ("Stop", c.red) } else { ("Scan", c.accent) }
-    ui_pill(mut p, t, rect(p.w-126.0, 9.0, 64.0, 44.0), label, raised, hue, false)
-    ui_hit(mut hits, rect(p.w-126.0, 9.0, 64.0, 44.0), .BtToggleScan)
+    let scan_r = rect(p.w - 116.0, 12.0, 52.0, 30.0)
+    let scan_bg = theme_card_rgb(t)
+    ui_framed(mut p, t, scan_r, scan_bg, swatch(g.text, 0.16), 1.0)
+    ui_centered(mut p, scan_r, label, t.font.caption, theme_hue_on(t, hue, scan_bg))
+    ui_hit(mut hits, rect(p.w - 118.0, 6.0, 56.0, 44.0), .BtToggleScan)
     let status = ""
     if s.busy_mac is .Some(mac) {
         for d in s.devices {
@@ -273,11 +277,11 @@ pub fn ui_bt_modal_draw(mut p: Painter, m: Model, mut hits: Vec<Hit>) needs { Gl
         if s.scanning { status = "Scanning for devices..." }
         else if s.loading { status = "Loading devices..." }
     }
-    if s.error is .Some(error) { ui_notice(mut p, t, 54.0, error, c.red) }
-    else if !status.is_empty() { ui_notice(mut p, t, 54.0, status, c.cyan) }
-    else { ui_caption(mut p, rect(24.0, 54.0, 292.0, 26.0), "Scan to find new devices", t.font.body_small, g.subtext(t)) }
+    if s.error is .Some(error) { ui_notice(mut p, t, 58.0, error, c.red) }
+    else if !status.is_empty() { ui_notice(mut p, t, 58.0, status, c.cyan) }
+    else { painter_draw_text(mut p, rect(14.0, 60.0, p.w - 28.0, 18.0), "DEVICES", 9.5, g.subtext(t), false, true) }
     if s.devices.is_empty() && !s.scanning && !s.loading {
-        ui_centered(mut p, rect(30.0, 128.0, 280.0, 30.0), "No devices found", t.font.title, g.subtext(t))
+        ui_centered(mut p, rect(30.0, 128.0, p.w - 60.0, 30.0), "No devices found", t.font.title, g.subtext(t))
     }
     for slot in 0..5u64 {
         let index = s.page * 5 + slot

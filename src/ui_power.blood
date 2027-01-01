@@ -1,5 +1,27 @@
 namespace omarchy_shell
 
+// Centered crisp bordered Power Menu (matching Omarchy A 03_home_power_menu.png)
+// plus centered Clock Panel (matching Omarchy A 12_clock_panel.png).
+
+priv fn power_menu_icon(mut p: Painter, m: Model, index: u64, x: f32, y: f32, c: u32, bg: u32) {
+    match index {
+        0 => icon_lock(mut p, x, y, c, bg),
+        1 => {
+            // Log out arrow-from-box icon
+            painter_border_rgba(mut p, rect(x - 7.0, y - 6.0, 9.0, 12.0), 1.0, bg, 0.0, c, 1.0, 1.5)
+            painter_line(mut p, x - 1.0, y, x + 7.5, y, 1.6, c)
+            painter_line(mut p, x + 4.0, y - 3.5, x + 7.5, y, 1.6, c)
+            painter_line(mut p, x + 4.0, y + 3.5, x + 7.5, y, 1.6, c)
+        },
+        2 => icon_refresh(mut p, x, y, c),
+        3 => {
+            ui_arc(mut p, x, y + 1.0, 4.25, -4.25, 24, 1.6, c)
+            painter_line(mut p, x, y - 7.0, x, y + 1.0, 1.8, c)
+        },
+        _ => ui_omarchy_logo(mut p, x - 7.5, y - 7.5, 15.0, c),
+    }
+}
+
 pub fn ui_power_draw(mut p: Painter, m: Model, mut hits: Vec<Hit>) needs { GlSys } {
     let t: view Theme = m.theme
     let g = ground_panel(.Control,t)
@@ -7,30 +29,136 @@ pub fn ui_power_draw(mut p: Painter, m: Model, mut hits: Vec<Hit>) needs { GlSys
     if code == 0 {
         let choices: Vec<(str,UiAction)> = [
             ("Lock",.Lock),("Log out",.Power(POWER_LOGOUT)),("Restart",.Power(POWER_REBOOT)),
-            ("Power off",.Power(POWER_POWEROFF)),("Menu",.PowerMenuRoot),
+            ("Power off",.Power(POWER_POWEROFF)),("Omarchy Menu",.PowerMenuRoot),
         ]
         for i in 0..choices.len() {
-            let r = rect(12.0,12.0+i.to_f32()*57.0,p.w-24.0,52.0)
-            ui_pill(mut p,t,r,choices[i].0,theme_card_rgb(t),if i == 3 { t.palette.red } else { g.text },false)
-            ui_hit(mut hits,r,choices[i].1)
+            let r = rect(14.0, 14.0 + i.to_f32() * 54.0, p.w - 28.0, 50.0)
+            let ink = if i == 3 { g.hue(t, t.palette.red) } else { g.text }
+            power_menu_icon(mut p, m, i, r.x + 22.0, r.y + r.h * 0.5, ink, g.base)
+            ui_caption(mut p, rect(r.x + 48.0, r.y, r.w - 56.0, r.h), choices[i].0, std.f32.max(14.0, t.font.title), ink)
+            ui_hit(mut hits, r, choices[i].1)
         }
         return
     }
     let (title,detail) = match code {
         POWER_SUSPEND => ("Suspend?","Pause your session until you wake the device."),
-        POWER_REBOOT => ("Reboot?","Restart the device. Unsaved work may be lost."),
+        POWER_REBOOT => ("Restart?","Restart the device. Unsaved work may be lost."),
         POWER_LOGOUT => ("Log out?","End this session and close all applications."),
-        _ => ("Power Off?","Shut down the device. Unsaved work may be lost."),
+        _ => ("Power off?","Shut down the device. Unsaved work may be lost."),
     }
     let y = (p.h-158.0)*0.5
-    ui_centered(mut p,rect(12.0,y,p.w-24.0,44.0),title,t.font.heading,g.text)
-    ui_centered(mut p,rect(12.0,y+44.0,p.w-24.0,40.0),detail,t.font.body,g.subtext(t))
-    let w = (p.w-32.0)*0.5
-    let cancel = rect(12.0,y+104.0,w,54.0)
-    let confirm = rect(20.0+w,y+104.0,w,54.0)
-    ui_pill(mut p,t,cancel,"Cancel",theme_card_rgb(t),g.text,false)
-    ui_block(mut p,t,confirm,12.0,t.palette.red)
+    ui_centered(mut p,rect(14.0,y,p.w-28.0,44.0),title,t.font.heading,g.text)
+    ui_centered(mut p,rect(14.0,y+44.0,p.w-28.0,40.0),detail,t.font.body,g.subtext(t))
+    let w = (p.w-36.0)*0.5
+    let cancel = rect(14.0,y+104.0,w,50.0)
+    let confirm = rect(22.0+w,y+104.0,w,50.0)
+    ui_calm_choice(mut p, t, cancel, "Cancel", false)
+    ui_block(mut p,t,confirm,0.0,t.palette.red)
     ui_centered(mut p,confirm,"Confirm",t.font.subtitle,theme_ink_on(t,t.palette.red))
     ui_hit(mut hits,cancel,.CancelPower)
     ui_hit(mut hits,confirm,.ConfirmPower(code))
+}
+
+priv fn clock_panel_month(m: Model) -> (i32, i32) {
+    m.clock_browsing ?? (m.today.year, m.today.month)
+}
+
+priv fn clock_calendar_glyph(mut p: Painter, x: f32, y: f32, s: f32, c: u32) {
+    let w = 24.0 * s
+    let h = 22.0 * s
+    painter_border_rgba(mut p, rect(x - w * 0.5, y - h * 0.5 + 2.0 * s, w, h), 2.5 * s, c, 0.0, c, 1.0, 2.2 * s)
+    painter_rect(mut p, rect(x - w * 0.5, y - h * 0.5 + 2.0 * s, w, 6.0 * s), 1.0, c)
+    painter_rect(mut p, rect(x - 7.0 * s, y - h * 0.5 - 2.0 * s, 2.6 * s, 6.0 * s), 1.0, c)
+    painter_rect(mut p, rect(x + 4.4 * s, y - h * 0.5 - 2.0 * s, 2.6 * s, 6.0 * s), 1.0, c)
+    painter_rect(mut p, rect(x - 5.0 * s, y + 2.0 * s, 4.0 * s, 4.0 * s), 0.5, c)
+}
+
+pub fn ui_clock_panel_draw(mut p: Painter, m: Model, mut hits: Vec<Hit>) needs { GlSys } {
+    let t: view Theme = m.theme
+    let g = ground_panel(.Control, t)
+    let muted = g.subtext(t)
+    let s: view TodayState = m.today
+    let (by, bm) = clock_panel_month(m)
+
+    // Top centered header: calendar glyph + big "Month Day" (matching 12_clock_panel.png).
+    let headline = "${month_label(s.month)}  ${s.day}"
+    let head_size = painter_fitted(mut p, p.w - 92.0, headline, 34.0)
+    let hw = painter_text_width(mut p, headline, head_size)
+    let total_w = 34.0 + hw
+    let hx = (p.w - total_w) * 0.5
+    clock_calendar_glyph(mut p, hx + 14.0, 42.0, 1.0, g.text)
+    painter_draw_text(mut p, rect(hx + 36.0, 18.0, hw + 8.0, 48.0), headline, head_size, g.text, false, true)
+
+    // Year progress bar row: "2027  [====      ]  0%".
+    let total_days = if leap_year(s.year) { 366 } else { 365 }
+    let doy = std.num.clamp(day_of_year(s.year, s.month, s.day) - 1, 0, total_days)
+    let pct = (doy * 100) / total_days
+    let pad: f32 = 34.0
+    painter_label(mut p, rect(pad, 78.0, 46.0, 20.0), "${s.year}", 12.0, muted)
+    today_right(mut p, rect(p.w - pad - 44.0, 78.0, 44.0, 20.0), "$pct%", 12.0, muted)
+    let bar_x = pad + 52.0
+    let bar_w = std.f32.max(40.0, p.w - 2.0 * pad - 104.0)
+    today_meter(mut p, t, rect(bar_x, 86.0, bar_w, 4.0), pct, g.text, g.text)
+
+    // Calendar grid with ISO week numbers column + SUN..SAT columns (matching 12_clock_panel.png).
+    let grid_x = pad
+    let grid_w = p.w - 2.0 * pad
+    let wk_w: f32 = 38.0
+    let days_x = grid_x + wk_w + 10.0
+    let col_w = (grid_w - wk_w - 10.0) / 7.0
+    let head_y: f32 = 114.0
+    painter_center(mut p, rect(grid_x, head_y, wk_w, 20.0), "W", 10.0, muted)
+    let sun_cols = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"]
+    for c in 0..7u64 {
+        painter_center(mut p, rect(days_x + c.to_f32() * col_w, head_y, col_w, 20.0), sun_cols[c], 10.0, muted)
+    }
+    painter_rect_rgba(mut p, rect(grid_x + wk_w + 4.0, head_y + 24.0, 1.0 / p.scale, 232.0), 0.0, g.text, 0.14)
+
+    // Sunday-start offset: month_start returns 0=Mon..6=Sun, so Sun=0..Sat=6 is (month_start + 1) % 7.
+    let first_sun = (month_start(by, bm) + 1) % 7
+    let cur_days = month_days(by, bm)
+    let (py, pm) = step_month(by, bm, -1)
+    let prev_days = month_days(py, pm)
+    let (ny, nm) = step_month(by, bm, 1)
+    let row_h: f32 = 38.0
+    let row0_y: f32 = 142.0
+    for row in 0..6i32 {
+        let ry = row0_y + row.to_f32() * row_h
+        // Use Thursday of this row (col 4) for the ISO week number.
+        let thu_off = row * 7 + 4 - first_sun + 1
+        let (wy, wm, wd) = if thu_off < 1 { (py, pm, prev_days + thu_off) }
+            else if thu_off > cur_days { (ny, nm, thu_off - cur_days) }
+            else { (by, bm, thu_off) }
+        let wk = iso_week_number(wy, wm, wd)
+        painter_center(mut p, rect(grid_x, ry, wk_w, row_h), "$wk", 11.5, muted)
+        for col in 0..7i32 {
+            let cell_d = row * 7 + col - first_sun + 1
+            let in_cur = cell_d >= 1 && cell_d <= cur_days
+            let disp = if cell_d < 1 { prev_days + cell_d } else if cell_d > cur_days { cell_d - cur_days } else { cell_d }
+            let box_r = rect(days_x + col.to_f32() * col_w, ry + 3.0, col_w, row_h - 6.0)
+            let is_today = in_cur && by == s.year && bm == s.month && cell_d == s.day
+            if is_today {
+                painter_border_rgba(mut p, rect_inset(box_r, 2.0), 0.0, g.text, 0.08, g.text, 0.72, 1.0)
+                painter_center(mut p, box_r, "$disp", 13.5, g.text)
+            } else {
+                let ink = if in_cur { g.text } else { g.faint() }
+                painter_center(mut p, box_r, "$disp", 13.0, ink)
+            }
+        }
+    }
+
+    // Bottom footer: <   JANUARY 2027   >
+    let fy = p.h - 54.0
+    let prev_r = rect(pad - 6.0, fy, 44.0, 44.0)
+    let next_r = rect(p.w - pad - 38.0, fy, 44.0, 44.0)
+    for d in [-4.5f32, 4.5f32] {
+        painter_line(mut p, prev_r.x + 24.0, fy + 22.0 + d, prev_r.x + 19.0, fy + 22.0, 1.6, g.text)
+        painter_line(mut p, next_r.x + 20.0, fy + 22.0 + d, next_r.x + 25.0, fy + 22.0, 1.6, g.text)
+    }
+    ui_hit(mut hits, prev_r, .ClockPrev)
+    ui_hit(mut hits, next_r, .ClockNext)
+    let foot_label = "${std.text.upper(month_label(bm))} $by"
+    let mid_r = rect(prev_r.x + prev_r.w + 8.0, fy, next_r.x - (prev_r.x + prev_r.w + 16.0), 44.0)
+    painter_center(mut p, mid_r, foot_label, 12.0, muted)
+    ui_hit(mut hits, mid_r, .ClockReset)
 }

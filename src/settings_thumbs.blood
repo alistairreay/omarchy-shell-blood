@@ -1,0 +1,301 @@
+namespace omarchy_shell
+
+priv const THUMB_W: u32 = 320
+priv const THUMB_H: u32 = 240
+priv const THUMB_BYTES: u64 = 307200
+priv const THUMB_SLOTS: u64 = 64
+priv const THUMB_MAX_INFLIGHT: u32 = 4
+
+priv struct ThumbJob {
+    priv gen: u64, priv slot: u32, priv path: str,
+}
+priv struct ThumbResult {
+    priv gen: u64, priv slot: u32, priv path: str = "",
+    priv w: u32 = THUMB_W, priv h: u32 = THUMB_H, priv pixels: Vec<u8>,
+}
+
+priv fn thumb_run(ep: ThumbEndpoints) needs { ImgSys,OsSys } {
+    loop {
+        let job = ep.jobs.recv() ?? break
+        let gen = job.gen
+        if !(ep.latest.with_mutex { mut live => live == gen }) { continue }
+        let pixels = Vec.filled<u8>(THUMB_BYTES,0)
+        let n = ImgSys.decode_thumb_rgba(std.bytes.of_str(job.path),THUMB_W,THUMB_H,mut pixels.slice_mut(0,THUMB_BYTES))
+        if ep.jobs.is_closed() { return }
+        if n != THUMB_BYTES.to_i32() { pixels = [] }
+        // Publish under the generation lock so cancellation can drain the
+        // queue once. No pixels can arrive after that drain for this page.
+        let sent = ep.latest.with_mutex { mut live =>
+            if live != gen { false } else {
+                let result = ThumbResult { gen,slot:job.slot,path:move job.path,pixels:std.mem.take(mut pixels) }
+                ep.results.try_send(move result).is_ok()
+            }
+        }
+        if sent { OsSys.wake_signal() }
+    }
+}
+
+priv fn settings_visible(s: Shell,page: SettingsPage) -> bool {
+    shell_has(s,.Settings) && s.model.settings.page == page &&
+        !settings_list(s.model,settings_card(s.model,s.model.home.w,s.model.home.h))
+}
+
+priv fn thumb_window(s: Shell) -> u64 {
+    for h in s.hosts { if h.kind == .Settings { return h.renderer.gl_win } }
+    0
+}
+
+priv fn thumb_ensure_slots(mut a: SettingsState) {
+    while a.thumb_slot_paths.len() < THUMB_SLOTS { a.thumb_slot_paths.push("") }
+}
+
+pub fn settings_thumb_slot(a: SettingsState, path: str) -> Option<u32> {
+    if path.is_empty() { return .None }
+    a.thumb_path_map.lookup(path)
+}
+
+priv fn thumb_sync_uploaded(mut a: SettingsState) {
+    a.uploaded.clear()
+    let total = a.backgrounds.len()
+    let start = if total <= 32 || a.thumb_start >= total { 0u64 } else { a.thumb_start }
+    let end = std.num.min(start + 32, total)
+    for i in start..end {
+        let p: view str = a.backgrounds[i]
+        if !p.is_empty() && a.thumb_path_map.contains(p) {
+            a.uploaded.push(i)
+        }
+    }
+}
+
+priv fn thumb_reset(mut s: Shell) needs { GlSys } {
+    let win = thumb_window(s)
+    if win != 0 { GlSys.destroy_thumbs(c_u64(win)) }
+    s.model.settings.thumb_gen += 1
+    s.model.settings.uploaded.clear()
+    s.model.settings.thumb_slot_paths.clear()
+    s.model.settings.thumb_path_map = Map.new<str, u32>()
+    s.model.settings.thumb_failed = std.Set.new<str>()
+    s.model.settings.thumb_start = 0
+    s.model.settings.revision += 1
+}
+
+// Keep all uploaded GL thumbnail textures across theme/tab switches; bump generation
+// so any in-flight jobs from a prior page/scroll are discarded cleanly.
+priv fn thumb_reconcile(mut s: Shell) {
+    thumb_ensure_slots(mut s.model.settings)
+    s.model.settings.thumb_gen += 1
+    s.model.settings.thumb_failed = std.Set.new<str>()
+    let total = s.model.settings.backgrounds.len()
+    if total <= 32 || s.model.settings.thumb_start >= total { s.model.settings.thumb_start = 0 }
+    thumb_sync_uploaded(mut s.model.settings)
+    s.model.settings.revision += 1
+}
+
+priv fn thumb_push_unique(mut list: Vec<str>, mut seen: std.Set<str>, path: str) {
+    if path.is_empty() || list.len() >= THUMB_SLOTS { return }
+    if seen.insert(path.clone()) { list.push(path.clone()) }
+}
+
+priv fn thumb_append_themes(a: SettingsState, mut list: Vec<str>, mut seen: std.Set<str>) {
+    for t in a.themes { thumb_push_unique(mut list, mut seen, t.bg_path.clone()) }
+}
+
+priv fn thumb_append_bgs(a: SettingsState, mut list: Vec<str>, mut seen: std.Set<str>) {
+    let total = a.backgrounds.len()
+    let start = if total <= 32 || a.thumb_start >= total { 0u64 } else { a.thumb_start }
+    let end = std.num.min(start + 32, total)
+    for i in start..end { thumb_push_unique(mut list, mut seen, a.backgrounds[i].clone()) }
+}
+
+priv fn thumb_append_icons(a: SettingsState, mut list: Vec<str>, mut seen: std.Set<str>) {
+    for p in a.icon_previews { thumb_push_unique(mut list, mut seen, p.clone()) }
+}
+
+// Prioritize visible active-page paths first, then prefetch other tabs into spare slots
+// of the 64-slot pool (23 themes + 3 icons + up to 38 wallpapers fit simultaneously).
+priv fn thumb_desired_paths(a: SettingsState) -> (Vec<str>, std.Set<str>) {
+    let list: Vec<str> = []
+    let seen = std.Set.new<str>()
+    let primary = std.Set.new<str>()
+    match a.page {
+        .Background => {
+            thumb_append_bgs(a, mut list, mut seen)
+            for p in list { let _ = primary.insert(p.clone()) }
+            thumb_append_themes(a, mut list, mut seen)
+            thumb_append_icons(a, mut list, mut seen)
+        },
+        .Appearance => {
+            thumb_append_icons(a, mut list, mut seen)
+            for p in list { let _ = primary.insert(p.clone()) }
+            thumb_append_themes(a, mut list, mut seen)
+            thumb_append_bgs(a, mut list, mut seen)
+        },
+        _ => {
+            thumb_append_themes(a, mut list, mut seen)
+            for p in list { let _ = primary.insert(p.clone()) }
+            thumb_append_bgs(a, mut list, mut seen)
+            thumb_append_icons(a, mut list, mut seen)
+        },
+    }
+    (move list, move primary)
+}
+
+priv fn thumb_alloc_slot(a: SettingsState, protect: std.Set<str>, busy_slots: Vec<u32>) -> Option<u32> {
+    for i in 0..THUMB_SLOTS {
+        let slot = i.to_u32()
+        if busy_slots.contains(slot) { continue }
+        if i >= a.thumb_slot_paths.len() || a.thumb_slot_paths[i].is_empty() { return .Some(slot) }
+    }
+    for i in 0..THUMB_SLOTS {
+        let slot = i.to_u32()
+        if busy_slots.contains(slot) { continue }
+        let cur: view str = a.thumb_slot_paths[i]
+        if !protect.contains(cur) { return .Some(slot) }
+    }
+    .None
+}
+
+priv fn thumb_accept(mut s: Shell, move result: ThumbResult) -> bool needs { GlSys } {
+    if !shell_has(s,.Settings) || result.gen != s.model.settings.thumb_gen
+        || result.slot.to_u64() >= THUMB_SLOTS { return false }
+    if result.pixels.len() != THUMB_BYTES {
+        if !result.path.is_empty() { let _ = s.model.settings.thumb_failed.insert(result.path.clone()) }
+        return false
+    }
+    let win = thumb_window(s)
+    if win == 0 || GlSys.upload_thumb(c_u64(win),result.slot,result.pixels,result.w,result.h) != 1 { return false }
+    thumb_ensure_slots(mut s.model.settings)
+    let idx = result.slot.to_u64()
+    let prev = s.model.settings.thumb_slot_paths[idx].clone()
+    if !prev.is_empty() && prev != result.path {
+        if s.model.settings.thumb_path_map.lookup(prev) == .Some(result.slot) {
+            let _ = s.model.settings.thumb_path_map.remove(prev)
+        }
+    }
+    s.model.settings.thumb_slot_paths[idx] = result.path.clone()
+    if !result.path.is_empty() {
+        s.model.settings.thumb_path_map.insert(result.path.clone(), result.slot)
+    }
+    thumb_sync_uploaded(mut s.model.settings)
+    s.model.settings.revision += 1
+    if settings_visible(s,.Theme) || settings_visible(s,.Background) || settings_visible(s,.Appearance) {
+        shell_dirty(mut s,.Settings)
+    }
+    true
+}
+
+// Pipeline up to 4 thumbnail decodes/uploads per frame and preload as soon as
+// Settings opens. Retain the 64-slot GL pool across tab switches; release on close.
+priv fn thumb_update(mut s: Shell,mut worker: SettingsThumbWorker) needs { GlSys } {
+    let active = shell_has(s,.Settings) && thumb_window(s) != 0
+    if !active && worker.gen == s.model.settings.thumb_gen {
+        if worker.in_flight == 0 && s.model.settings.thumb_path_map.is_empty() { return }
+        thumb_reset(mut s)
+    }
+    if active && settings_visible(s,.Background) {
+        let pane = settings_pane(settings_card(s.model,s.model.home.w,s.model.home.h))
+        let cols = settings_cols(.Background,pane)
+        let step = wallpaper_height(settings_body(s.model,pane),cols)+12.0
+        let first = (std.f32.max(0.0,s.model.settings.scroll_y-70.0)/step).to_u64()*cols
+        let start = if s.model.settings.backgrounds.len() <= 32 { 0u64 } else { first/16*16 }
+        if start != s.model.settings.thumb_start {
+            s.model.settings.thumb_start = start
+            thumb_reconcile(mut s)
+            shell_dirty(mut s,.Settings)
+        }
+    }
+    let gen = s.model.settings.thumb_gen
+    if worker.gen != gen {
+        worker.gen = gen
+        worker.latest.with_mutex { mut live => live = gen }
+        worker.in_flight = 0
+        worker.inflight_paths.clear()
+        worker.inflight_slots.clear()
+    }
+    let accepted: u32 = 0
+    while accepted < THUMB_MAX_INFLIGHT && worker.results.try_recv() is .Ok(result) {
+        if result.gen != gen || !active { continue }
+        if worker.in_flight > 0 { worker.in_flight -= 1 }
+        let rpath = result.path.clone()
+        let rslot = result.slot
+        worker.inflight_paths.retain { p => p != rpath }
+        worker.inflight_slots.retain { sl => sl != rslot }
+        let _ = thumb_accept(mut s,move result)
+        accepted += 1
+    }
+    if !active { return }
+    thumb_ensure_slots(mut s.model.settings)
+    let (desired, primary) = thumb_desired_paths(s.model.settings)
+    for path in desired {
+        if worker.in_flight >= THUMB_MAX_INFLIGHT { break }
+        if s.model.settings.thumb_path_map.contains(path)
+            || s.model.settings.thumb_failed.contains(path)
+            || worker.inflight_paths.contains(path) { continue }
+        let .Some(slot) = thumb_alloc_slot(s.model.settings, primary, worker.inflight_slots) else { break }
+        let job = ThumbJob { gen, slot, path: path.clone() }
+        if worker.jobs.try_send(move job).is_ok() {
+            worker.in_flight += 1
+            worker.inflight_paths.push(path.clone())
+            worker.inflight_slots.push(slot)
+        } else { break }
+    }
+}
+
+pub linear struct SettingsThumbWorker {
+    priv gen: u64 = 0, priv in_flight: u32 = 0,
+    priv inflight_paths: Vec<str> = [],
+    priv inflight_slots: Vec<u32> = [],
+    priv latest: std.sync.Shared<std.sync.Mutex<u64>>,
+    priv jobs: std.sync.Channel<ThumbJob>,
+    priv results: std.sync.Channel<ThumbResult>,
+    priv thread: std.sys.Thread<()>,
+}
+
+priv linear struct ThumbEndpoints {
+    priv latest: std.sync.Shared<std.sync.Mutex<u64>>,
+    priv jobs: std.sync.Receiver<ThumbJob>,
+    priv results: std.sync.Sink<ThumbResult>,
+}
+
+priv fn thumb_release(move ep: ThumbEndpoints) {
+    let ThumbEndpoints { jobs, results, latest } = move ep
+    std.sync.Shared.release_mutex(move latest)
+    std.sync.Receiver.release(move jobs)
+    std.sync.Sink.release(move results)
+}
+
+pub fn thumb_worker_start() -> Option<SettingsThumbWorker> needs { std.sys.Threads, OsSys, ImgSys } {
+    let jobs = std.sync.Channel.new<ThumbJob>(0)
+    let results = std.sync.Channel.new<ThumbResult>(0)
+    let receiver = jobs.with_receiver { rx => rx.share() }
+    let latest = std.sync.Shared.new_mutex<u64>(0)
+    let ep = ThumbEndpoints { latest:latest.share(), jobs: move receiver, results: results.sink() }
+    let options = std.sys.Thread.Options { name: .Some("wall-thumb") }
+    match std.sys.Thread.spawn(move ep, options, { move arg =>
+        let ends = move arg
+        thumb_run(ends)
+        thumb_release(move ends)
+    }) {
+        .Ok(thread) => .Some(SettingsThumbWorker { latest:move latest, jobs: move jobs, results: move results, thread: move thread }),
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move err
+            let ends = move arg
+            thumb_release(move ends)
+            std.sync.Shared.release_mutex(move latest)
+            std.sync.Channel.release(move jobs)
+            std.sync.Channel.release(move results)
+            .None
+        },
+    }
+}
+
+pub fn thumb_worker_stop(move worker: SettingsThumbWorker) {
+    let SettingsThumbWorker { jobs, results, latest, thread, .. } = move worker
+    latest.with_mutex { mut live => live = 0 }
+    std.sync.Shared.release_mutex(move latest)
+    jobs.close()
+    results.close()
+    std.sys.Thread.join(move thread)
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move results)
+}

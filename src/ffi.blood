@@ -44,6 +44,7 @@ pub const WL_EV_TOPLEVEL_STATE: i32 = 33
 pub const WL_EV_TOPLEVEL_DONE: i32 = 34
 pub const WL_EV_TOPLEVEL_CLOSED: i32 = 35
 pub const WL_EV_TOPLEVEL_FINISHED: i32 = 36
+pub const WL_EV_GAMMA_FAILED: i32 = 37
 
 // Known Wayland global interface IDs passed in `WL_EV_GLOBAL.a`
 pub const WL_IFACE_COMPOSITOR: u32 = 1
@@ -92,6 +93,10 @@ pub const OS_POLLERR: i16 = 8
 pub const OS_POLLHUP: i16 = 16
 pub const OS_POLLNVAL: i16 = 32
 
+pub const OS_SIGINT: i32 = 2
+pub const OS_SIGKILL: i32 = 9
+pub const OS_SIGTERM: i32 = 15
+
 @repr(C) @derive(Copy)
 pub struct WlEvent {
     pub kind: i32,
@@ -102,8 +107,8 @@ pub struct WlEvent {
     pub u3: u32,
     pub f0: f32,
     pub f1: f32,
-    pub handle: u64,
-    pub tag: u64,
+    pub handle: std.ffi.CU64,
+    pub tag: std.ffi.CU64,
 }
 
 pub fn wl_event_zero() -> WlEvent {
@@ -116,8 +121,8 @@ pub fn wl_event_zero() -> WlEvent {
         u3: 0,
         f0: 0.0,
         f1: 0.0,
-        handle: 0,
-        tag: 0,
+        handle: c_u64(0),
+        tag: c_u64(0),
     }
 }
 
@@ -259,89 +264,91 @@ pub fn ft_metrics_zero() -> FtMetrics {
 
 pub shareable extern service WlSys {
     fn init() -> i32 = "omarchy_wl_init"
-    fn connect(use_env_socket: i32, display_path: [u8]) -> u64 = "omarchy_wl_connect"
-    fn disconnect(dpy: u64) -> () = "omarchy_wl_disconnect"
-    fn get_fd(dpy: u64) -> i32 = "omarchy_wl_get_fd"
-    fn flush(dpy: u64) -> i32 = "omarchy_wl_flush"
-    fn prepare_read(dpy: u64) -> i32 = "omarchy_wl_prepare_read"
-    fn read_events(dpy: u64) -> i32 = "omarchy_wl_read_events"
-    fn cancel_read(dpy: u64) -> () = "omarchy_wl_cancel_read"
-    fn dispatch_pending(dpy: u64) -> i32 = "omarchy_wl_dispatch_pending"
+    fn connect(use_env_socket: i32, display_path: [u8]) -> std.ffi.CU64 = "omarchy_wl_connect"
+    fn disconnect(dpy: std.ffi.CU64) -> () = "omarchy_wl_disconnect"
+    fn get_fd(dpy: std.ffi.CU64) -> i32 = "omarchy_wl_get_fd"
+    fn flush(dpy: std.ffi.CU64) -> i32 = "omarchy_wl_flush"
+    fn prepare_read(dpy: std.ffi.CU64) -> i32 = "omarchy_wl_prepare_read"
+    fn read_events(dpy: std.ffi.CU64) -> i32 = "omarchy_wl_read_events"
+    fn cancel_read(dpy: std.ffi.CU64) -> () = "omarchy_wl_cancel_read"
+    fn dispatch_pending(dpy: std.ffi.CU64) -> i32 = "omarchy_wl_dispatch_pending"
     fn poll_event(mut ev: WlEvent) -> i32 = "omarchy_wl_poll_event"
 
-    fn get_registry(dpy: u64) -> u64 = "omarchy_wl_get_registry"
-    fn display_sync(dpy: u64, cb_kind: i32, tag: u64) -> i32 = "omarchy_wl_display_sync"
-    fn bind_global(registry: u64, name: u32, iface_id: u32, version: u32) -> u64 = "omarchy_wl_bind_global"
-    fn proxy_destroy(proxy: u64) -> () = "omarchy_wl_proxy_destroy"
-    fn proxy_version(proxy: u64) -> u32 = "omarchy_wl_proxy_version"
+    fn get_registry(dpy: std.ffi.CU64) -> std.ffi.CU64 = "omarchy_wl_get_registry"
+    fn display_sync(dpy: std.ffi.CU64, cb_kind: i32, tag: std.ffi.CU64) -> i32 = "omarchy_wl_display_sync"
+    fn bind_global(registry: std.ffi.CU64, name: u32, iface_id: u32, version: u32) -> std.ffi.CU64 = "omarchy_wl_bind_global"
+    fn proxy_destroy(proxy: std.ffi.CU64) -> () = "omarchy_wl_proxy_destroy"
+    fn proxy_version(proxy: std.ffi.CU64) -> u32 = "omarchy_wl_proxy_version"
 
-    fn toplevel_get_title(handle: u64, mut out: [u8]) -> i32 = "omarchy_wl_toplevel_get_title"
-    fn toplevel_get_app_id(handle: u64, mut out: [u8]) -> i32 = "omarchy_wl_toplevel_get_app_id"
-    fn toplevel_activate(handle: u64, seat: u64) -> () = "omarchy_wl_toplevel_activate"
-    fn toplevel_set_minimized(handle: u64, minimized: i32) -> () = "omarchy_wl_toplevel_set_minimized"
-    fn toplevel_close(handle: u64) -> () = "omarchy_wl_toplevel_close"
-    fn toplevel_destroy(handle: u64) -> () = "omarchy_wl_toplevel_destroy"
-    fn gamma_set_temp(mgr: u64, output: u64, kelvin: u32) -> i32 = "omarchy_wl_gamma_set_temp"
+    fn toplevel_get_title(handle: std.ffi.CU64, mut out: [u8]) -> i32 = "omarchy_wl_toplevel_get_title"
+    fn toplevel_get_app_id(handle: std.ffi.CU64, mut out: [u8]) -> i32 = "omarchy_wl_toplevel_get_app_id"
+    fn toplevel_activate(handle: std.ffi.CU64, seat: std.ffi.CU64) -> () = "omarchy_wl_toplevel_activate"
+    fn toplevel_set_minimized(handle: std.ffi.CU64, minimized: i32) -> () = "omarchy_wl_toplevel_set_minimized"
+    fn toplevel_close(handle: std.ffi.CU64) -> () = "omarchy_wl_toplevel_close"
+    fn toplevel_destroy(handle: std.ffi.CU64) -> () = "omarchy_wl_toplevel_destroy"
+    fn gamma_set_temp(mgr: std.ffi.CU64, output: std.ffi.CU64, kelvin: u32) -> i32 = "omarchy_wl_gamma_set_temp"
     fn gamma_kelvin_rgb(kelvin: u32, mut rgb: [f32]) -> () = "omarchy_wl_gamma_rgb_slice"
     fn kb_key_utf32(evdev_key: u32) -> u32 = "omarchy_wl_kb_key_utf32"
     fn kb_mods() -> u32 = "omarchy_wl_kb_mods"
-    fn layer_set_margin(surface: u64, top: i32, right: i32, bottom: i32, left: i32) -> () = "omarchy_wl_layer_set_margin"
-    fn layer_set_layer(surface: u64, layer: u32) -> () = "omarchy_wl_layer_set_layer"
+    fn layer_set_margin(surface: std.ffi.CU64, top: i32, right: i32, bottom: i32, left: i32) -> () = "omarchy_wl_layer_set_margin"
+    fn layer_set_layer(surface: std.ffi.CU64, layer: u32) -> () = "omarchy_wl_layer_set_layer"
 
-    fn output_release(output: u64) -> () = "omarchy_wl_output_release"
-    fn seat_release(seat: u64) -> () = "omarchy_wl_seat_release"
-    fn seat_get_pointer(seat: u64) -> u64 = "omarchy_wl_seat_get_pointer"
-    fn seat_get_touch(seat: u64) -> u64 = "omarchy_wl_seat_get_touch"
-    fn seat_get_keyboard(seat: u64) -> u64 = "omarchy_wl_seat_get_keyboard"
-    fn pointer_release(ptr: u64) -> () = "omarchy_wl_pointer_release"
-    fn touch_release(touch: u64) -> () = "omarchy_wl_touch_release"
-    fn keyboard_release(kb: u64) -> () = "omarchy_wl_keyboard_release"
+    fn output_release(output: std.ffi.CU64) -> () = "omarchy_wl_output_release"
+    fn seat_release(seat: std.ffi.CU64) -> () = "omarchy_wl_seat_release"
+    fn seat_get_pointer(seat: std.ffi.CU64) -> std.ffi.CU64 = "omarchy_wl_seat_get_pointer"
+    fn seat_get_touch(seat: std.ffi.CU64) -> std.ffi.CU64 = "omarchy_wl_seat_get_touch"
+    fn seat_get_keyboard(seat: std.ffi.CU64) -> std.ffi.CU64 = "omarchy_wl_seat_get_keyboard"
+    fn pointer_release(ptr: std.ffi.CU64) -> () = "omarchy_wl_pointer_release"
+    fn touch_release(touch: std.ffi.CU64) -> () = "omarchy_wl_touch_release"
+    fn keyboard_release(kb: std.ffi.CU64) -> () = "omarchy_wl_keyboard_release"
 
-    fn create_surface(compositor: u64) -> u64 = "omarchy_wl_create_surface"
-    fn destroy_surface(surface: u64) -> () = "omarchy_wl_destroy_surface"
-    fn surface_set_buffer_scale(surface: u64, scale: i32) -> () = "omarchy_wl_surface_set_buffer_scale"
-    fn surface_set_opaque_rect(compositor: u64, surface: u64, w: i32, h: i32) -> () = "omarchy_wl_surface_set_opaque_rect"
-    fn surface_set_empty_input_rect(compositor: u64, surface: u64) -> () = "omarchy_wl_surface_set_empty_input_rect"
+    fn create_surface(compositor: std.ffi.CU64) -> std.ffi.CU64 = "omarchy_wl_create_surface"
+    fn destroy_surface(surface: std.ffi.CU64) -> () = "omarchy_wl_destroy_surface"
+    fn surface_set_buffer_scale(surface: std.ffi.CU64, scale: i32) -> () = "omarchy_wl_surface_set_buffer_scale"
+    fn surface_set_opaque_rect(compositor: std.ffi.CU64, surface: std.ffi.CU64, w: i32, h: i32) -> () = "omarchy_wl_surface_set_opaque_rect"
+    fn surface_set_empty_input_rect(compositor: std.ffi.CU64, surface: std.ffi.CU64) -> () = "omarchy_wl_surface_set_empty_input_rect"
     fn trace_panel_begin() -> i32 = "omarchy_wl_trace_panel_begin"
     fn trace_panel_end() -> i32 = "omarchy_wl_trace_panel_end"
+    fn trace_scrim_commits() -> i32 = "omarchy_wl_trace_scrim_commits"
     fn verify_scrim() -> i32 = "omarchy_wl_verify_scrim"
     fn trace_begin(version: u32) -> i32 = "omarchy_wl_trace_begin"
     fn trace_frame(frame: i32, damage: [i32]) -> i32 = "omarchy_wl_trace_frame"
+    fn trace_zone(height: u32, zone: i32) -> i32 = "omarchy_wl_trace_zone"
     fn trace_layer(commits: i32, sizes: i32, bottom: i32) -> i32 = "omarchy_wl_trace_layer"
     fn trace_end(commits: i32) -> i32 = "omarchy_wl_trace_end"
-    fn wallpaper_frame(surface: u64, tag: u64) -> i32 = "omarchy_wl_wallpaper_frame"
-    fn get_viewport(manager: u64, surface: u64) -> u64 = "omarchy_wl_get_viewport"
-    fn viewport_destination(vp: u64, w: i32, h: i32) -> () = "omarchy_wl_viewport_destination"
-    fn viewporter_destroy(manager: u64) -> () = "omarchy_wl_viewporter_destroy"
-    fn viewport_destroy(vp: u64) -> () = "omarchy_wl_viewport_destroy"
-    fn shm_create_argb_buffer(shm: u64, fd: i32, w: i32, h: i32, tag: u64) -> u64 = "omarchy_wl_shm_create_argb_buffer"
-    fn surface_attach_null(surface: u64) -> () = "omarchy_wl_surface_attach_null"
-    fn layer_unmap(layer: u64, surface: u64) -> () = "omarchy_wl_layer_unmap"
-    fn scrim_create(manager: u64, surface: u64, shm: u64, tag: u64) -> u64 = "omarchy_wl_scrim_create"
-    fn scrim_present(handle: u64, surface: u64, w: i32, h: i32, rgb: u32, alpha: f32) -> i32 = "omarchy_wl_scrim_present"
-    fn scrim_reset(handle: u64) -> () = "omarchy_wl_scrim_reset"
-    fn scrim_destroy(handle: u64) -> () = "omarchy_wl_scrim_destroy"
-    fn shm_create_buffer(shm: u64, fd: i32, w: i32, h: i32, tag: u64) -> u64 = "omarchy_wl_shm_create_buffer"
-    fn shm_commit_damage(compositor: u64, surface: u64, buf: u64, w: i32, h: i32, scale: i32, dx: i32, dy: i32, dw: i32, dh: i32, opaque_already_set: i32) -> () = "omarchy_wl_shm_commit_damage"
-    fn buffer_destroy(buf: u64) -> () = "omarchy_wl_buffer_destroy"
-    fn vkbd_create(mgr: u64, seat: u64) -> u64 = "omarchy_wl_vkbd_create"
-    fn vkbd_keymap(vkbd: u64, fmt: u32, fd: i32, size: u32) -> () = "omarchy_wl_vkbd_keymap"
-    fn vkbd_key(vkbd: u64, time: u32, key: u32, state: u32) -> () = "omarchy_wl_vkbd_key"
-    fn vkbd_modifiers(vkbd: u64, depressed: u32, latched: u32, locked: u32, group: u32) -> () = "omarchy_wl_vkbd_modifiers"
-    fn vkbd_destroy(vkbd: u64) -> () = "omarchy_wl_vkbd_destroy"
-    fn surface_frame(surface: u64, host_id: u64) -> () = "omarchy_wl_surface_frame"
-    fn surface_commit(surface: u64) -> () = "omarchy_wl_surface_commit"
+    fn wallpaper_frame(surface: std.ffi.CU64, tag: std.ffi.CU64) -> i32 = "omarchy_wl_wallpaper_frame"
+    fn get_viewport(manager: std.ffi.CU64, surface: std.ffi.CU64) -> std.ffi.CU64 = "omarchy_wl_get_viewport"
+    fn viewport_destination(vp: std.ffi.CU64, w: i32, h: i32) -> () = "omarchy_wl_viewport_destination"
+    fn viewporter_destroy(manager: std.ffi.CU64) -> () = "omarchy_wl_viewporter_destroy"
+    fn viewport_destroy(vp: std.ffi.CU64) -> () = "omarchy_wl_viewport_destroy"
+    fn shm_create_argb_buffer(shm: std.ffi.CU64, fd: i32, w: i32, h: i32, tag: std.ffi.CU64) -> std.ffi.CU64 = "omarchy_wl_shm_create_argb_buffer"
+    fn surface_attach_null(surface: std.ffi.CU64) -> () = "omarchy_wl_surface_attach_null"
+    fn layer_unmap(layer: std.ffi.CU64, surface: std.ffi.CU64) -> () = "omarchy_wl_layer_unmap"
+    fn scrim_create(manager: std.ffi.CU64, surface: std.ffi.CU64, shm: std.ffi.CU64, tag: std.ffi.CU64) -> std.ffi.CU64 = "omarchy_wl_scrim_create"
+    fn scrim_present(handle: std.ffi.CU64, surface: std.ffi.CU64, w: i32, h: i32, rgb: u32, alpha: f32) -> i32 = "omarchy_wl_scrim_present"
+    fn scrim_reset(handle: std.ffi.CU64) -> () = "omarchy_wl_scrim_reset"
+    fn scrim_destroy(handle: std.ffi.CU64) -> () = "omarchy_wl_scrim_destroy"
+    fn shm_create_buffer(shm: std.ffi.CU64, fd: i32, w: i32, h: i32, tag: std.ffi.CU64) -> std.ffi.CU64 = "omarchy_wl_shm_create_buffer"
+    fn shm_commit_damage(compositor: std.ffi.CU64, surface: std.ffi.CU64, buf: std.ffi.CU64, w: i32, h: i32, scale: i32, dx: i32, dy: i32, dw: i32, dh: i32, opaque_already_set: i32) -> () = "omarchy_wl_shm_commit_damage"
+    fn buffer_destroy(buf: std.ffi.CU64) -> () = "omarchy_wl_buffer_destroy"
+    fn vkbd_create(mgr: std.ffi.CU64, seat: std.ffi.CU64) -> std.ffi.CU64 = "omarchy_wl_vkbd_create"
+    fn vkbd_keymap(vkbd: std.ffi.CU64, fmt: u32, fd: i32, size: u32) -> () = "omarchy_wl_vkbd_keymap"
+    fn vkbd_key(vkbd: std.ffi.CU64, time: u32, key: u32, state: u32) -> () = "omarchy_wl_vkbd_key"
+    fn vkbd_modifiers(vkbd: std.ffi.CU64, depressed: u32, latched: u32, locked: u32, group: u32) -> () = "omarchy_wl_vkbd_modifiers"
+    fn vkbd_destroy(vkbd: std.ffi.CU64) -> () = "omarchy_wl_vkbd_destroy"
+    fn surface_frame(surface: std.ffi.CU64, host_id: std.ffi.CU64) -> () = "omarchy_wl_surface_frame"
+    fn surface_commit(surface: std.ffi.CU64) -> () = "omarchy_wl_surface_commit"
 
     fn get_layer_surface(
-        layer_shell: u64,
-        surface: u64,
-        output: u64,
+        layer_shell: std.ffi.CU64,
+        surface: std.ffi.CU64,
+        output: std.ffi.CU64,
         layer: u32,
         ns_name: [u8],
-        host_id: u64,
-    ) -> u64 = "omarchy_wl_get_layer_surface"
+        host_id: std.ffi.CU64,
+    ) -> std.ffi.CU64 = "omarchy_wl_get_layer_surface"
     fn layer_configure_props(
-        layer_surface: u64,
+        layer_surface: std.ffi.CU64,
         w: u32,
         h: u32,
         anchor: u32,
@@ -352,18 +359,18 @@ pub shareable extern service WlSys {
         margin_left: i32,
         kb_interactivity: u32,
     ) -> () = "omarchy_wl_layer_configure_props"
-    fn layer_ack_configure(layer_surface: u64, serial: u32) -> () = "omarchy_wl_layer_ack_configure"
-    fn layer_destroy(layer_surface: u64) -> () = "omarchy_wl_layer_destroy"
+    fn layer_ack_configure(layer_surface: std.ffi.CU64, serial: u32) -> () = "omarchy_wl_layer_ack_configure"
+    fn layer_destroy(layer_surface: std.ffi.CU64) -> () = "omarchy_wl_layer_destroy"
 
-    fn session_lock(lock_mgr: u64) -> u64 = "omarchy_wl_session_lock"
-    fn session_lock_destroy(lock: u64) -> () = "omarchy_wl_session_lock_destroy"
-    fn session_lock_unlock_and_destroy(lock: u64) -> () = "omarchy_wl_session_lock_unlock_and_destroy"
-    fn session_lock_get_surface(lock: u64, surface: u64, output: u64, host_id: u64) -> u64 = "omarchy_wl_session_lock_get_surface"
-    fn lock_surface_ack_configure(lock_surface: u64, serial: u32) -> () = "omarchy_wl_lock_surface_ack_configure"
-    fn lock_surface_destroy(lock_surface: u64) -> () = "omarchy_wl_lock_surface_destroy"
+    fn session_lock(lock_mgr: std.ffi.CU64) -> std.ffi.CU64 = "omarchy_wl_session_lock"
+    fn session_lock_destroy(lock: std.ffi.CU64) -> () = "omarchy_wl_session_lock_destroy"
+    fn session_lock_unlock_and_destroy(lock: std.ffi.CU64) -> () = "omarchy_wl_session_lock_unlock_and_destroy"
+    fn session_lock_get_surface(lock: std.ffi.CU64, surface: std.ffi.CU64, output: std.ffi.CU64, host_id: std.ffi.CU64) -> std.ffi.CU64 = "omarchy_wl_session_lock_get_surface"
+    fn lock_surface_ack_configure(lock_surface: std.ffi.CU64, serial: u32) -> () = "omarchy_wl_lock_surface_ack_configure"
+    fn lock_surface_destroy(lock_surface: std.ffi.CU64) -> () = "omarchy_wl_lock_surface_destroy"
 
-    fn create_inhibitor(mgr: u64, surface: u64) -> u64 = "omarchy_wl_create_inhibitor"
-    fn inhibitor_destroy(inhibitor: u64) -> () = "omarchy_wl_inhibitor_destroy"
+    fn create_inhibitor(mgr: std.ffi.CU64, surface: std.ffi.CU64) -> std.ffi.CU64 = "omarchy_wl_create_inhibitor"
+    fn inhibitor_destroy(inhibitor: std.ffi.CU64) -> () = "omarchy_wl_inhibitor_destroy"
 }
 
 pub shareable extern service GlSys {
@@ -379,60 +386,86 @@ pub shareable extern service GlSys {
     ) -> () = "omarchy_gl_set_shaders"
 
     fn configure_egl_buffers() -> () = "omarchy_gl_configure_egl_buffers"
-    fn shader_generation() -> u64 = "omarchy_gl_shader_generation"
-    fn unbind_window(win: u64) -> () = "omarchy_gl_unbind_window"
-    fn present_panel(win: u64, capture: i32, dx: f32, dy: f32, scale: f32, alpha: f32, x: i32, y: i32, w: i32, h: i32) -> i32 = "omarchy_gl_present_panel"
+    fn shader_generation() -> std.ffi.CU64 = "omarchy_gl_shader_generation"
+    fn unbind_window(win: std.ffi.CU64) -> () = "omarchy_gl_unbind_window"
+    fn present_panel(win: std.ffi.CU64, capture: i32, dx: f32, dy: f32, scale: f32, alpha: f32, x: i32, y: i32, w: i32, h: i32) -> i32 = "omarchy_gl_present_panel"
     fn set_variant(variant: u32, vs: [u8], fs: [u8]) -> () = "omarchy_gl_set_variant"
-    fn trace_window() -> u64 = "omarchy_gl_trace_window"
+    fn trace_window() -> std.ffi.CU64 = "omarchy_gl_trace_window"
+    fn trace_thumb_end() -> i32 = "omarchy_gl_trace_thumb_end"
+    fn trace_deck_end(wall: i32) -> i32 = "omarchy_gl_trace_deck_end"
     fn trace_window_end() -> i32 = "omarchy_gl_trace_window_end"
     fn verify_buffers() -> i32 = "omarchy_gl_verify_buffers"
     fn verify_stream() -> i32 = "omarchy_gl_verify_stream"
     fn set_debug_errors(enable: i32) -> () = "omarchy_gl_set_debug_errors"
-    fn release_display(wl_display: u64) -> () = "omarchy_gl_release_display"
-    fn set_scissor(win: u64, x: i32, y: i32, w: i32, h: i32) -> () = "omarchy_gl_set_scissor"
-    fn clear_scissor(win: u64) -> () = "omarchy_gl_clear_scissor"
-    fn wallpaper_revision(win: u64) -> u64 = "omarchy_gl_wallpaper_revision"
-    fn upload_wallpaper_xrgb_fd(win: u64, fd: i32, w: u32, h: u32, rev: u64) -> i32 = "omarchy_gl_upload_wallpaper_xrgb_fd"
-    fn upload_wallpaper_rgba(win: u64, pixels: [u8], w: u32, h: u32, rev: u64) -> i32 = "omarchy_gl_upload_wallpaper_rgba"
-    fn draw_wallpaper(win: u64, quads: [WallQuad], pw: f32, ph: f32) -> () = "omarchy_gl_draw_wallpaper"
-    fn rgba_revision(win: u64, gen: u64) -> u64 = "omarchy_gl_rgba_revision"
-    fn upload_rgba_region(win: u64, pixels: [u8], atlas_w: u32, atlas_h: u32, x: u32, y: u32, w: u32, h: u32, full_recreate: i32, gen: u64, rev: u64) -> i32 = "omarchy_gl_upload_rgba_region"
-    fn draw_rgba(win: u64, quads: [RgbaQuad], pw: f32, ph: f32) -> () = "omarchy_gl_draw_rgba"
-    fn draw_tex_flat(win: u64, quads: [RgbaQuad], pw: f32, ph: f32) -> () = "omarchy_gl_draw_tex_flat"
-    fn end_frame_damage(win: u64, rects: [DamageRect]) -> i32 = "omarchy_gl_end_frame_damage"
-    fn atlas_revision(win: u64, gen: u64, h: u32) -> u64 = "omarchy_gl_atlas_revision"
-    fn ft_measure_advance(face: u64, codepoint: u32, pixel_size: u32, mut advance: f32) -> i32 = "omarchy_ft_measure_advance"
+    fn release_display(wl_display: std.ffi.CU64) -> () = "omarchy_gl_release_display"
+    fn set_scissor(win: std.ffi.CU64, x: i32, y: i32, w: i32, h: i32) -> () = "omarchy_gl_set_scissor"
+    fn clear_scissor(win: std.ffi.CU64) -> () = "omarchy_gl_clear_scissor"
+    fn destroy_wallpaper(win: std.ffi.CU64) -> () = "omarchy_gl_destroy_wallpaper"
+    fn wallpaper_revision(win: std.ffi.CU64) -> std.ffi.CU64 = "omarchy_gl_wallpaper_revision"
+    fn upload_wallpaper_xrgb_fd(win: std.ffi.CU64, fd: i32, w: u32, h: u32, rev: std.ffi.CU64) -> i32 = "omarchy_gl_upload_wallpaper_xrgb_fd"
+    fn upload_wallpaper_rgba(win: std.ffi.CU64, pixels: [u8], w: u32, h: u32, rev: std.ffi.CU64) -> i32 = "omarchy_gl_upload_wallpaper_rgba"
+    fn draw_wallpaper(win: std.ffi.CU64, quads: [WallQuad], pw: f32, ph: f32) -> () = "omarchy_gl_draw_wallpaper"
+    fn destroy_bar_blur(win: std.ffi.CU64) -> () = "omarchy_gl_destroy_bar_blur"
+    fn upload_bar_blur_rgba(win: std.ffi.CU64, pixels: [u8], w: u32, h: u32, rev: std.ffi.CU64) -> i32 = "omarchy_gl_upload_bar_blur_rgba"
+    fn upload_bar_blur_fd(win: std.ffi.CU64, fd: i32, byte_offset: u32, w: u32, h: u32, rev: std.ffi.CU64) -> i32 = "omarchy_gl_upload_bar_blur_fd"
+    fn draw_bar_blur(win: std.ffi.CU64, quads: [WallQuad], pw: f32, ph: f32) -> () = "omarchy_gl_draw_bar_blur"
+    fn wall_begin_transition(win: std.ffi.CU64, fd: i32, w: u32, h: u32, animate: i32) -> i32 = "omarchy_gl_wall_begin_transition"
+    fn wall_upload_band(win: std.ffi.CU64, fd: i32, w: u32, h: u32, band: u32, total_bands: u32) -> i32 = "omarchy_gl_wall_upload_band"
+    fn wall_present(win: std.ffi.CU64, progress: f32, slant: f32) -> i32 = "omarchy_gl_wall_present"
+    fn wall_finish_transition(win: std.ffi.CU64) -> () = "omarchy_gl_wall_finish_transition"
+    fn wall_destroy_textures(win: std.ffi.CU64) -> () = "omarchy_gl_wall_destroy_textures"
+    fn theme_reveal_capture_old(win: std.ffi.CU64, bg_r: f32, bg_g: f32, bg_b: f32) -> i32 = "omarchy_gl_theme_reveal_capture_old"
+    fn theme_reveal_capture_new(win: std.ffi.CU64, bg_r: f32, bg_g: f32, bg_b: f32) -> i32 = "omarchy_gl_theme_reveal_capture_new"
+    fn theme_reveal_present(win: std.ffi.CU64, cx: f32, cy: f32, progress: f32, ar: f32, ag: f32, ab: f32) -> i32 = "omarchy_gl_theme_reveal_present"
+    fn theme_reveal_finish(win: std.ffi.CU64) -> () = "omarchy_gl_theme_reveal_finish"
+    fn draw_hex_glass(
+        win: std.ffi.CU64, x: f32, y: f32, w: f32, h: f32,
+        phase: f32, voice: f32, pulse: f32, dock_t: f32,
+        r: f32, g: f32, b: f32, cr: f32, cg: f32, cb: f32,
+        pw: f32, ph: f32,
+    ) -> () = "omarchy_gl_draw_hex_glass"
+    fn upload_thumb(win: std.ffi.CU64, slot: u32, pixels: [u8], w: u32, h: u32) -> i32 = "omarchy_gl_upload_thumb"
+    fn draw_thumb(win: std.ffi.CU64, slot: u32, quads: [RgbaQuad], pw: f32, ph: f32) -> () = "omarchy_gl_draw_thumb"
+    fn destroy_thumbs(win: std.ffi.CU64) -> () = "omarchy_gl_destroy_thumbs"
+    fn thumb_count(win: std.ffi.CU64) -> i32 = "omarchy_gl_thumb_count"
+    fn rgba_revision(win: std.ffi.CU64, gen: std.ffi.CU64) -> std.ffi.CU64 = "omarchy_gl_rgba_revision"
+    fn upload_rgba_region(win: std.ffi.CU64, pixels: [u8], atlas_w: u32, atlas_h: u32, x: u32, y: u32, w: u32, h: u32, full_recreate: i32, gen: std.ffi.CU64, rev: std.ffi.CU64) -> i32 = "omarchy_gl_upload_rgba_region"
+    fn draw_rgba(win: std.ffi.CU64, quads: [RgbaQuad], pw: f32, ph: f32) -> () = "omarchy_gl_draw_rgba"
+    fn draw_tex_flat(win: std.ffi.CU64, quads: [RgbaQuad], pw: f32, ph: f32) -> () = "omarchy_gl_draw_tex_flat"
+    fn end_frame_damage(win: std.ffi.CU64, rects: [DamageRect]) -> i32 = "omarchy_gl_end_frame_damage"
+    fn atlas_revision(win: std.ffi.CU64, gen: std.ffi.CU64, h: u32) -> std.ffi.CU64 = "omarchy_gl_atlas_revision"
+    fn ft_measure_advance(face: std.ffi.CU64, codepoint: u32, pixel_size: u32, mut advance: f32) -> i32 = "omarchy_ft_measure_advance"
 
     fn create_window(
-        wl_display: u64,
-        wl_surface: u64,
+        wl_display: std.ffi.CU64,
+        wl_surface: std.ffi.CU64,
         width: u32,
         height: u32,
         transparent: i32,
         allow_software: i32,
         strict_opaque: i32,
-    ) -> u64 = "omarchy_gl_create_window"
-    fn resize_window(win: u64, width: u32, height: u32) -> i32 = "omarchy_gl_resize_window"
-    fn destroy_window(win: u64) -> () = "omarchy_gl_destroy_window"
+    ) -> std.ffi.CU64 = "omarchy_gl_create_window"
+    fn resize_window(win: std.ffi.CU64, width: u32, height: u32) -> i32 = "omarchy_gl_resize_window"
+    fn destroy_window(win: std.ffi.CU64) -> () = "omarchy_gl_destroy_window"
 
-    fn begin_frame(win: u64, width: u32, height: u32, cr: f32, cg: f32, cb: f32, ca: f32) -> i32 = "omarchy_gl_begin_frame"
-    fn upload_atlas(win: u64, pixels: [u8], width: u32, height: u32, y0: u32, y1: u32, full_recreate: i32, gen: u64, rev: u64) -> i32 = "omarchy_gl_upload_atlas"
-    fn draw_gradient(win: u64, quads: [GradientQuad], proj_w: f32, proj_h: f32) -> () = "omarchy_gl_draw_gradient"
-    fn draw_opaque(win: u64, verts: [OpaqueVert], indices: [u16], proj_w: f32, proj_h: f32) -> () = "omarchy_gl_draw_opaque"
-    fn draw_flat_blend(win: u64, verts: [OpaqueVert], indices: [u16], proj_w: f32, proj_h: f32) -> () = "omarchy_gl_draw_flat_blend"
-    fn draw_rounded(win: u64, quads: [RoundedQuad], proj_w: f32, proj_h: f32) -> () = "omarchy_gl_draw_rounded"
-    fn draw_rounded_fill(win: u64, quads: [RoundedQuad], proj_w: f32, proj_h: f32) -> () = "omarchy_gl_draw_rounded_fill"
-    fn draw_ink(win: u64, vertices: [GlyphVertex], pw: f32, ph: f32) -> () = "omarchy_gl_draw_ink"
-    fn draw_glyphs(win: u64, quads: [GlyphQuad], proj_w: f32, proj_h: f32) -> () = "omarchy_gl_draw_glyphs"
-    fn end_frame(win: u64) -> i32 = "omarchy_gl_end_frame"
+    fn begin_frame(win: std.ffi.CU64, width: u32, height: u32, cr: f32, cg: f32, cb: f32, ca: f32) -> i32 = "omarchy_gl_begin_frame"
+    fn upload_atlas(win: std.ffi.CU64, pixels: [u8], width: u32, height: u32, y0: u32, y1: u32, full_recreate: i32, gen: std.ffi.CU64, rev: std.ffi.CU64) -> i32 = "omarchy_gl_upload_atlas"
+    fn draw_gradient(win: std.ffi.CU64, quads: [GradientQuad], proj_w: f32, proj_h: f32) -> () = "omarchy_gl_draw_gradient"
+    fn draw_opaque(win: std.ffi.CU64, verts: [OpaqueVert], indices: [u16], proj_w: f32, proj_h: f32) -> () = "omarchy_gl_draw_opaque"
+    fn draw_flat_blend(win: std.ffi.CU64, verts: [OpaqueVert], indices: [u16], proj_w: f32, proj_h: f32) -> () = "omarchy_gl_draw_flat_blend"
+    fn draw_rounded(win: std.ffi.CU64, quads: [RoundedQuad], proj_w: f32, proj_h: f32) -> () = "omarchy_gl_draw_rounded"
+    fn draw_rounded_fill(win: std.ffi.CU64, quads: [RoundedQuad], proj_w: f32, proj_h: f32) -> () = "omarchy_gl_draw_rounded_fill"
+    fn draw_ink(win: std.ffi.CU64, vertices: [GlyphVertex], pw: f32, ph: f32) -> () = "omarchy_gl_draw_ink"
+    fn draw_glyphs(win: std.ffi.CU64, quads: [GlyphQuad], proj_w: f32, proj_h: f32) -> () = "omarchy_gl_draw_glyphs"
+    fn end_frame(win: std.ffi.CU64) -> i32 = "omarchy_gl_end_frame"
 
     fn fc_match_font(family: [u8], bold: i32, mut out_path: [u8]) -> i32 = "omarchy_fc_match_font"
-    fn ft_init() -> u64 = "omarchy_ft_init"
-    fn ft_done(ft: u64) -> () = "omarchy_ft_done"
-    fn ft_load_face(ft: u64, path: [u8]) -> u64 = "omarchy_ft_load_face"
-    fn ft_done_face(face: u64) -> () = "omarchy_ft_done_face"
+    fn ft_init() -> std.ffi.CU64 = "omarchy_ft_init"
+    fn ft_done(ft: std.ffi.CU64) -> () = "omarchy_ft_done"
+    fn ft_load_face(ft: std.ffi.CU64, path: [u8]) -> std.ffi.CU64 = "omarchy_ft_load_face"
+    fn ft_done_face(face: std.ffi.CU64) -> () = "omarchy_ft_done_face"
     fn ft_rasterize(
-        face: u64,
+        face: std.ffi.CU64,
         codepoint: u32,
         pixel_size: u32,
         mut out_buf: [u8],
@@ -487,15 +520,16 @@ pub shareable extern service OsSys {
     fn drain_eventfd(fd: i32) -> () = "omarchy_os_drain_eventfd"
     fn poll(mut fds: [OsPollFd], nfds: i32, timeout_ms: i32) -> i32 = "omarchy_os_poll"
 
-    fn wall_seconds() -> u64 = "omarchy_os_wall_seconds"
+    fn wall_seconds_raw() -> std.ffi.CU64 = "omarchy_os_wall_seconds"
     fn today_epoch(epoch: u32) -> () = "omarchy_os_today_epoch"
     fn today_current(epoch: u32) -> i32 = "omarchy_os_today_current"
     fn localtime(mut out: OsLocalTime) -> i32 = "omarchy_os_localtime"
-    fn monotonic_ms() -> u64 = "omarchy_os_monotonic_ms"
+    fn keyboard_notify(path: [u8], data: [u8]) -> () = "omarchy_os_keyboard_notify"
+    fn monotonic_ms_raw() -> std.ffi.CU64 = "omarchy_os_monotonic_ms"
     fn getpid() -> i32 = "omarchy_os_getpid"
     fn chmod(path: [u8], mode: u32) -> i32 = "omarchy_os_chmod"
     fn touch_mtime(path: [u8]) -> i32 = "omarchy_os_touch_mtime"
-    fn path_inode(path: [u8]) -> u64 = "omarchy_os_path_inode"
+    fn path_inode_raw(path: [u8]) -> std.ffi.CU64 = "omarchy_os_path_inode"
     fn is_socket(path: [u8]) -> i32 = "omarchy_os_is_socket"
     fn unlink(path: [u8]) -> i32 = "omarchy_os_unlink"
     fn rename(old_path: [u8], new_path: [u8]) -> i32 = "omarchy_os_rename"
@@ -509,7 +543,8 @@ pub shareable extern service OsSys {
     fn lseek_start(fd: i32) -> i32 = "omarchy_os_lseek_start"
     fn realpath(path: [u8], mut out: [u8]) -> i32 = "omarchy_os_realpath"
     fn symlink_atomic(target: [u8], link: [u8]) -> i32 = "omarchy_os_symlink_atomic"
-    fn stat_mtime_size(path: [u8], mut pair: [i64]) -> i32 = "omarchy_os_stat_mtime_size"
+    fn statvfs(path: [u8], mut total: std.ffi.CU64, mut avail: std.ffi.CU64) -> i32 = "omarchy_os_statvfs"
+    fn stat_mtime_size(path: [u8], mut pair: [std.ffi.CI64]) -> i32 = "omarchy_os_stat_mtime_size"
     fn is_dir(path: [u8]) -> i32 = "omarchy_os_is_dir"
     fn is_file(path: [u8]) -> i32 = "omarchy_os_is_file"
     fn spawn_bg(argv_nul: [u8], argc: i32) -> i32 = "omarchy_os_spawn_bg"
@@ -531,27 +566,50 @@ pub shareable extern service OsSys {
     fn spawn_detached(argv_nul: [u8], argc: i32, cwd: [u8]) -> i32 = "omarchy_os_spawn_detached"
     /// Reaps exited detached applications (`WNOHANG`).
     fn reap_children() -> () = "omarchy_os_reap_children"
-    /// Starts `systemd-inhibit --what=idle --mode=block --why="Omarchy Stay Awake" cat` with piped stdin.
+    /// Sends a single control command to omarchy-powerd (`/run/omarchy-powerd.sock` or `$OMARCHY_POWERD_SOCK`).
+    /// Returns 0 on `"ok"` reply, < 0 on connection/protocol error.
+    fn powerd_send(cmd: [u8]) -> i32 = "omarchy_os_powerd_send"
+    /// Starts `systemd-inhibit --what=idle:sleep --mode=block --why="Omarchy Stay Awake" cat` with piped stdin.
     /// Writes `[pid, write_fd]` into `out_pair` (len >= 2). Returns 0 on success, < 0 on failure.
     fn inhibit_start(mut out_pair: [i32]) -> i32 = "omarchy_os_inhibit_start"
     /// Stops inhibitor by closing `write_fd` and checking/reaping `pid`.
     fn inhibit_stop(pid: i32, write_fd: i32) -> () = "omarchy_os_inhibit_stop"
     /// Returns 1 if `pid` is still alive, 0 if exited/reaped.
     fn child_alive(pid: i32) -> i32 = "omarchy_os_child_alive"
+    fn pid() -> i32 = "omarchy_os_pid"
+    fn is_executable(path: [u8]) -> i32 = "omarchy_os_is_executable"
+    fn spawn_pipe(argv_nul: [u8], argc: i32, env_key: [u8], env_val: [u8], capture_stdout: i32, mut out_pair: [i32]) -> i32 = "omarchy_os_spawn_pipe"
+    fn child_signal(pid: i32, signo: i32) -> i32 = "omarchy_os_child_signal"
+    fn child_try_wait(pid: i32, mut exit_code: [i32]) -> i32 = "omarchy_os_child_try_wait"
+    fn read_wav_tail(path: [u8], mut out_buf: [u8]) -> i32 = "omarchy_os_read_wav_tail"
+    fn snapshot_wav(src_path: [u8], dst_path: [u8]) -> i32 = "omarchy_os_snapshot_wav"
 }
+
+// Opaque handles and counters cross the shim ABI as uint64_t on both targets.
+priv fn c_u64(value: u64) -> std.ffi.CU64 { std.ffi.CU64.from_u64(value) }
+
+pub fn OsSys.monotonic_ms() -> u64 needs { OsSys } { OsSys.monotonic_ms_raw().to_u64() }
+pub fn OsSys.wall_seconds() -> u64 needs { OsSys } { OsSys.wall_seconds_raw().to_u64() }
+pub fn OsSys.path_inode(path: [u8]) -> u64 needs { OsSys } { OsSys.path_inode_raw(path).to_u64() }
 
 pub shareable extern service ImgSys {
     fn crop_xrgb_shm(fd: i32, sw: u32, sh: u32, dw: u32, dh: u32) -> i32 = "omarchy_img_crop_xrgb_shm"
     fn dup_frame(fd: i32) -> i32 = "omarchy_img_dup_frame"
     fn wipe_render_full(old: [u32], next: [u32], mut dst: [u32], w: u32, h: u32, progress: f32) -> i32 = "omarchy_img_wipe_render_full_checked"
     fn wipe_step(old: [u32], next: [u32], mut dst: [u32], w: u32, h: u32, prev: f32, cur: f32, mut damage: [i32]) -> i32 = "omarchy_img_wipe_step_checked"
-    fn wipe_create(old_fd: i32, next_fd: i32, w: u32, h: u32) -> u64 = "omarchy_img_wipe_create"
-    fn wipe_fd(handle: u64, slot: u32) -> i32 = "omarchy_img_wipe_fd"
-    fn wipe_advance(handle: u64, slot: u32, t: f32, mut damage: [i32]) -> i32 = "omarchy_img_wipe_advance"
-    fn wipe_free(handle: u64) -> () = "omarchy_img_wipe_free"
+    fn wipe_create(old_fd: i32, next_fd: i32, w: u32, h: u32) -> std.ffi.CU64 = "omarchy_img_wipe_create"
+    fn wipe_fd(handle: std.ffi.CU64, slot: u32) -> i32 = "omarchy_img_wipe_fd"
+    fn wipe_advance(handle: std.ffi.CU64, slot: u32, t: f32, mut damage: [i32]) -> i32 = "omarchy_img_wipe_advance"
+    fn wipe_free(handle: std.ffi.CU64) -> () = "omarchy_img_wipe_free"
     fn create_shm_gradient(w: u32, h: u32, top_rgb: u32, bot_rgb: u32) -> i32 = "omarchy_img_create_shm_gradient"
     fn blit_cover_xrgb(src: [u8], sw: u32, sh: u32, mut dst: [u8], dw: u32, dh: u32) -> i32 = "omarchy_img_blit_cover_xrgb"
+    fn decode_thumb_rgba(path: [u8], w: u32, h: u32, mut pixels: [u8]) -> i32 = "omarchy_img_decode_thumb_rgba"
+    fn decode_thumb_rgba_in(path: [u8], w: u32, h: u32, sys_dir: [u8], user_dir: [u8], mut pixels: [u8]) -> i32 = "omarchy_img_decode_thumb_rgba_in"
+    fn thumb_cache_key(path: [u8], w: u32, h: u32, mut out_hex: [u8]) -> i32 = "omarchy_img_thumb_cache_key"
+    fn create_bar_blur_shm(fd: i32, sw: u32, sh: u32, bar_phys_h: u32, mut out_stats: [u32]) -> i32 = "omarchy_img_create_bar_blur_shm"
     fn decode_wallpaper_shm(path: [u8], w: u32, h: u32) -> i32 = "omarchy_img_decode_wallpaper_shm"
+    fn load_omwall_fast(path: [u8], w: u32, h: u32, mut out_fds: [i32], mut out_meta: [u32]) -> i32 = "omarchy_img_load_omwall_fast"
+    fn decode_omwall_full(path: [u8], w: u32, h: u32) -> i32 = "omarchy_img_decode_omwall_full"
     fn encode_png_rgba(rgba: [u8], w: u32, h: u32, mut out_buf: [u8]) -> i32 = "omarchy_img_encode_png_rgba"
 }
 

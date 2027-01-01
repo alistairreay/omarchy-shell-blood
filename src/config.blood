@@ -115,9 +115,10 @@ priv fn write_center_note(path: str, open: bool) needs { std.sys.Fs, OsSys } {
     }
 }
 
-pub fn write_center_notes(opts: Options, control: bool, notifications: bool) needs { std.sys.Fs, OsSys } {
+pub fn write_center_notes(opts: Options, control: bool, notifications: bool, settings: bool = false) needs { std.sys.Fs, OsSys } {
     write_center_note(std.path.join(opts.runtime, "omarchy-control-center-open"), control)
     write_center_note(std.path.join(opts.runtime, "omarchy-notification-center-open"), notifications)
+    write_center_note(std.path.join(opts.runtime, "omarchy-settings-open"), settings)
 }
 
 pub fn write_ready_markers(opts: Options, startup: bool) needs { std.sys.Env, std.sys.Fs, OsSys } {
@@ -145,10 +146,95 @@ pub fn write_ready_markers(opts: Options, startup: bool) needs { std.sys.Env, st
     }
 }
 
+@derive(Copy, Eq)
+pub enum DockSize { Compact, Standard, Large }
+
+pub fn dock_size_as_str(size: DockSize) -> str {
+    match size { .Compact => "compact", .Standard => "standard", .Large => "large" }
+}
+
+pub fn dock_size_label(size: DockSize) -> str {
+    match size { .Compact => "Compact", .Standard => "Standard", .Large => "Large" }
+}
+
+pub fn dock_size_parse(raw: str) -> Option<DockSize> {
+    match std.text.lower(raw.trim()) {
+        "compact" | "small" => .Some(.Compact),
+        "standard" | "medium" | "normal" => .Some(.Standard),
+        "large" | "big" => .Some(.Large),
+        _ => .None,
+    }
+}
+
+pub fn dock_size_scale(size: DockSize) -> f32 {
+    match size { .Compact => 0.80, .Standard => 1.00, .Large => 1.18 }
+}
+
+@derive(Copy, Eq)
+pub enum OskTheme { Auto, Light, Dark, OledBlack }
+
+pub fn osk_theme_as_str(theme: OskTheme) -> str {
+    match theme {
+        .Auto => "auto",
+        .Light => "light",
+        .Dark => "dark",
+        .OledBlack => "oled",
+    }
+}
+
+pub fn osk_theme_label(theme: OskTheme) -> str {
+    match theme {
+        .Auto => "Auto",
+        .Light => "Light",
+        .Dark => "Dark",
+        .OledBlack => "OLED Black",
+    }
+}
+
+pub fn osk_theme_parse(raw: str) -> Option<OskTheme> {
+    match std.text.lower(raw.trim()) {
+        "auto" => .Some(.Auto),
+        "light" => .Some(.Light),
+        "dark" => .Some(.Dark),
+        "oled" | "oled-black" | "oled_black" | "oled black" | "black" => .Some(.OledBlack),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum OskLayout { Standard, Terminal }
+
+pub fn osk_layout_as_str(layout: OskLayout) -> str {
+    match layout {
+        .Standard => "standard",
+        .Terminal => "terminal",
+    }
+}
+
+pub fn osk_layout_label(layout: OskLayout) -> str {
+    match layout {
+        .Standard => "Standard",
+        .Terminal => "Terminal",
+    }
+}
+
+pub fn osk_layout_parse(raw: str) -> Option<OskLayout> {
+    match std.text.lower(raw.trim()) {
+        "standard" | "default" | "tablet" => .Some(.Standard),
+        "terminal" | "compact" | "pc" => .Some(.Terminal),
+        _ => .None,
+    }
+}
+
 pub struct ShellConfig {
     pub bottom: bool,
+    pub clock24: bool = true, pub blank: u32 = 0, pub lock: u32 = 300,
     pub battery_percentage: bool = true,
     pub dock: Vec<str>,
+    pub dock_size: DockSize = .Standard,
+    pub dock_auto_hide: bool = false,
+    pub keyboard_theme: OskTheme = .Auto,
+    pub keyboard_layout: OskLayout = .Standard,
     pub today: Vec<str>,
     pub weather_unit: str,
     pub require_pin: bool,
@@ -205,7 +291,7 @@ priv fn config_weather_unit(data: std.json.Value) -> Option<str> {
 }
 
 priv fn shell_config_from_value(data: std.json.Value, standard: std.json.Value) -> ShellConfig {
-    let bottom = config_bottom(data) ?? (config_bottom(standard) ?? false)
+    let bottom = false
     let battery_percentage = config_percentage(data) ?? (config_percentage(standard) ?? true)
     let home = data.get("home") ?? std.json.Value.Null
     let fallback = standard.get("home") ?? std.json.Value.Null
@@ -218,13 +304,30 @@ priv fn shell_config_from_value(data: std.json.Value, standard: std.json.Value) 
             }
         }
     } else {
-        dock = ["strata", "org.orchardlinux.omaweb", "foot", "org.omarchy.settings"]
+        dock = ["foot", "folio"]
     }
+    let dock_size = dock_size_parse(today_string(home, "dockSize"))
+        ?? (dock_size_parse(today_string(fallback, "dockSize")) ?? DockSize.Standard)
+    let ah_home: Option<bool> = if home.get_view("dockAutoHide") is .Some(v) { v.as_bool() } else { .None }
+    let ah_fall: Option<bool> = if fallback.get_view("dockAutoHide") is .Some(v) { v.as_bool() } else { .None }
+    let dock_auto_hide = ah_home ?? (ah_fall ?? false)
+    let kbd = data.get("keyboard") ?? std.json.Value.Null
+    let kbd_fall = fallback.get("keyboard") ?? (standard.get("keyboard") ?? std.json.Value.Null)
+    let keyboard_theme = osk_theme_parse(today_string(kbd, "theme"))
+        ?? (osk_theme_parse(today_string(data, "keyboard_theme"))
+        ?? (osk_theme_parse(today_string(kbd_fall, "theme")) ?? OskTheme.Auto))
+    let keyboard_layout = osk_layout_parse(today_string(kbd, "layout"))
+        ?? (osk_layout_parse(today_string(data, "keyboard_layout"))
+        ?? (osk_layout_parse(today_string(kbd_fall, "layout")) ?? OskLayout.Standard))
     let require_pin = config_pin(data) ?? (config_pin(standard) ?? true)
     let bar_background = config_background(data) ?? (config_background(standard) ?? BarBackgroundMode.Opaque)
     let today = today_ids(home.get("today") ?? (fallback.get("today") ?? std.json.Value.Null))
     let unit = config_weather_unit(data) ?? (config_weather_unit(standard) ?? "")
-    ShellConfig { bottom, battery_percentage, dock: move dock, today: move today, weather_unit: move unit, require_pin, bar_background }
+    let clock24 = config_clock(data) ?? (config_clock(standard) ?? true)
+    let lock = config_idle(data,"lock") ?? (config_idle(standard,"lock") ?? 300)
+    let blank = config_idle(data,"blank") ?? (config_idle(standard,"blank") ?? 0)
+    if lock > 0 && blank >= lock { blank = 0 }
+    ShellConfig { bottom, clock24, blank, lock, battery_percentage, dock: move dock, dock_size, dock_auto_hide, keyboard_theme, keyboard_layout, today: move today, weather_unit: move unit, require_pin, bar_background }
 }
 
 pub fn parse_shell_config_json(text: str) -> ShellConfig {
@@ -233,7 +336,7 @@ pub fn parse_shell_config_json(text: str) -> ShellConfig {
 
 pub fn load_shell_config() -> ShellConfig needs { std.sys.Env, std.sys.Fs } {
     let dirs = theme_config_dirs(true)
-    shell_config_from_value(config_read(dirs, "omarchy-ipad"), config_read(dirs, "omarchy"))
+    shell_config_from_value(config_read(dirs, "omarchy"), config_read(dirs, "omarchy-ipad"))
 }
 
 priv fn config_read(dirs: Vec<str>, name: str) -> std.json.Value needs { std.sys.Fs } {
@@ -287,13 +390,7 @@ priv fn percentage_layout(layout: std.json.Value, show: bool) -> std.json.Value 
 
 priv fn bar_config_path() -> str needs { std.sys.Env, std.sys.Fs } {
     let dirs = theme_config_dirs(true)
-    for name in ["omarchy-ipad","omarchy"] {
-        for dir in dirs {
-            let path = "$dir/$name/shell.json"
-            if std.sys.Fs.exists(path) ?? false { return move path }
-        }
-    }
-    "${dirs[0]}/omarchy-ipad/shell.json"
+    "${dirs[0]}/omarchy/shell.json"
 }
 
 priv fn persist_bar(mode: Option<BarBackgroundMode>, show: bool) -> bool needs { std.sys.Env, std.sys.Fs, OsSys } {
@@ -332,4 +429,439 @@ pub fn persist_bar_background(mode: BarBackgroundMode) -> bool needs { std.sys.E
 
 pub fn persist_battery_percentage(show: bool) -> bool needs { std.sys.Env, std.sys.Fs, OsSys } {
     persist_bar(.None,show)
+}
+
+priv fn config_clock(data: std.json.Value) -> Option<bool> {
+    if data.get_view("bar") is .Some(bar) && bar.get_view("clock24h") is .Some(value) { return value.as_bool() }
+    let clock = data.get_view("omarchy.clock") ?? return .None
+    let format = today_string(clock,"format")
+    if format.is_empty() { return .None }
+    .Some(!(format.contains("AP") || format.contains("ap") || format.contains("%I")))
+}
+
+priv fn config_idle(data: std.json.Value,key: str) -> Option<u32> {
+    let idle = data.get_view("idle") ?? return .None
+    let n = today_num(idle,key) ?? return .None
+    if n < 0.0 { return .None }
+    .Some(n.to_u32())
+}
+
+priv fn persist_setting(section: str,key: str,move value: std.json.Value,blank: Option<u32> = .None) -> bool
+    needs { std.sys.Env,std.sys.Fs,OsSys } {
+    let path = bar_config_path()
+    let data: std.json.Value = .Null
+    if std.sys.Fs.exists(path) ?? true {
+        let raw = std.sys.Fs.read_text(path) ?? return false
+        data = std.json.Value.parse(raw) ?? return false
+        if !data.is_object() { return false }
+    }
+    let obj = json_replace(data.get(section) ?? std.json.Value.Null,key,move value)
+    if blank is .Some(seconds) { obj = json_replace(obj,"blank",move today_json("$seconds")) }
+    let updated = json_replace(data,section,move obj)
+    let dir = std.path.parent(path) ?? return false
+    std.sys.Fs.make_dir_all(dir) ?? return false
+    atomic_write_file(path,std.bytes.of_str(updated.encode()))
+}
+
+priv fn settings_config(mut a: SettingsState,c: ShellConfig) {
+    a.clock24 = c.clock24
+    a.blank = c.blank
+    a.lock = c.lock
+    a.revision += 1
+}
+
+priv fn settings_cycle(mut a: SettingsState,lock: bool) needs { std.sys.Env,std.sys.Fs,OsSys } {
+    let current = if lock { a.lock } else { a.blank }
+    let choices: Vec<u32> = if lock { [60,120,300,600,1800] } else { [30,60,120,300,600,1800] }
+    let next = 0u32
+    for seconds in choices {
+        if seconds > current && (lock || a.lock == 0 || seconds < a.lock) { next = seconds; break }
+    }
+    let after = if lock { next } else { a.lock }
+    let blank = if lock { a.blank } else { next }
+    if after > 0 && blank >= after { blank = 0 }
+    if persist_setting("idle","lock",move today_json("$after"),.Some(blank)) {
+        a.lock = after
+        a.blank = blank
+    }
+}
+
+pub fn persist_dock_size(size: DockSize) -> bool needs { std.sys.Env, std.sys.Fs, OsSys } {
+    persist_setting("home", "dockSize", move std.json.Value.Str(dock_size_as_str(size)))
+}
+
+pub fn persist_dock_auto_hide(on: bool) -> bool needs { std.sys.Env, std.sys.Fs, OsSys } {
+    persist_setting("home", "dockAutoHide", move std.json.Value.Bool(on))
+}
+
+pub fn persist_keyboard_theme(theme: OskTheme) -> bool needs { std.sys.Env, std.sys.Fs, OsSys } {
+    persist_setting("keyboard", "theme", move std.json.Value.Str(osk_theme_as_str(theme)))
+}
+
+pub fn persist_keyboard_layout(layout: OskLayout) -> bool needs { std.sys.Env, std.sys.Fs, OsSys } {
+    persist_setting("keyboard", "layout", move std.json.Value.Str(osk_layout_as_str(layout)))
+}
+
+
+@derive(Copy, Eq)
+pub struct LowPowerConfig {
+    pub enabled: bool = false,
+    pub cap_brightness: bool = true,
+    pub brightness_cap_pct: u8 = 50,
+    pub pause_daemons: bool = true,
+    pub disable_bt_idle: bool = true,
+    pub omatube_eco: bool = true,
+    pub reduce_motion: bool = true,
+    pub aggressive_sleep: bool = true,
+}
+
+pub fn lowpower_default() -> LowPowerConfig {
+    LowPowerConfig {}
+}
+
+pub fn lowpower_clamp_brightness_cap(pct: u8) -> u8 {
+    std.num.clamp(pct, 10u8, 100u8)
+}
+
+pub fn lowpower_active_levers(cfg: LowPowerConfig) -> u32 {
+    let n = 0u32
+    if cfg.cap_brightness { n += 1 }
+    if cfg.pause_daemons { n += 1 }
+    if cfg.disable_bt_idle { n += 1 }
+    if cfg.omatube_eco { n += 1 }
+    if cfg.reduce_motion { n += 1 }
+    if cfg.aggressive_sleep { n += 1 }
+    n
+}
+
+pub fn lowpower_reduce_motion_active(cfg: LowPowerConfig) -> bool {
+    cfg.enabled && cfg.reduce_motion
+}
+
+pub fn lowpower_config_path() -> str needs { std.sys.Env } {
+    let xdg = shell_env("XDG_CONFIG_HOME")
+    if !xdg.is_empty() { return "$xdg/omarchy/lowpower.json" }
+    let home = shell_env("HOME")
+    if !home.is_empty() { return "$home/.config/omarchy/lowpower.json" }
+    "/home/tablet/.config/omarchy/lowpower.json"
+}
+
+priv fn lp_json_bool(data: std.json.Value, key: str, fallback: bool) -> bool {
+    if data.get_view(key) is .Some(v) && v.as_bool() is .Some(b) { b } else { fallback }
+}
+
+priv fn lp_json_u8(data: std.json.Value, key: str, fallback: u8) -> u8 {
+    if data.get_view(key) is .Some(v) {
+        if v.as_i64() is .Some(n) {
+            return lowpower_clamp_brightness_cap(std.num.clamp(n, 10i64, 100i64).to_u8())
+        }
+        if v.as_f64() is .Some(f) {
+            let n = std.num.clamp(f, 10.0, 100.0).to_u8()
+            return lowpower_clamp_brightness_cap(n)
+        }
+    }
+    fallback
+}
+
+pub fn parse_lowpower_json(raw: str) -> LowPowerConfig {
+    let data = std.json.Value.parse(raw) ?? return lowpower_default()
+    LowPowerConfig {
+        enabled: lp_json_bool(data, "enabled", false),
+        cap_brightness: lp_json_bool(data, "cap_brightness", true),
+        brightness_cap_pct: lp_json_u8(data, "brightness_cap_pct", 50),
+        pause_daemons: lp_json_bool(data, "pause_daemons", true),
+        disable_bt_idle: lp_json_bool(data, "disable_bt_idle", true),
+        omatube_eco: lp_json_bool(data, "omatube_eco", true),
+        reduce_motion: lp_json_bool(data, "reduce_motion", true),
+        aggressive_sleep: lp_json_bool(data, "aggressive_sleep", true),
+    }
+}
+
+priv fn lp_bool_str(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+pub fn encode_lowpower_json(cfg: LowPowerConfig) -> str {
+    let cap = lowpower_clamp_brightness_cap(cfg.brightness_cap_pct)
+    "{\n  \"enabled\": ${lp_bool_str(cfg.enabled)},\n  \"cap_brightness\": ${lp_bool_str(cfg.cap_brightness)},\n  \"brightness_cap_pct\": $cap,\n  \"pause_daemons\": ${lp_bool_str(cfg.pause_daemons)},\n  \"disable_bt_idle\": ${lp_bool_str(cfg.disable_bt_idle)},\n  \"omatube_eco\": ${lp_bool_str(cfg.omatube_eco)},\n  \"reduce_motion\": ${lp_bool_str(cfg.reduce_motion)},\n  \"aggressive_sleep\": ${lp_bool_str(cfg.aggressive_sleep)}\n}\n"
+}
+
+pub fn load_lowpower_config() -> LowPowerConfig needs { std.sys.Env, std.sys.Fs } {
+    let path = lowpower_config_path()
+    let raw = std.sys.Fs.read_text(path) ?? return lowpower_default()
+    parse_lowpower_json(raw)
+}
+
+pub fn save_lowpower_config(cfg: LowPowerConfig) -> bool needs { std.sys.Env, std.sys.Fs, OsSys } {
+    let path = lowpower_config_path()
+    let dir = std.path.parent(path) ?? return false
+    if (try std.sys.Fs.make_dir_all(dir)).is_err() { return false }
+    atomic_write_file(path, std.bytes.of_str(encode_lowpower_json(cfg)))
+}
+
+
+@derive(Copy, Eq)
+pub enum WsLayoutMode {
+    Tiling,
+    Scrolling,
+    Windowed,
+}
+
+pub fn ws_layout_as_str(mode: WsLayoutMode) -> str {
+    match mode {
+        .Tiling => "tiling",
+        .Scrolling => "scrolling",
+        .Windowed => "windowed",
+    }
+}
+
+pub fn ws_layout_label(mode: WsLayoutMode) -> str {
+    match mode {
+        .Tiling => "Tiling",
+        .Scrolling => "Scrolling",
+        .Windowed => "Windowed",
+    }
+}
+
+pub fn ws_layout_parse(raw: str) -> Option<WsLayoutMode> {
+    match std.text.lower(raw.trim()) {
+        "tiling" | "dwindle" | "tile" => .Some(.Tiling),
+        "scrolling" | "scroll" => .Some(.Scrolling),
+        "windowed" | "floating" | "float" => .Some(.Windowed),
+        _ => .None,
+    }
+}
+
+pub fn ws_layout_cycle(mode: WsLayoutMode) -> WsLayoutMode {
+    match mode {
+        .Tiling => .Scrolling,
+        .Scrolling => .Windowed,
+        .Windowed => .Tiling,
+    }
+}
+
+pub fn workspace_osd_label(ws_id: u8, mode: WsLayoutMode) -> str {
+    "Space $ws_id · ${ws_layout_label(mode)}"
+}
+
+@derive(Copy, Eq)
+pub struct LabwcStyleConfig {
+    pub default_layout: WsLayoutMode = .Windowed,
+    pub window_gaps: bool = true,
+    pub window_corners: u8 = 0,
+    pub window_titlebars: bool = true,
+    pub window_opacity: u8 = 100,
+    pub one_window_ratio: bool = false,
+    pub maximize_windows: bool = false,
+    pub animations: bool = true,
+    pub hide_dock_on_tiled: bool = false,
+}
+
+pub fn labwc_style_default() -> LabwcStyleConfig {
+    LabwcStyleConfig {}
+}
+
+pub fn labwc_style_clamp_corners(r: u8) -> u8 {
+    std.num.clamp(r, 0u8, 24u8)
+}
+
+pub fn labwc_style_clamp_opacity(pct: u8) -> u8 {
+    std.num.clamp(pct, 50u8, 100u8)
+}
+
+pub fn shell_reduce_motion_active(lp: LowPowerConfig, style: LabwcStyleConfig) -> bool {
+    lowpower_reduce_motion_active(lp) || !style.animations
+}
+
+pub fn labwc_style_config_path() -> str needs { std.sys.Env } {
+    let xdg = shell_env("XDG_CONFIG_HOME")
+    if !xdg.is_empty() { return "$xdg/omarchy/labwc-style.json" }
+    let home = shell_env("HOME")
+    if !home.is_empty() { return "$home/.config/omarchy/labwc-style.json" }
+    "/home/tablet/.config/omarchy/labwc-style.json"
+}
+
+priv fn style_json_u8(data: std.json.Value, key: str, lo: i64, hi: i64, fallback: u8) -> u8 {
+    if data.get_view(key) is .Some(v) {
+        if v.as_i64() is .Some(n) {
+            return std.num.clamp(n, lo, hi).to_u8()
+        }
+        if v.as_f64() is .Some(f) {
+            return std.num.clamp(f, lo.to_f64(), hi.to_f64()).to_u8()
+        }
+    }
+    fallback
+}
+
+priv fn parse_labwc_style_value(data: std.json.Value, fallback_default: WsLayoutMode = .Windowed) -> LabwcStyleConfig {
+    let def_mode = fallback_default
+    if data.get_view("default_layout") is .Some(v) && v.as_str() is .Some(s) {
+        if ws_layout_parse(s) is .Some(m) { def_mode = m }
+    }
+    LabwcStyleConfig {
+        default_layout: def_mode,
+        window_gaps: lp_json_bool(data, "window_gaps", true),
+        window_corners: labwc_style_clamp_corners(style_json_u8(data, "window_corners", 0, 24, 0)),
+        window_titlebars: lp_json_bool(data, "window_titlebars", true),
+        window_opacity: labwc_style_clamp_opacity(style_json_u8(data, "window_opacity", 50, 100, 100)),
+        one_window_ratio: lp_json_bool(data, "one_window_ratio", false),
+        maximize_windows: lp_json_bool(data, "maximize_windows", false),
+        animations: lp_json_bool(data, "animations", true),
+        hide_dock_on_tiled: lp_json_bool(data, "hide_dock_on_tiled", false),
+    }
+}
+
+pub fn parse_labwc_style_json(raw: str) -> LabwcStyleConfig {
+    let data = std.json.Value.parse(raw) ?? return labwc_style_default()
+    parse_labwc_style_value(data)
+}
+
+pub fn encode_labwc_style_json(cfg: LabwcStyleConfig) -> str {
+    let corners = labwc_style_clamp_corners(cfg.window_corners)
+    let opacity = labwc_style_clamp_opacity(cfg.window_opacity)
+    "{\n  \"default_layout\": \"${ws_layout_as_str(cfg.default_layout)}\",\n  \"window_gaps\": ${lp_bool_str(cfg.window_gaps)},\n  \"window_corners\": $corners,\n  \"window_titlebars\": ${lp_bool_str(cfg.window_titlebars)},\n  \"window_opacity\": $opacity,\n  \"one_window_ratio\": ${lp_bool_str(cfg.one_window_ratio)},\n  \"maximize_windows\": ${lp_bool_str(cfg.maximize_windows)},\n  \"animations\": ${lp_bool_str(cfg.animations)},\n  \"hide_dock_on_tiled\": ${lp_bool_str(cfg.hide_dock_on_tiled)}\n}\n"
+}
+
+pub fn load_labwc_style_config() -> LabwcStyleConfig needs { std.sys.Env, std.sys.Fs } {
+    let path = labwc_style_config_path()
+    let raw = std.sys.Fs.read_text(path) ?? return labwc_style_default()
+    parse_labwc_style_json(raw)
+}
+
+pub fn save_labwc_style_config(cfg: LabwcStyleConfig) -> bool needs { std.sys.Env, std.sys.Fs, OsSys } {
+    let path = labwc_style_config_path()
+    let dir = std.path.parent(path) ?? return false
+    if (try std.sys.Fs.make_dir_all(dir)).is_err() { return false }
+    atomic_write_file(path, std.bytes.of_str(encode_labwc_style_json(cfg)))
+}
+
+@derive(Copy, Eq)
+pub struct WorkspaceSlot {
+    pub id: u8 = 1,
+    pub mode: WsLayoutMode = .Windowed,
+    pub windows: u16 = 0,
+}
+
+@derive(Eq)
+pub struct WorkspaceState {
+    pub active: u8 = 1,
+    pub count: u8 = 5,
+    pub default_mode: WsLayoutMode = .Windowed,
+    pub slots: Vec<WorkspaceSlot> = [],
+}
+
+pub fn workspace_default_slots_with_mode(mode: WsLayoutMode) -> Vec<WorkspaceSlot> {
+    let out: Vec<WorkspaceSlot> = []
+    for i in 1u8..=5u8 {
+        out.push(WorkspaceSlot { id: i, mode, windows: 0 })
+    }
+    move out
+}
+
+pub fn workspace_state_with_mode(mode: WsLayoutMode) -> WorkspaceState {
+    WorkspaceState { active: 1, count: 5, default_mode: mode, slots: workspace_default_slots_with_mode(mode) }
+}
+
+pub fn workspace_state_default() -> WorkspaceState {
+    workspace_state_with_mode(.Windowed)
+}
+
+pub fn workspace_active_mode(ws: WorkspaceState) -> WsLayoutMode {
+    for slot in ws.slots {
+        if slot.id == ws.active { return slot.mode }
+    }
+    ws.default_mode
+}
+
+pub fn workspace_switch_local(mut ws: WorkspaceState, id: u8) {
+    if id < 1 || id > ws.count { return }
+    ws.active = id
+}
+
+pub fn workspace_set_mode_local(mut ws: WorkspaceState, id: u8, mode: WsLayoutMode) {
+    for slot in mut ws.slots {
+        if slot.id == id {
+            slot.mode = mode
+            return
+        }
+    }
+}
+
+pub fn workspace_cycle_active_local(mut ws: WorkspaceState) -> WsLayoutMode {
+    let next = ws_layout_cycle(workspace_active_mode(ws))
+    workspace_set_mode_local(mut ws, ws.active, next)
+    next
+}
+
+pub fn parse_labwc_status_json(raw: str) -> Option<(WorkspaceState, LabwcStyleConfig)> {
+    let data = std.json.Value.parse(raw) ?? return .None
+    if !data.is_object() { return .None }
+    let def_mode = WsLayoutMode.Windowed
+    if data.get_view("default") is .Some(v) && v.as_str() is .Some(s) {
+        if ws_layout_parse(s) is .Some(m) { def_mode = m }
+    }
+    let style = if data.get_view("style") is .Some(st_val) && st_val.is_object() {
+        parse_labwc_style_value(st_val, def_mode)
+    } else {
+        let s = labwc_style_default()
+        s.default_layout = def_mode
+        s
+    }
+    let active = style_json_u8(data, "active", 1, 10, 1)
+    let slots: Vec<WorkspaceSlot> = []
+    if data.get_view("workspaces") is .Some(arr) && arr.is_array() {
+        for i in 0..arr.len() {
+            if slots.len() >= 10 { break }
+            let item = arr.at_view(i) ?? continue
+            if !item.is_object() { continue }
+            let id = style_json_u8(item, "id", 1, 10, (i + 1).to_u8())
+            let mode = def_mode
+            if item.get_view("mode") is .Some(mv) && mv.as_str() is .Some(ms) {
+                if ws_layout_parse(ms) is .Some(parsed) { mode = parsed }
+            }
+            let wins = if item.get_view("windows") is .Some(wv) && wv.as_i64() is .Some(wn) {
+                std.num.clamp(wn, 0i64, 999i64).to_u16()
+            } else { 0u16 }
+            slots.push(WorkspaceSlot { id, mode, windows: wins })
+        }
+    }
+    if slots.is_empty() {
+        slots = workspace_default_slots_with_mode(def_mode)
+    }
+    let count = slots.len().to_u8()
+    if active > count { active = 1 }
+    let ws = WorkspaceState { active, count, default_mode: def_mode, slots: move slots }
+    .Some((move ws, style))
+}
+
+
+pub fn stay_awake_state_path() -> str needs { std.sys.Env } {
+    let xdg = shell_env("XDG_STATE_HOME")
+    if !xdg.is_empty() { return "$xdg/omarchy/indicators/stay-awake" }
+    let home = shell_env("HOME")
+    if !home.is_empty() { return "$home/.local/state/omarchy/indicators/stay-awake" }
+    "/home/tablet/.local/state/omarchy/indicators/stay-awake"
+}
+
+pub fn load_stay_awake_state() -> bool needs { std.sys.Env, std.sys.Fs } {
+    std.sys.Fs.exists(stay_awake_state_path()) ?? false
+}
+
+pub fn save_stay_awake_state(on: bool) -> bool needs { std.sys.Env, std.sys.Fs, OsSys } {
+    let path = stay_awake_state_path()
+    if on {
+        let dir = std.path.parent(path) ?? return false
+        if (try std.sys.Fs.make_dir_all(dir)).is_err() { return false }
+        atomic_write_file(path, std.bytes.of_str(""))
+    } else {
+        if !(std.sys.Fs.exists(path) ?? false) { return true }
+        OsSys.unlink(std.bytes.of_str(path)) == 0
+    }
+}
+
+pub fn powerd_idle_command(awake: bool, lock_sec: u32, blank_sec: u32, low_power: LowPowerConfig) -> str {
+    if awake { return "active 0 0" }
+    if low_power.enabled && low_power.aggressive_sleep { return "idle-config 90 90" }
+    let blank = if lock_sec > 0 && blank_sec >= lock_sec { 0u32 } else { blank_sec }
+    "idle-config $lock_sec $blank"
 }

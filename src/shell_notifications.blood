@@ -17,7 +17,7 @@ priv fn notif_dirty(mut s: Shell) {
     shell_dirty(mut s,.Toast)
 }
 
-priv fn shell_notify(mut s: Shell, note: DbusNotif, now: u64) needs { WlSys, GlSys } {
+priv fn shell_notify(mut s: Shell, note: DbusNotif, now: u64) needs { std.sys.Fs, OsSys, WlSys, GlSys } {
     s.note_id += 1
     let visible = shell_has(s,.Notif)
     notif_receive(mut s.model,s.note_id,note,now,visible)
@@ -31,7 +31,7 @@ priv fn shell_notify(mut s: Shell, note: DbusNotif, now: u64) needs { WlSys, GlS
     notif_dirty(mut s)
 }
 
-priv fn shell_bus_event(mut s: Shell, mut worker: HwWorker, move event: DbusEvent, now: u64) needs { WlSys, GlSys, OsSys } {
+priv fn shell_bus_event(mut s: Shell, mut worker: HwWorker, move event: DbusEvent, now: u64) needs { std.sys.Fs, WlSys, GlSys, OsSys } {
     match move event {
         .Notify(note) => shell_notify(mut s,note,now),
         .Close(id) => {
@@ -50,7 +50,9 @@ priv fn shell_bus_event(mut s: Shell, mut worker: HwWorker, move event: DbusEven
                 s.model.hw.plugged = (mask & DBUS_HW_POWER_ONLINE) != 0
                 shell_dirty(mut s,.Bar)
                 shell_dirty(mut s,.Lock)
-                shell_dirty(mut s,.Control)
+                panel_background(mut s,.Control)
+                panel_background(mut s,.Settings)
+                if today_visible(s.model.home) && s.model.today.ids.contains("omarchy.power") { shell_dirty(mut s,.Home) }
                 power_chime(mut s,was_plugged,now)
                 s.power_followup_at = if s.model.hw.plugged { now+2000 } else { 0 }
             }
@@ -58,8 +60,8 @@ priv fn shell_bus_event(mut s: Shell, mut worker: HwWorker, move event: DbusEven
             if (mask & fast) != 0 { hw_worker_update(mut worker,move HwChange.PowerSample) }
             let rest = mask & ~fast
             if rest != 0 { hw_worker_update(mut worker,move HwChange.Changed(rest)) }
-            if (mask & DBUS_HW_NETWORK) != 0 && s.model.control_view == .Wifi { list_networks(mut s,false) }
-            if (mask & DBUS_HW_BLUETOOTH) != 0 && s.model.control_view == .Bluetooth {
+            if (mask & DBUS_HW_NETWORK) != 0 && (s.model.control_view == .Wifi || settings_visible(s,.Wifi)) { list_networks(mut s,false) }
+            if (mask & DBUS_HW_BLUETOOTH) != 0 && (s.model.control_view == .Bluetooth || settings_visible(s,.Bluetooth)) {
                 s.requests.push(move DeviceRequest.BtRefresh)
             }
         },
@@ -76,7 +78,7 @@ priv fn notif_app(store: NotifStore, id: u64) -> str {
     ""
 }
 
-priv fn notif_clear(mut s: Shell) needs { WlSys, GlSys } {
+priv fn notif_clear(mut s: Shell) needs { std.sys.Fs, OsSys, WlSys, GlSys } {
     if s.model.notes.reply_id != 0 { reply_finish(mut s) }
     for n in s.model.notes.items {
         if n.dbus_id != 0 { s.model.notes.outgoing.push(move BusCommand.Closed { id: n.dbus_id, reason: DBUS_NOTIF_CLOSED_DISMISSED }) }
@@ -89,7 +91,7 @@ priv fn notif_clear(mut s: Shell) needs { WlSys, GlSys } {
     notif_dirty(mut s)
 }
 
-priv fn notif_action(mut s: Shell, id: u64, key: str) needs { WlSys, GlSys } {
+priv fn notif_action(mut s: Shell, id: u64, key: str) needs { std.sys.Fs, OsSys, WlSys, GlSys } {
     let dismiss = false
     for n in s.model.notes.items {
         if n.id != id || n.dbus_id == 0 { continue }
@@ -109,13 +111,13 @@ priv fn reply_layer(m: Model) -> u32 {
 }
 
 priv fn reply_layers(mut s: Shell) needs { WlSys } {
-    let level = reply_layer(s.model)
     for h in mut s.hosts {
         if !(h.kind is .Toast | .Notif | .Control | .Settings) { continue }
         if h.role is .Layer(proxy) && proxy != 0 {
+            let level = panel_layer_for(h.kind, s.model)
             let kb = layer_keyboard(h.kind,s.model,false)
             if h.reply_level == level && h.reply_kb == kb { continue }
-            if h.scrim.handle != 0 { configure_scrim(h.scrim,level) }
+            if h.scrim.handle != 0 { configure_scrim(h.scrim,level,h.kind,s.model) }
             configure_layer(proxy,h.surface,h.kind,s.bottom,s.model,true,h.scrim.handle != 0)
             h.reply_level = level
             h.reply_kb = kb
@@ -123,7 +125,7 @@ priv fn reply_layers(mut s: Shell) needs { WlSys } {
     }
 }
 
-priv fn reply_finish(mut s: Shell) needs { WlSys, GlSys } {
+priv fn reply_finish(mut s: Shell) needs { std.sys.Fs, OsSys, WlSys, GlSys } {
     if s.model.notes.reply_id == 0 { return }
     s.model.notes.reply_id = 0
     s.model.notes.reply = ""
@@ -132,7 +134,7 @@ priv fn reply_finish(mut s: Shell) needs { WlSys, GlSys } {
     notif_dirty(mut s)
 }
 
-priv fn reply_focus(mut s: Shell, id: u64) needs { WlSys, OsSys } {
+priv fn reply_focus(mut s: Shell, id: u64) needs { std.sys.Fs, WlSys, OsSys } {
     if s.model.notes.reply_id != id { s.model.notes.reply = "" }
     s.model.notes.reply_id = id
     osk_open_auto(mut s)
@@ -143,7 +145,7 @@ priv fn reply_focus(mut s: Shell, id: u64) needs { WlSys, OsSys } {
             if hit.action == .ReplyFocus(id) {
                 let bounds = hit.bounds
                 let height = (h.configured ?? (0,0)).1.to_f32()
-                let limit = height-32.0-if s.model.osk.visible { OSK_HEIGHT } else { 0.0 }
+                let limit = height-32.0-if s.model.osk.visible { osk_height(s.model) } else { 0.0 }
                 s.model.notes.center.scroll += std.f32.max(0.0,bounds.y+bounds.h-limit)
             }
         }
@@ -157,7 +159,7 @@ priv fn reply_type(mut s: Shell, ch: u32) {
     notif_dirty(mut s)
 }
 
-priv fn reply_send(mut s: Shell) needs { WlSys, GlSys } {
+priv fn reply_send(mut s: Shell) needs { std.sys.Fs, OsSys, WlSys, GlSys } {
     if s.model.notes.reply.is_empty() { return }
     let id = s.model.notes.reply_id
     let dismiss = false
@@ -228,9 +230,23 @@ priv fn center_dismiss(mut m: Model, id: u64) {
 }
 
 priv fn overlay_frame(mut m: Model, kind: SurfaceKind, now: u64) -> bool {
-    if kind == .Settings && m.settings.reveal.active {
-        let _ = ease_tick(mut m.settings.reveal,now)
-        return true
+    if kind == .Settings {
+        let dirty = false
+        if m.settings.reveal.active {
+            let _ = ease_tick(mut m.settings.reveal,now)
+            dirty = true
+        }
+        if m.settings.theme_reveal_active {
+            let elapsed = std.num.max(now, m.settings.theme_reveal_start_ms) - m.settings.theme_reveal_start_ms
+            if elapsed >= SETTINGS_THEME_REVEAL_MS {
+                m.settings.theme_reveal_active = false
+                m.settings.theme_reveal_progress = 1.0
+            } else {
+                m.settings.theme_reveal_progress = settings_theme_reveal_ease(now, m.settings.theme_reveal_start_ms)
+            }
+            dirty = true
+        }
+        return dirty
     }
     if kind == .Control {
         let elapsed = std.num.max(now,m.control.last)-m.control.last
@@ -317,11 +333,11 @@ priv fn overlay_sync(mut s: Shell, now: u64) needs { WlSys, GlSys, OsSys, std.sy
     }
     if shell_has(s,.Control) && !s.model.control.pulling && s.model.control.reveal.target == 0.0
         && (!s.model.control.reveal.active || (s.model.control.close_by != 0 && now >= s.model.control.close_by)) {
-        close_panel(mut s)
+        close_panel_kind(mut s, .Control)
     }
     let c: view NotifCenter = s.model.notes.center
     if !c.pulling && shell_has(s,.Notif) && ((!c.reveal.active && c.reveal.pos == 0.0)
-        || (c.close_by != 0 && now >= c.close_by)) { close_panel(mut s) }
+        || (c.close_by != 0 && now >= c.close_by)) { close_panel_kind(mut s, .Notif) }
     overlay_host(mut s,.Toast,s.model.notes.toast != 0)
     overlay_host(mut s,.Osd,s.model.display_osd.visible)
     overlay_host(mut s,.Flash,s.model.flash.active)
@@ -334,12 +350,13 @@ priv fn control_route(mut s: Shell, module: str, mode: IpcMode, power_menu: bool
         if same { panel_mode(mut s,.Control,.Close) }
         return
     }
-    panel_mode(mut s,.Control,.Open,power_menu)
+    panel_mode(mut s,.Control,.Open,power_menu,false)
     if s.model.control_view == .Wifi { cancel_password(mut s) }
     if s.model.control_view == .Bluetooth { stop_bt_scan(mut s) }
     s.model.control_view = .Main
     control_slide(mut s.model,module,OsSys.monotonic_ms())
     s.model.power_menu = power_menu
+    s.model.clock_panel = false
     if power_menu { s.model.control.subpage_track = EaseTrack {} }
     control_clear_hits(mut s)
     if module == "network" {
@@ -437,20 +454,23 @@ priv fn note_motion(mut s: Shell, mut p: Press, x: f32, y: f32, stamp: u64)
         p.vy = (y-p.y)*rate
         p.stamp = stamp
     }
-    if p.kind == .Control || (p.kind == .Bar && !s.bottom && p.start_x >= s.model.home.w*(2.0/3.0)) {
+    let top_pull = top_pull_contact(s, p)
+    if p.kind == .Control || (top_pull && p.start_x >= s.model.home.w*(2.0/3.0)) {
         return control_motion(mut s,mut p,dx,dy)
     }
-    if p.kind == .Bar {
-        if s.bottom || p.start_x >= s.model.home.w*(2.0/3.0) || (dy <= 0.0 && p.drag == .Idle) { return }
+    if top_pull {
+        if p.start_x >= s.model.home.w*(2.0/3.0) || (dy <= 0.0 && p.drag == .Idle) { return }
         if p.drag == .Idle {
-            if std.f32.abs(dx) > dy || dy < 1.0 { return }
+            if dy < 9.0 || dy < std.f32.abs(dx) * 0.75 { return }
+            p.hit = .None
+            p.cancelled = true
             panel_mode(mut s,.Notif,.Open)
             p.drag = .Pull
             p.origin = 0.0
         }
     } else if !(p.kind is .Toast | .Notif) { return }
     let layout = notif_layout(s.model.home.w,height,1.0)
-    let limit = notif_max_scroll(s.model.notes,layout.list.h-if s.model.osk.visible { OSK_HEIGHT } else { 0.0 })
+    let limit = notif_max_scroll(s.model.notes,layout.list.h-if s.model.osk.visible { osk_height(s.model) } else { 0.0 })
     if p.drag == .Idle && (std.f32.abs(dx) > 6.0 || std.f32.abs(dy) > 6.0) {
         if p.kind == .Toast || (p.card != 0 && std.f32.abs(dx) > std.f32.abs(dy)) {
             p.drag = .Swipe
@@ -495,12 +515,26 @@ priv fn note_lift(mut s: Shell, p: Press, stamp: u64) -> bool needs { OsSys } {
     let vy = if fresh { p.vy } else { 0.0 }
     if p.drag == .Control {
         let span = control_pull_span(s)
-        let keep = vy > 400.0 || (vy > -400.0 && s.model.control.reveal.pos > 0.4)
-        control_snap(mut s.model.control,keep,vy/span,now)
+        let opening = top_pull_contact(s, p)
+        let keep = if opening {
+            vy > 240.0 || (vy > -300.0 && s.model.control.reveal.pos > 0.22)
+        } else {
+            vy > 400.0 || (vy > -400.0 && s.model.control.reveal.pos > 0.4)
+        }
+        let rm = shell_reduce_motion_active(s.model.low_power, s.model.labwc_style)
+        control_snap(mut s.model.control,keep,vy/span,now,rm)
         shell_dirty(mut s,.Control)
         return true
     }
-    if p.drag == .Pull { center_lift(mut s.model.notes.center,vy,s.model.home.h,now) }
+    if p.drag == .Pull {
+        let rm = shell_reduce_motion_active(s.model.low_power, s.model.labwc_style)
+        if top_pull_contact(s, p) {
+            let keep = vy > 240.0 || (vy > -300.0 && s.model.notes.center.reveal.pos > 0.22)
+            center_snap(mut s.model.notes.center,keep,vy/std.f32.max(1.0,s.model.home.h),now,rm)
+        } else {
+            center_lift(mut s.model.notes.center,vy,s.model.home.h,now,rm)
+        }
+    }
     if p.drag == .Swipe {
         if p.kind == .Toast { swipe_release(mut s.model.notes.swipe,vx,vy,now) }
         else { swipe_release(mut s.model.notes.center.swipe,vx,0.0,now) }
@@ -509,8 +543,8 @@ priv fn note_lift(mut s: Shell, p: Press, stamp: u64) -> bool needs { OsSys } {
     true
 }
 
-priv fn center_close(mut s: Shell) needs { OsSys, WlSys, GlSys } {
+priv fn center_close(mut s: Shell) needs { std.sys.Fs, OsSys, WlSys, GlSys } {
     reply_finish(mut s)
-    center_snap(mut s.model.notes.center,false,0.0,OsSys.monotonic_ms())
+    center_snap(mut s.model.notes.center,false,0.0,OsSys.monotonic_ms(),shell_reduce_motion_active(s.model.low_power, s.model.labwc_style))
     shell_dirty(mut s,.Notif)
 }

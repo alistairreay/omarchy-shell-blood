@@ -100,13 +100,13 @@ priv fn launch_progress(mut p: Painter, m: Model, y: f32, mut hits: Vec<Hit>) ne
     let left = p.w*0.5 - 70.0
     let opacity = p.opacity
     p.opacity = opacity * std.f32.max(1.0f32/255.0,ease_eval(.OutCubic,age.to_f32()/120.0))
-    painter_rect(mut p,rect(left,y,140.0,4.0),2.0,m.theme.palette.muted)
-    painter_rect(mut p,rect(left + 81.2*offset,y,58.8,4.0),2.0,m.theme.palette.accent)
+    ui_block(mut p,m.theme,rect(left,y,140.0,4.0),2.0,m.theme.palette.muted)
+    ui_block(mut p,m.theme,rect(left + 81.2*offset,y,58.8,4.0),2.0,m.theme.palette.accent)
     if ms >= 1500 && m.launch.dismiss_at.is_none() {
         p.opacity = opacity * std.f32.max(1.0f32/255.0,ease_eval(.OutCubic,(ms-1500).to_f32()/120.0))
         let button = rect(p.w*0.5 - 54.0,y+16.0,108.0,44.0)
         let bg = theme_elevated_rgb(m.theme)
-        painter_rect(mut p,button,20.0,bg)
+        ui_block(mut p,m.theme,button,0.0,bg)
         painter_center(mut p,button,"Cancel",15.0,theme_ink_on(m.theme,bg))
         ui_hit(mut hits,button,.LaunchCancel)
     }
@@ -160,7 +160,7 @@ pub fn ui_launch_draw_fullscreen(mut p: Painter, m: Model, mut hits: Vec<Hit>) n
     painter_push_clip(mut p,rect(0.0,top,p.w,p.h-top))
     let opacity = p.opacity
     p.opacity *= s.alpha
-    painter_rect_rgba(mut p,r,size*0.28*(1.0-t),m.theme.palette.background,ease_eval(.OutCubic,t*1.45))
+    painter_rect_rgba(mut p,r,ui_rounded(m.theme,r)*(1.0-t),m.theme.palette.background,ease_eval(.OutCubic,t*1.45))
     launch_content(mut p,m,top,mut hits)
     p.opacity = opacity
     painter_pop_clip(mut p)
@@ -174,7 +174,7 @@ pub fn ui_launch_draw_card(mut p: Painter, m: Model, mut hits: Vec<Hit>) needs {
     let w = (p.w-2.0)*scale/1.06
     let h = (p.h-2.0)*scale/1.06
     p.opacity *= m.launch.alpha * ease_eval(.OutCubic,launch_fraction(m.launch)*1.45)
-    ui_card(mut p,m.theme,rect((p.w-w)*0.5,(p.h-h)*0.5,w,h),22.0*scale,m.theme.palette.background)
+    ui_card(mut p,m.theme,rect((p.w-w)*0.5,(p.h-h)*0.5,w,h),m.theme.palette.background)
     launch_content(mut p,m,0.0,mut hits)
     p.opacity = opacity
 }

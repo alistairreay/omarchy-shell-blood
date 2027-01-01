@@ -44,10 +44,10 @@ test "desktop_parse_and_files_dedup" {
 
 test "shell_json_and_hw_parsers" {
     let cfg = parse_shell_config_json("{\"bar\":{\"position\":\"bottom\"},\"home\":{\"dock\":[\"strata\",\"foot\"]}}")
-    assert cfg.bottom
+    assert !cfg.bottom
     assert cfg.dock.len() == 2 && cfg.dock[0] == "strata" && cfg.dock[1] == "foot"
     let def = parse_shell_config_json("{}")
-    assert !def.bottom && def.dock.len() == 4 && def.dock[0] == "strata"
+    assert !def.bottom && def.dock.len() == 2 && def.dock[0] == "foot" && def.dock[1] == "folio"
     assert parse_wpctl_volume("Volume: 0.67 [MUTED]") == Option.Some((67u8, true))
     assert parse_nmcli_network("no:Other:40\nyes:Home\\:5G:82") == Option.Some(("Home:5G", 82u8))
 }
@@ -81,6 +81,10 @@ test "evdev_qwerty_and_sgx_shaders" {
 
 test "XKB sections, NUL and all 95 ASCII symbols round trip" {
     assert check_virtual_ascii()
+}
+
+test "XKB PC keys and Unicode levels" {
+    assert check_virtual_extended()
 }
 
 test "Nine special evdev keys and keysyms" {
@@ -252,7 +256,7 @@ test "Bar and Home rotate both ways with early or late configure" {
 }
 
 test "OSD clears the keyboard and commits both margin changes" {
-    let ok = provide { WlSys, GlSys, OsSys } { check_osd_keyboard() }
+    let ok = provide { std.sys.SystemFs, WlSys, GlSys, OsSys } { check_osd_keyboard() }
     assert ok
 }
 
@@ -313,7 +317,7 @@ test "Icon invalidation and requeue for both watches and all theme commands" {
     assert ok
 }
 
-test "Folio pins strata unless a separate visible Folio owns the ID" {
+test "Dock pins match exact desktop ID without strata takeover or icon-alias hijacking" {
     let ok = provide { GlSys } { check_dock_alias() }
     assert ok
 }
@@ -443,7 +447,7 @@ test "D-Bus 4236-byte ABI and all four payloads" {
 }
 
 test "Private dbus-daemon notification round trip" {
-    let ok = provide { OsSys, DbusSys } { check_bus_live() }
+    let ok = provide { std.sys.SystemFs, OsSys, DbusSys } { check_bus_live() }
     assert ok
 }
 
@@ -498,7 +502,7 @@ test "Notification, media, OSD, flash and module dispatch with worker queue asse
 }
 
 test "Saved network activation precedes authentication retry" {
-    let ok = provide { WlSys, GlSys, OsSys } { check_saved_activation() }
+    let ok = provide { std.sys.SystemFs, WlSys, GlSys, OsSys } { check_saved_activation() }
     assert ok
 }
 
@@ -589,7 +593,7 @@ test "Five clipped subpages entering and leaving with no intermediate taps" {
     assert ok
 }
 
-test "Two floating key previews, edge clamping and raised caps" {
+test "OSK simultaneous edge highlights without preview bubbles" {
     let ok = provide { std.sys.SystemFs, WlSys, GlSys, OsSys } { check_preview_boxes() }
     assert ok
 }
@@ -644,6 +648,13 @@ test "Viewport scrim uses premultiplied ARGB and honors in-flight buffer ownersh
 
 test "Panel priority, geometry and zero rebuilds on 48 unchanged frames" {
     let ok = provide { GlSys } { check_panel_cache() }
+    assert ok
+}
+
+test "Gesture freeze, first settled refresh and quantized scrim commits" {
+    let ok = provide { std.sys.SystemEnv, std.sys.Threads.Live, std.sys.SystemFs, std.sys.SystemStdio, OsSys, GlSys, WlSys } {
+        check_gesture_freeze()
+    }
     assert ok
 }
 
@@ -730,7 +741,7 @@ test "Today offline and empty cards, sharp theme, clipping and glyph-free icons"
 }
 
 test "Today app page icon queue, grid rendering, resize, reset and clamping" {
-    let ok = provide { GlSys,WlSys } { check_today_paging() }
+    let ok = provide { std.sys.SystemFs, OsSys, GlSys,WlSys } { check_today_paging() }
     assert ok
 }
 
@@ -792,6 +803,16 @@ test "Battery ink, bolt and split geometry through 0–100" {
     assert ok
 }
 
+test "Instant plug-in and unplug battery capsule states" {
+    let ok = provide { GlSys } { check_battery_instant_charge() }
+    assert ok
+}
+
+test "Power Saver keeps battery capsule yellow while charging with bolt" {
+    let ok = provide { GlSys } { check_battery_power_saver_charging() }
+    assert ok
+}
+
 test "Bar optical sizes, compact targets and divider edges" {
     let ok = provide { GlSys,std.sys.SystemStdio } { check_bar_metrics() }
     assert ok
@@ -809,5 +830,263 @@ test "Settings pages, navigation, targets and system facts" {
 
 test "Settings controls, scroll, replay, picker handoff and clean dismissal" {
     let ok = provide { std.sys.SystemFs,std.sys.SystemStdio,WlSys,GlSys,OsSys } { check_settings_flow() }
+    assert ok
+}
+
+test "Omarchy defaults, section aliases, Hyprland nesting and border precedence" {
+    assert check_theme_layers()
+}
+
+test "Active theme file replacement, user and greeter overrides and applyTheme" {
+    let ok = provide { std.sys.SystemEnv, std.sys.SystemFs, OsSys } { check_theme_files() }
+    assert ok
+}
+
+test "SGX corner guards, fourth-power shoulders, inner rings and capsules" {
+    assert check_squircle()
+}
+
+test "Phone and tablet panels, Settings switches, tiles and button borders" {
+    let ok = provide { GlSys } { check_panel_chrome() }
+    assert ok
+}
+
+test "Launcher, Dock, OSK, Search, OSD and launch card sharp and rounded geometry" {
+    let ok = provide { GlSys } { check_overlay_chrome() }
+    assert ok
+}
+
+test "Today, toast and notification fills, hairlines, meters and semantic marks" {
+    let ok = provide { GlSys } { check_card_chrome() }
+    assert ok
+}
+
+test "Panel cache refresh after Hyprland, user and IPC changes" {
+    let ok = provide { std.sys.SystemEnv, std.sys.SystemFs, OsSys, GlSys } { check_chrome_refresh() }
+    assert ok
+}
+
+test "Control Center vector marks and text separation" {
+    let ok = provide { GlSys } { check_control_icons() }
+    assert ok
+}
+
+test "Preview gallery parses theme layers and paints miniature desktops" {
+    let ok = provide { std.sys.SystemFs,OsSys,GlSys } { check_settings_theme_previews() }
+    assert ok
+}
+
+test "Wallpaper worker discards stale decodes and releases every GL slot" {
+    let ok = provide { std.sys.SystemFs,std.sys.Threads.Live,ImgSys,OsSys,GlSys,WlSys } { check_settings_thumbs() }
+    assert ok
+}
+
+test "Settings routes, live panels, selectors and persistent choices" {
+    let ok = provide { std.sys.SystemFs,std.sys.SystemStdio,GlSys,WlSys,OsSys } {
+        OsSys.chime_set_no_audio(1)
+        let result = check_settings_all_pages()
+        OsSys.chime_set_no_audio(0)
+        result
+    }
+    assert ok
+}
+
+test "OSK 332 and 308 pt targets, modifiers and terminal keys" {
+    let ok = provide { std.sys.SystemFs, std.sys.SystemStdio, WlSys, GlSys, OsSys } { check_w5_keys() }
+    assert ok
+}
+
+test "Compact atlas growth and queued result generation" {
+    let ok = provide { std.sys.SystemFs, std.sys.SystemStdio, WlSys, GlSys, OsSys } { check_w5_icons() }
+    assert ok
+}
+
+test "Two second independent parked host deadlines" {
+    let ok = provide { std.sys.SystemFs, std.sys.SystemStdio, WlSys, GlSys, OsSys } { check_w5_ttl() }
+    assert ok
+}
+
+test "OSK one VBO capture across both springs, marker and teardown" {
+    let ok = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, WlSys, GlSys, OsSys } { check_w5_deck() }
+    assert ok
+}
+
+test "OSK rotation, exclusive zone, reversal and stalled close" {
+    let ok = provide { std.sys.SystemFs, std.sys.SystemStdio, WlSys, GlSys, OsSys } { check_w5_rotation() }
+    assert ok
+}
+
+test "Home occlusion, preview, real lock and wallpaper texture release" {
+    let ok = provide { std.sys.SystemFs, std.sys.SystemStdio, WlSys, GlSys, OsSys } { check_w5_home() }
+    assert ok
+}
+
+test "OSK exact glyph baselines at both scales" {
+    let ok = provide { GlSys } { check_osk_baseline() }
+    assert ok
+}
+
+test "OSK tablet geometry, PC pages, split islands and nearest keys" {
+    assert check_tablet_layout()
+}
+
+test "OSK reveal taps, jitter, rollover, flick and temporary layers" {
+    let ok = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, WlSys, GlSys, OsSys } { check_tablet(.Rollover) }
+    assert ok
+}
+
+test "OSK stationary accents, selection and cancelled holds" {
+    let ok = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, WlSys, GlSys, OsSys } { check_tablet(.Alts) }
+    assert ok
+}
+
+test "OSK Space scrub, two-axis fade, repeat cancellation and rest" {
+    let ok = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, WlSys, GlSys, OsSys } { check_tablet(.Pad) }
+    assert ok
+}
+
+test "OSK Backspace burst, word cadence and swipe thresholds" {
+    let ok = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, WlSys, GlSys, OsSys } { check_tablet(.Delete) }
+    assert ok
+}
+
+test "OSK mod locks, finger chords, PC toggles and smart spaces" {
+    let ok = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, WlSys, GlSys, OsSys } { check_tablet(.Mods) }
+    assert ok
+}
+
+test "OSK complete flick map, paired accents and popover bounds" {
+    assert check_tablet_symbols()
+}
+
+test "OSK routing, physical keys, held contacts and modal teardown" {
+    let ok = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, OsSys, WlSys, GlSys } { check_shell_integration() }
+    assert ok
+}
+
+test "OSK dictation transcript parser, silence filtering and smart spacing" {
+    assert check_dictation_parse()
+}
+
+test "OSK dictation PCM16 RMS metering, scrolling bars and 60 Hz easing" {
+    assert check_dictation_meter()
+}
+
+test "OSK Mic key geometry, dictation Row 0 C2 squircles, batches and WCAG 4.5:1" {
+    let ok = provide { GlSys } {
+        let p = verify_painter()
+        defer painter_destroy(mut p)
+        check_dictation_ui(mut p)
+    }
+    assert ok
+}
+
+test "OSK dictation state machine transitions, 45 s cap and 2.5 s error toast" {
+    let ok = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, OsSys, WlSys, GlSys } { check_dictation_states() }
+    assert ok
+}
+
+test "OSK non-blocking dictation subprocess flow, mute restore, WAV cleanup and cancel" {
+    let ok = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, OsSys, WlSys, GlSys } { check_dictation_async_flow() }
+    assert ok
+}
+
+test "Wave 12 thumbnail cache key, atomic JPEG write, system hit and copied wallpaper dedup" {
+    let ok = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, OsSys, ImgSys, GlSys } { check_wave12_thumb_cache_and_dedup() }
+    assert ok
+}
+
+test "Wave 12 optimistic theme wallpaper switch, reload dedup and 240 ms single-orientation decode" {
+    let ok = provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Threads.Live, OsSys, WlSys, GlSys, ImgSys } { check_wave12_optimistic_theme_and_dedup() }
+    assert ok
+}
+
+test "Wave 12 distinct Opaque, Glassy pre-blurred and Clear None menubar plus Settings scrim inset" {
+    let ok = provide { GlSys, ImgSys, OsSys } { check_wave12_bar_modes_blur_and_scrim() }
+    assert ok
+}
+
+test "Wave 12 plugged-in-but-draining amber battery icon alongside yellow power-saver charging" {
+    let ok = provide { std.sys.SystemFs, OsSys, GlSys } { check_wave12_battery_plugged_draining() }
+    assert ok
+}
+
+test "Wave 12 Bluetooth power helper and rfkill+bluetoothctl toggle sync" {
+    let ok = provide { std.sys.SystemFs, OsSys } { check_wave12_bt_power_sync() }
+    assert ok
+}
+
+test "Wave 13.5: 420 ms GPU reveal, speaker limiter, kinetic Settings, Hex glass & --live-mic streaming" {
+    let ok = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, OsSys, WlSys, GlSys } { check_wave13_5_polish() }
+    assert ok
+}
+
+test "Wave 13.6: zero-flash icon double-buffer, deferred Retina upload, panel stacking & HDQ glitch filter" {
+    let ok = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, OsSys, WlSys, GlSys, ImgSys } { check_wave13_6_fixes() }
+    assert ok
+}
+
+test "Wave 13.7: 3-layer frosted blur to Retina push & 1x wipe scale target" {
+    let ok = provide { OsSys, WlSys, GlSys, ImgSys } { check_wave13_7_halfres_wipe() }
+    assert ok
+}
+
+test "Wave 13.8b: Control Center outside tap/swipe closes immediately without drag; inside pane still drags" {
+    let ok = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, WlSys, GlSys, OsSys } { check_wave13_8b_control_outside() }
+    assert ok
+}
+
+test "Wave 13.9: friendly audio output labels and Night Light warm overlay fallback" {
+    let ok = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, WlSys, GlSys, OsSys } { check_wave13_9_audio_and_nightlight() }
+    assert ok
+}
+
+test "Wave 13.10: desktop drag persistence, pin-to-dock, context menu, properties & wallpaper hold" {
+    let ok = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, WlSys, GlSys, OsSys } { check_wave13_10_desktop_drag_and_menu() }
+    assert ok
+}
+
+test "Wave 13.10: minimal Dock, Trash, running indicators, dynamic icons, pull-up remove, resize, auto-hide & bounce" {
+    let ok = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, WlSys, GlSys, OsSys } { check_wave13_10_dock_overhaul() }
+    assert ok
+}
+
+test "Wave 13.10: AirPlay & Chromecast zero-clutter audio UI and receiver toggle" {
+    let ok = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, WlSys, GlSys, OsSys } { check_wave13_10_airplay_cast_audio() }
+    assert ok
+}
+
+test "Wave 13.11: Configurable Low Power Mode JSON persistence, Control Center amber tile, Settings levers & reduce motion" {
+    let ok = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, WlSys, GlSys, OsSys } { check_wave13_11_low_power_mode() }
+    assert ok
+}
+
+test "Wave 13.12: Omarchy ■/●/▲ workspace modes, labwc-style.json, Settings Appearance toggles & Dock auto-hide" {
+    let ok = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, WlSys, GlSys, OsSys } { check_wave13_12_workspace_modes() }
+    assert ok
+}
+
+test "Wave 13.13: Stay Awake persistence, powerd idle-config sync, sleep inhibitor & inotify" {
+    let ok = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, WlSys, GlSys, OsSys } { check_wave13_13_stay_awake() }
+    assert ok
+}
+
+test "Wave 13.14: self-test isolation, top-locked bar, audio sort/tags, honest corners, touch dock & hot-reload" {
+    let ok = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, OsSys, WlSys, GlSys } { check_wave13_14_ux_polish() }
+    assert ok
+}
+
+test "Wave 14: Omarchy A aesthetic, 37-agent smart filter, theme bg thumbs, Clock Panel, DNS switcher & dock dedup" {
+    let ok = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, OsSys, ImgSys, GlSys, WlSys } { check_wave14_shell_upgrade() }
+    assert ok
+}
+
+test "Wave 14.1: Settings top-bar swipe, bottom-edge Home/Overview dismiss & 420 ms radial theme reveal" {
+    let ok = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, OsSys, ImgSys, GlSys, WlSys } { check_wave14_1_fixes() }
+    assert ok
+}
+
+test "Wave 14.2: decoupled OSK themes, Super key, 5-row Terminal, CapsLock isolation, swipe-dismiss & Omarchy Menu" {
+    let ok = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, OsSys, ImgSys, GlSys, WlSys } { check_wave14_2_osk_and_menu() }
     assert ok
 }

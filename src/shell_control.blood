@@ -13,7 +13,9 @@ priv fn control_clear_hits(mut s: Shell) {
 }
 
 priv fn control_close(mut s: Shell) needs { OsSys } {
-    control_snap(mut s.model.control,false,0.0,OsSys.monotonic_ms())
+    if !(s.model.control.reveal.target == 0.0 && !s.model.control.pulling && s.model.control.reveal.active) {
+        control_snap(mut s.model.control,false,0.0,OsSys.monotonic_ms(),shell_reduce_motion_active(s.model.low_power, s.model.labwc_style))
+    }
     control_clear_hits(mut s)
 }
 
@@ -37,15 +39,18 @@ priv fn control_pull_span(s: Shell) -> f32 {
 
 priv fn control_motion(mut s: Shell, mut p: Press, dx: f32, dy: f32)
     needs { std.sys.Fs, WlSys, GlSys, OsSys } {
-    if p.hit is .Some(hit) && (hit.action is .Brightness | .Volume | .MicVolume) { return }
+    let from_top = top_pull_contact(s, p)
+    if !from_top && p.hit is .Some(hit) && (hit.action is .Brightness | .Volume | .MicVolume | .Close) { return }
     if p.drag == .Idle {
-        if std.f32.abs(dx) > std.f32.abs(dy) || s.model.control.pulling { return }
-        if p.kind == .Bar {
-            if dy < 1.0 { return }
+        if s.model.control.pulling { return }
+        if from_top {
+            if dy < 9.0 || dy < std.f32.abs(dx) * 0.75 { return }
+            p.hit = .None
+            p.cancelled = true
             panel_mode(mut s,.Control,.Open)
             p.origin = 0.0
         } else {
-            if dy >= -6.0 { return }
+            if std.f32.abs(dx) > std.f32.abs(dy) || dy >= -6.0 { return }
             p.origin = s.model.control.reveal.pos
         }
         p.drag = .Control
@@ -71,7 +76,7 @@ priv fn control_change(mut s: Shell, mut worker: HwWorker, action: UiAction) nee
         },
         .NightLight => {
             s.model.hw.night_light = !s.model.hw.night_light
-            nightlight_apply(s,s.model.hw.night_light)
+            nightlight_apply(mut s,s.model.hw.night_light)
             hw_worker_update(mut worker,move HwChange.NightLight(s.model.hw.night_light))
         },
         .Media => { let _ = media_command(mut s.model,"playPause") },
@@ -97,10 +102,68 @@ priv fn control_change(mut s: Shell, mut worker: HwWorker, action: UiAction) nee
         .SetSource(i) => if i < s.model.hw.audio_sources.len() {
             hw_worker_update(mut worker,move HwChange.SetSource(s.model.hw.audio_sources[i].0.clone()))
         },
+        .ToggleAudioReceiver => {
+            s.model.hw.audio_receiver = !s.model.hw.audio_receiver
+            hw_worker_update(mut worker, move HwChange.AudioReceiver(s.model.hw.audio_receiver))
+        },
+        .SetDns(provider) => {
+            s.model.hw.dns_server = match provider { 1 => "1.1.1.1", 2 => "8.8.8.8", _ => "" }
+            hw_worker_update(mut worker, move HwChange.SetDns(provider))
+        },
         _ => return,
     }
     shell_dirty(mut s,.Control)
     shell_dirty(mut s,.Bar)
     shell_dirty(mut s,.Lock)
     shell_dirty(mut s,.Settings)
+}
+
+
+priv fn lowpower_apply_action(mut s: Shell, mut worker: HwWorker, action: UiAction)
+    needs { std.sys.Env, std.sys.Fs, WlSys, OsSys } {
+    let was_enabled = s.model.low_power.enabled
+    let cmd = ""
+    match action {
+        .LowPower => {
+            s.model.low_power.enabled = !was_enabled
+            cmd = if s.model.low_power.enabled { "enable" } else { "disable" }
+        },
+        .LowPowerCapBrightness => {
+            s.model.low_power.cap_brightness = !s.model.low_power.cap_brightness
+            if s.model.low_power.enabled { cmd = "apply" }
+        },
+        .LowPowerBrightnessCap(pct) => {
+            s.model.low_power.brightness_cap_pct = lowpower_clamp_brightness_cap(pct)
+            if s.model.low_power.enabled { cmd = "apply" }
+        },
+        .LowPowerPauseDaemons => {
+            s.model.low_power.pause_daemons = !s.model.low_power.pause_daemons
+            if s.model.low_power.enabled { cmd = "apply" }
+        },
+        .LowPowerDisableBtIdle => {
+            s.model.low_power.disable_bt_idle = !s.model.low_power.disable_bt_idle
+            if s.model.low_power.enabled { cmd = "apply" }
+        },
+        .LowPowerOmatubeEco => {
+            s.model.low_power.omatube_eco = !s.model.low_power.omatube_eco
+            if s.model.low_power.enabled { cmd = "apply" }
+        },
+        .LowPowerReduceMotion => {
+            s.model.low_power.reduce_motion = !s.model.low_power.reduce_motion
+            if s.model.low_power.enabled { cmd = "apply" }
+        },
+        .LowPowerAggressiveSleep => {
+            s.model.low_power.aggressive_sleep = !s.model.low_power.aggressive_sleep
+            if s.model.low_power.enabled { cmd = "apply" }
+        },
+        _ => return,
+    }
+    let _ = save_lowpower_config(s.model.low_power)
+    if !cmd.is_empty() {
+        hw_worker_update(mut worker, move HwChange.LowPower(move cmd))
+    }
+    shell_dirty(mut s, .Control)
+    shell_dirty(mut s, .Bar)
+    shell_dirty(mut s, .Lock)
+    shell_dirty(mut s, .Settings)
 }

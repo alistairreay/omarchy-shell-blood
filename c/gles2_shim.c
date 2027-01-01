@@ -59,12 +59,13 @@ enum {
     GL_SCISSOR_TEST = 0x0C11, GL_UNPACK_ALIGNMENT = 0x0CF5, GL_TEXTURE_2D = 0x0DE1,
     GL_UNSIGNED_BYTE = 0x1401, GL_UNSIGNED_SHORT = 0x1403, GL_FLOAT = 0x1406,
     GL_RGBA = 0x1908, GL_RED_EXT = 0x1903, GL_LUMINANCE = 0x1909, GL_RENDERER = 0x1F01,
-    GL_EXTENSIONS = 0x1F03, GL_LINEAR = 0x2601, GL_TEXTURE_MAG_FILTER = 0x2800,
+    GL_EXTENSIONS = 0x1F03, GL_NEAREST = 0x2600, GL_LINEAR = 0x2601, GL_TEXTURE_MAG_FILTER = 0x2800,
     GL_TEXTURE_MIN_FILTER = 0x2801, GL_TEXTURE_WRAP_S = 0x2802, GL_TEXTURE_WRAP_T = 0x2803,
-    GL_COLOR_BUFFER_BIT = 0x4000, GL_CLAMP_TO_EDGE = 0x812F, GL_TEXTURE0 = 0x84C0,
+    GL_COLOR_BUFFER_BIT = 0x4000, GL_CLAMP_TO_EDGE = 0x812F, GL_TEXTURE0 = 0x84C0, GL_TEXTURE1 = 0x84C1, GL_TEXTURE2 = 0x84C2,
     GL_ARRAY_BUFFER = 0x8892, GL_ELEMENT_ARRAY_BUFFER = 0x8893, GL_STREAM_DRAW = 0x88E0,
     GL_STATIC_DRAW = 0x88E4, GL_FRAGMENT_SHADER = 0x8B30, GL_VERTEX_SHADER = 0x8B31,
-    GL_COMPILE_STATUS = 0x8B81, GL_LINK_STATUS = 0x8B82
+    GL_COMPILE_STATUS = 0x8B81, GL_LINK_STATUS = 0x8B82,
+    GL_FRAMEBUFFER = 0x8D40, GL_COLOR_ATTACHMENT0 = 0x8CE0, GL_FRAMEBUFFER_COMPLETE = 0x8CD5
 };
 
 typedef unsigned int GLuint;
@@ -139,7 +140,12 @@ typedef EGLBoolean (*SwapDamage)(void *, void *, const int *, int);
     X(gles, void, glPixelStorei, (GLenum, int)) \
     X(gles, void, glTexParameteri, (GLenum, GLenum, int)) \
     X(gles, void, glTexImage2D, (GLenum, int, int, int, int, int, GLenum, GLenum, const void *)) \
-    X(gles, void, glTexSubImage2D, (GLenum, int, int, int, int, int, GLenum, GLenum, const void *))
+    X(gles, void, glTexSubImage2D, (GLenum, int, int, int, int, int, GLenum, GLenum, const void *)) \
+    X(gles, void, glGenFramebuffers, (int, GLuint *)) \
+    X(gles, void, glDeleteFramebuffers, (int, const GLuint *)) \
+    X(gles, void, glBindFramebuffer, (GLenum, GLuint)) \
+    X(gles, void, glFramebufferTexture2D, (GLenum, GLenum, GLenum, GLuint, int)) \
+    X(gles, GLenum, glCheckFramebufferStatus, (GLenum))
 
 typedef struct {
     void *wayland, *egl, *gles;
@@ -202,17 +208,52 @@ typedef struct {
     size_t vertex_offset, index_offset;
     float pw, ph;
     Clip clip;
+    GLuint thumb;
+    uint8_t opaque;
 } Draw;
+#define MAX_THUMB_SLOTS 64
+typedef struct SnapshotBuffers {
+    GLuint ids[RING_SIZE * 2];
+    unsigned slot;
+    struct SnapshotBuffers *next;
+} SnapshotBuffers;
+
 typedef struct {
+    float x, y, w, h;
+    float phase, voice, pulse, dock_t;
+    float r, g, b, cr, cg, cb;
+    float pw, ph;
+} HexGlassCmd;
+
+typedef struct {
+    SnapshotBuffers *pending;
     void *config, *context;
     GLenum format;
     GLuint quad_ebo, ring_vbo[RING_SIZE], ring_ibo[RING_SIZE];
     unsigned ring_idx;
     GLuint atlas, rgba_atlas;
+    GLuint thumb_tex[MAX_THUMB_SLOTS], recording_thumb;
+    uint8_t thumb_opaque[MAX_THUMB_SLOTS], recording_opaque;
+    int thumb_live_count;
     GLuint wall_tex;
     uint32_t wall_w, wall_h;
     uint64_t wall_rev;
+    GLuint bar_blur_tex;
+    uint64_t bar_blur_rev;
+    GLuint wall_wipe_prog, wall_quad_vbo;
+    int wall_wipe_u_old, wall_wipe_u_blur, wall_wipe_u_new, wall_wipe_u_wipe, wall_wipe_u_focus;
+    GLuint hex_glass_prog, hex_glass_vbo;
+    int hex_u_proj, hex_u_half, hex_u_state, hex_u_accent, hex_u_cyan;
+    HexGlassCmd hex_glass;
+    int hex_glass_active;
+    GLuint wall_cur_tex, wall_old_tex, wall_stage_tex, wall_blur_tex;
+    uint32_t wall_cur_w, wall_cur_h, wall_old_w, wall_old_h, wall_stage_w, wall_stage_h;
+    GLuint reveal_fbo, reveal_old_tex, reveal_new_tex, reveal_prog, reveal_quad_vbo;
+    uint32_t reveal_old_w, reveal_old_h, reveal_new_w, reveal_new_h;
+    int reveal_u_old, reveal_u_new, reveal_u_size, reveal_u_center, reveal_u_circle, reveal_u_ring;
+    void *reveal_owner;
     uint32_t atlas_w, atlas_h, rgba_w, rgba_h;
+    int atlas_filter;
     uint64_t atlas_gen, atlas_rev, rgba_gen, rgba_rev;
     Program programs[PROGRAM_COUNT];
     uint8_t *vbuf, *ibuf;
@@ -232,14 +273,17 @@ typedef struct {
     Shared *shared;
     void *wl_surface;
     void *window, *surface;
+    uint32_t width, height;
     int transparent, failed;
     Clip clip;
     // Immutable between captures. Geometry lives in dedicated GPU buffers,
     // independent of all other windows sharing the streaming ring.
-    GLuint buffers[2];
+    SnapshotBuffers *buffers;
     Draw *cached;
     size_t capacity, count;
     uint64_t generation;
+    HexGlassCmd cached_hex_glass;
+    int cached_hex_glass_active;
 } Window;
 typedef struct {
     float dx, dy, scale, alpha;
@@ -386,12 +430,24 @@ static Display *get_display(uint64_t wl)
     return d;
 }
 
+// Only drain on the owning context. EGL sharing may have failed.
+static void drain_buffers(Shared *s, int bound)
+{
+    while (s->pending) {
+        SnapshotBuffers *b = s->pending;
+        s->pending = b->next;
+        if (bound) gl.glDeleteBuffers(RING_SIZE * 2, b->ids);
+        free(b);
+    }
+}
+
 static int make_current(Window *w)
 {
     if (current == w) return 1;
     if (!w->surface || !gl.eglMakeCurrent(w->display->egl, w->surface, w->surface,
                                           w->shared->context)) return 0;
     current = w;
+    drain_buffers(w->shared, 1);
     return 1;
 }
 
@@ -404,8 +460,14 @@ void omarchy_gl_unbind_window(uint64_t win)
 
 static void release_snapshot(Window *w)
 {
-    if (w->buffers[0] && make_current(w)) gl.glDeleteBuffers(2, w->buffers);
-    memset(w->buffers, 0, sizeof(w->buffers));
+    // Never bind a parked wl_surface to release its VBOs.
+    if (w->buffers) {
+        Shared *s = w->shared;
+        w->buffers->next = s->pending;
+        s->pending = w->buffers;
+        w->buffers = NULL;
+        if (current && current->shared == s) drain_buffers(s, 1);
+    }
     free(w->cached);
     w->cached = NULL;
     w->capacity = w->count = 0;
@@ -423,6 +485,8 @@ static int drop_swapchain(Window *w)
     w->surface = NULL;
     if (w->window) gl.wl_egl_window_destroy(w->window);
     w->window = NULL;
+    w->width = 0;
+    w->height = 0;
     return ok;
 }
 
@@ -432,13 +496,19 @@ static int create_swapchain(Window *w, uint32_t width, uint32_t height)
     if (!w->window) return 0;
     w->surface = gl.eglCreateWindowSurface(w->display->egl, w->shared->config, w->window, NULL);
     if (!make_current(w)) return 0;
-    return gl.eglSwapInterval(w->display->egl, 0);
+    if (!gl.eglSwapInterval(w->display->egl, 0)) return 0;
+    w->width = width;
+    w->height = height;
+    return 1;
 }
+
+void omarchy_gl_theme_reveal_finish(uint64_t win);
 
 void omarchy_gl_destroy_window(uint64_t win)
 {
     Window *w = PTR(win);
     if (!w) return;
+    if (w->shared && w->shared->reveal_owner == w) omarchy_gl_theme_reveal_finish(win);
     drop_swapchain(w);
     free(w);
 }
@@ -452,6 +522,63 @@ static void delete_buffers(Shared *s)
 
 // All surfaces have gone by now. On EGL without surfaceless contexts
 // destroying the last context releases the entire share group implicitly.
+static void delete_thumbs(Shared *s)
+{
+    for (int i = 0; i < MAX_THUMB_SLOTS; ++i) {
+        if (s->thumb_tex[i]) gl.glDeleteTextures(1, &s->thumb_tex[i]);
+        s->thumb_tex[i] = 0;
+        s->thumb_opaque[i] = 0;
+    }
+    s->thumb_live_count = 0;
+}
+
+void omarchy_gl_destroy_thumbs(uint64_t win)
+{
+    Window *w = PTR(win);
+    if (w && w->shared->thumb_live_count && make_current(w)) delete_thumbs(w->shared);
+}
+
+int32_t omarchy_gl_thumb_count(uint64_t win)
+{
+    Window *w = PTR(win);
+    return w ? w->shared->thumb_live_count : 0;
+}
+
+int32_t omarchy_gl_upload_thumb(uint64_t win, uint32_t slot, const uint8_t *rgba,
+                                size_t len, uint32_t width, uint32_t height)
+{
+    Window *w = PTR(win);
+    if (!w || slot >= MAX_THUMB_SLOTS || !rgba || !width || !height || width > 320 || height > 240 ||
+        len != (size_t)4 * width * height || !make_current(w)) return 0;
+    Shared *s = w->shared;
+    GLuint *id = &s->thumb_tex[slot];
+    if (!*id) {
+        gl.glGenTextures(1, id);
+        if (!*id) return 0;
+        ++s->thumb_live_count;
+    }
+    gl.glActiveTexture(GL_TEXTURE0);
+    gl.glBindTexture(GL_TEXTURE_2D, *id);
+    gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    while (gl.glGetError() != 0) {}
+    gl.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    if (gl.glGetError()) {
+        gl.glDeleteTextures(1,id);
+        *id = 0;
+        --s->thumb_live_count;
+        return 0;
+    }
+    uint8_t opaque = 1;
+    for (size_t i = 3; i < len; i += 4) {
+        if (rgba[i] != 255) { opaque = 0; break; }
+    }
+    s->thumb_opaque[slot] = opaque;
+    return 1;
+}
+
 void omarchy_gl_release_display(uint64_t wl)
 {
     Display **link = &displays;
@@ -464,15 +591,32 @@ void omarchy_gl_release_display(uint64_t wl)
         if (!s->context) continue;
         if (gl.eglMakeCurrent(d->egl, NULL, NULL, s->context)) {
             current = NULL;
+            drain_buffers(s, 1);
             gl.glUseProgram(0);
             for (int j = 0; j < PROGRAM_COUNT; ++j)
                 if (s->programs[j].id) gl.glDeleteProgram(s->programs[j].id);
             delete_buffers(s);
+            delete_thumbs(s);
             gl.glDeleteTextures(1, &s->atlas);
             gl.glDeleteTextures(1, &s->rgba_atlas);
             gl.glDeleteTextures(1, &s->wall_tex);
+            if (s->bar_blur_tex) gl.glDeleteTextures(1, &s->bar_blur_tex);
+            if (s->wall_cur_tex) gl.glDeleteTextures(1, &s->wall_cur_tex);
+            if (s->wall_old_tex) gl.glDeleteTextures(1, &s->wall_old_tex);
+            if (s->wall_stage_tex) gl.glDeleteTextures(1, &s->wall_stage_tex);
+            if (s->wall_blur_tex) gl.glDeleteTextures(1, &s->wall_blur_tex);
+            if (s->wall_wipe_prog) gl.glDeleteProgram(s->wall_wipe_prog);
+            if (s->wall_quad_vbo) gl.glDeleteBuffers(1, &s->wall_quad_vbo);
+            if (s->hex_glass_prog) gl.glDeleteProgram(s->hex_glass_prog);
+            if (s->hex_glass_vbo) gl.glDeleteBuffers(1, &s->hex_glass_vbo);
+            if (s->reveal_old_tex) gl.glDeleteTextures(1, &s->reveal_old_tex);
+            if (s->reveal_new_tex) gl.glDeleteTextures(1, &s->reveal_new_tex);
+            if (s->reveal_fbo) gl.glDeleteFramebuffers(1, &s->reveal_fbo);
+            if (s->reveal_prog) gl.glDeleteProgram(s->reveal_prog);
+            if (s->reveal_quad_vbo) gl.glDeleteBuffers(1, &s->reveal_quad_vbo);
             gl.eglMakeCurrent(d->egl, NULL, NULL, NULL);
         }
+        drain_buffers(s, 0);
         gl.eglDestroyContext(d->egl, s->context);
         free(s->vbuf);
         free(s->ibuf);
@@ -552,6 +696,7 @@ uint64_t omarchy_gl_create_window(uint64_t display, uint64_t surface, uint32_t w
                     has_extension(ext, "GL_ARB_texture_rg") ? GL_RED_EXT : GL_LUMINANCE;
         if (!create_buffers(s)) {
             delete_buffers(s);
+            delete_thumbs(s);
             goto fail;
         }
         gl.glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
@@ -568,13 +713,18 @@ int32_t omarchy_gl_resize_window(uint64_t win, uint32_t width, uint32_t height)
 {
     Window *w = PTR(win);
     if (!w || !valid_size(width, height)) return 0;
-    if (!w->wl_surface) {
+    if (w->window && w->surface) {
+        // Resize the live Wayland EGL window in place so Mesa (including
+        // MESA_GL_PREROTATE) retains its existing EGLSurface and CMA buffers
+        // across orientation changes instead of churning swapchain memory.
+        release_snapshot(w);
         gl.wl_egl_window_resize(w->window, (int)width, (int)height, 0, 0);
+        w->width = width;
+        w->height = height;
         return 1;
     }
-    // A delayed wl_buffer.release can strand old Mesa images on an idle surface.
-    // Retire the entire swapchain, keeping the role, context and GPU assets.
-    return w->display && w->shared && w->surface && drop_swapchain(w) &&
+    if (!w->wl_surface) return 0;
+    return w->display && w->shared && drop_swapchain(w) &&
            create_swapchain(w, width, height);
 }
 
@@ -664,6 +814,9 @@ int32_t omarchy_gl_begin_frame(uint64_t win, uint32_t width, uint32_t height,
     w->failed = 1;
     if (!valid_size(width, height) || !make_current(w)) return 0;
     w->shared->vbytes = w->shared->ibytes = w->shared->count = 0;
+    w->shared->hex_glass_active = 0;
+    if (!w->width) w->width = width;
+    if (!w->height) w->height = height;
     w->clip = (Clip){0};
     gl.glViewport(0, 0, (int)width, (int)height);
     gl.glDisable(GL_DEPTH_TEST);
@@ -705,8 +858,9 @@ int32_t omarchy_gl_upload_atlas(uint64_t win, const uint8_t *pixels, size_t len,
     if (full) {
         gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        s->atlas_filter = GL_NEAREST;
         gl.glTexImage2D(GL_TEXTURE_2D, 0, (int)s->format, (int)width, (int)height,
                         0, s->format, GL_UNSIGNED_BYTE, pixels);
     } else {
@@ -775,6 +929,18 @@ uint64_t omarchy_gl_wallpaper_revision(uint64_t win)
     return s && s->wall_tex && s->wall_w ? s->wall_rev : UINT64_MAX;
 }
 
+void omarchy_gl_destroy_wallpaper(uint64_t win)
+{
+    Window *w = PTR(win);
+    if (!w) return;
+    Shared *s = w->shared;
+    if (s->wall_tex) {
+        if (!make_current(w)) return;
+        gl.glDeleteTextures(1, &s->wall_tex);
+    }
+    s->wall_tex = s->wall_w = s->wall_h = s->wall_rev = 0;
+}
+
 static int wall_cached(Shared *s, uint32_t w, uint32_t h, uint64_t rev)
 {
     return s->wall_tex && s->wall_rev == rev && s->wall_w == w && s->wall_h == h;
@@ -795,8 +961,8 @@ static int32_t upload_wallpaper(uint64_t win, const uint8_t *pixels,
     gl.glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     gl.glTexImage2D(GL_TEXTURE_2D, 0, format, w, h, 0, format, GL_UNSIGNED_BYTE, pixels);
     if (debug_errors && gl.glGetError()) {
         s->wall_w = s->wall_h = 0;
@@ -848,6 +1014,58 @@ int32_t omarchy_gl_upload_wallpaper_xrgb_fd(uint64_t win, int32_t fd,
     return ok;
 }
 
+void omarchy_gl_destroy_bar_blur(uint64_t win)
+{
+    Window *w = PTR(win);
+    if (!w) return;
+    Shared *s = w->shared;
+    if (s->bar_blur_tex) {
+        if (!make_current(w)) return;
+        gl.glDeleteTextures(1, &s->bar_blur_tex);
+    }
+    s->bar_blur_tex = 0;
+    s->bar_blur_rev = 0;
+}
+
+int32_t omarchy_gl_upload_bar_blur_rgba(uint64_t win, const uint8_t *pixels,
+    size_t len, uint32_t w, uint32_t h, uint64_t rev)
+{
+    Window *window = PTR(win);
+    if (!window || !w || !h || w > 512 || h > 64) return 0;
+    Shared *s = window->shared;
+    if (s->bar_blur_tex && s->bar_blur_rev == rev) return 1;
+    if (!pixels || len < (size_t)4 * w * h || !make_current(window)) return 0;
+    gl.glActiveTexture(GL_TEXTURE0);
+    if (!s->bar_blur_tex) gl.glGenTextures(1, &s->bar_blur_tex);
+    if (!s->bar_blur_tex) return 0;
+    gl.glBindTexture(GL_TEXTURE_2D, s->bar_blur_tex);
+    gl.glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    gl.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (int)w, (int)h, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    if (debug_errors && gl.glGetError()) return 0;
+    s->bar_blur_rev = rev;
+    return 1;
+}
+
+int32_t omarchy_gl_upload_bar_blur_fd(uint64_t win, int32_t fd, uint32_t byte_offset,
+    uint32_t w, uint32_t h, uint64_t rev)
+{
+    Window *window = PTR(win);
+    if (!window || !w || !h || w > 512 || h > 64) return 0;
+    if (window->shared->bar_blur_tex && window->shared->bar_blur_rev == rev) return 1;
+    size_t need = (size_t)byte_offset + (size_t)4 * w * h;
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) || st.st_size < (off_t)need) return 0;
+    const uint8_t *src = mmap(NULL, need, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (src == MAP_FAILED) return 0;
+    int32_t ok = omarchy_gl_upload_bar_blur_rgba(win, src + byte_offset, (size_t)4 * w * h, w, h, rev);
+    munmap((void *)src, need);
+    return ok;
+}
+
 void omarchy_gl_set_scissor(uint64_t win, int32_t x, int32_t y, int32_t width, int32_t height)
 {
     Window *w = PTR(win);
@@ -880,8 +1098,8 @@ static void *record(Window *w, int type, int stride, float pw, float ph,
 {
     Shared *s = w->shared;
     if (w->failed || current != w || !(pw > 0 && ph > 0) ||
-        (type == GLYPH && !s->atlas_h) || ((type == TEXTURED_RGBA || type == TEXTURED_FLAT) && !s->rgba_h) ||
-        (type == TEXTURED_WALL && !s->wall_h)) goto fail;
+        (type == GLYPH && !s->atlas_h) || ((type == TEXTURED_RGBA || type == TEXTURED_FLAT) && !s->rgba_h && !s->recording_thumb) ||
+        (type == TEXTURED_WALL && !s->wall_h && !s->recording_thumb)) goto fail;
     void *buf = reserve(s->vbuf, &s->vcap, s->vbytes, vbytes);
     if (!buf) goto fail;
     s->vbuf = buf;
@@ -893,7 +1111,7 @@ static void *record(Window *w, int type, int stride, float pw, float ph,
     buf = reserve(s->draws, &s->dcap, s->count * sizeof(Draw), sizeof(Draw));
     if (!buf) goto fail;
     s->draws = buf;
-    s->draws[s->count++] = (Draw){type, stride, count, s->vbytes, ibytes ? s->ibytes : 0, pw, ph, w->clip};
+    s->draws[s->count++] = (Draw){type, stride, count, s->vbytes, ibytes ? s->ibytes : 0, pw, ph, w->clip, s->recording_thumb, s->recording_opaque};
     void *dst = s->vbuf + s->vbytes;
     s->vbytes += vbytes;
     s->ibytes += ibytes;
@@ -1100,6 +1318,18 @@ void omarchy_gl_draw_tex_flat(uint64_t win, const RgbaQuad *q, size_t n, float p
     draw_quads(PTR(win), q, n, pw, ph, TEXTURED_FLAT, sizeof(*q), sizeof(GlyphVert), expand_flat);
 }
 
+void omarchy_gl_draw_thumb(uint64_t win, uint32_t slot, const RgbaQuad *q, size_t n, float pw, float ph)
+{
+    Window *w = PTR(win);
+    if (!w || !q || !n || slot >= MAX_THUMB_SLOTS || !w->shared->thumb_tex[slot]) return;
+    w->shared->recording_thumb = w->shared->thumb_tex[slot];
+    w->shared->recording_opaque = w->shared->thumb_opaque[slot];
+    if (q->radius > 0) omarchy_gl_draw_rgba(win, q, n, pw, ph);
+    else omarchy_gl_draw_tex_flat(win, q, n, pw, ph);
+    w->shared->recording_thumb = 0;
+    w->shared->recording_opaque = 0;
+}
+
 typedef struct { float x, y, w, h, u0, v0, u1, v1, r, g, b, ar, ag, ab; } WallQuad;
 typedef struct { float x, y, u, v, r, g, b, ar, ag, ab; } WallVert;
 
@@ -1122,6 +1352,15 @@ void omarchy_gl_draw_wallpaper(uint64_t win, const WallQuad *q, size_t n, float 
     draw_quads(PTR(win), q, n, pw, ph, TEXTURED_WALL, sizeof(*q), sizeof(WallVert), expand_wall);
 }
 
+void omarchy_gl_draw_bar_blur(uint64_t win, const WallQuad *q, size_t n, float pw, float ph)
+{
+    Window *w = PTR(win);
+    if (!w || !q || !n || !w->shared->bar_blur_tex) return;
+    w->shared->recording_thumb = w->shared->bar_blur_tex;
+    draw_quads(w, q, n, pw, ph, TEXTURED_WALL, sizeof(*q), sizeof(WallVert), expand_wall);
+    w->shared->recording_thumb = 0;
+}
+
 // Batch clips use bottom-left GL coordinates. Transform shared edges once
 // in top-left space to preserve the two complementary slider passes.
 static Clip transformed_clip(const Draw *d, Pose pose)
@@ -1140,13 +1379,15 @@ static Clip transformed_clip(const Draw *d, Pose pose)
     return (Clip){1, left, bottom, right > left ? right - left : 0, top > bottom ? top - bottom : 0};
 }
 
-static int replay(Window *w, Pose pose, int panel, int upload)
+static void draw_hex_glass_overlay(Window *w, Pose pose, const HexGlassCmd *hg);
+
+static int replay_scaled(Window *w, Pose pose, int panel, int upload, float clip_sx, float clip_sy)
 {
     Shared *s = w->shared;
-    unsigned slot = s->ring_idx;
+    unsigned slot = panel ? w->buffers->slot : s->ring_idx;
     if (!panel) slot = s->ring_idx = (slot + 1) % RING_SIZE;
-    GLuint vbo = panel ? w->buffers[0] : s->ring_vbo[slot];
-    GLuint ibo = panel ? w->buffers[1] : s->ring_ibo[slot];
+    GLuint vbo = panel ? w->buffers->ids[slot * 2] : s->ring_vbo[slot];
+    GLuint ibo = panel ? w->buffers->ids[slot * 2 + 1] : s->ring_ibo[slot];
     const Draw *draws = panel ? w->cached : s->draws;
     size_t count = panel ? w->count : s->count;
     gl.glBindBuffer(GL_ARRAY_BUFFER, vbo);
@@ -1170,21 +1411,36 @@ static int replay(Window *w, Pose pose, int panel, int upload)
         if (type != last) {
             if ((!p->id || p->generation != generation) && !link_program(p, shader)) return 0;
             gl.glUseProgram(p->id);
-            gl.glUniform2f(p->offset, pose.dx, pose.dy);
+            int crisp_glyph = (type == GLYPH && fabsf(pose.scale - 1.0f) < 0.001f);
+            float udx = crisp_glyph ? floorf(pose.dx + 0.5f) : pose.dx;
+            float udy = crisp_glyph ? floorf(pose.dy + 0.5f) : pose.dy;
+            gl.glUniform2f(p->offset, udx, udy);
             gl.glUniform1f(p->scale, pose.scale);
             gl.glUniform1f(p->alpha, pose.alpha);
-            int alpha = type != TEXTURED_WALL && (pose.alpha < 1.f || (type != OPAQUE && type != GRADIENT));
-            if (alpha != blend) {
-                (alpha ? gl.glEnable : gl.glDisable)(GL_BLEND);
-                blend = alpha;
-            }
             if (p->sampler >= 0) {
-                GLuint id = type == GLYPH ? s->atlas : type == TEXTURED_WALL ? s->wall_tex : s->rgba_atlas;
-                if (texture != id) gl.glBindTexture(GL_TEXTURE_2D, texture = id);
                 gl.glUniform1i(p->sampler, 0);
             }
             GLuint next = shader == OPAQUE ? ibo : s->quad_ebo;
             if (next != ebo) gl.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo = next);
+        }
+        int alpha = type != TEXTURED_WALL && !(type == TEXTURED_FLAT && d->opaque && pose.alpha >= 1.f) &&
+                    (pose.alpha < 1.f || (type != OPAQUE && type != GRADIENT));
+        if (alpha != blend) {
+            (alpha ? gl.glEnable : gl.glDisable)(GL_BLEND);
+            blend = alpha;
+        }
+        if (p->sampler >= 0) {
+            GLuint id = d->thumb ? d->thumb : type == GLYPH ? s->atlas :
+                        type == TEXTURED_WALL ? s->wall_tex : s->rgba_atlas;
+            if (texture != id) gl.glBindTexture(GL_TEXTURE_2D, texture = id);
+            if (type == GLYPH && id == s->atlas && id != 0) {
+                int want_filter = (fabsf(pose.scale - 1.0f) < 0.001f && clip_sx > 0.99f) ? GL_NEAREST : GL_LINEAR;
+                if (s->atlas_filter != want_filter) {
+                    gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, want_filter);
+                    gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, want_filter);
+                    s->atlas_filter = want_filter;
+                }
+            }
         }
         if (last != type || pw != d->pw || ph != d->ph) {
             pw = d->pw;
@@ -1192,6 +1448,16 @@ static int replay(Window *w, Pose pose, int panel, int upload)
             gl.glUniform4f(p->projection, 0, 0, pw, ph);
         }
         Clip next_clip = transformed_clip(d, pose);
+        if (next_clip.enabled && (clip_sx != 1.0f || clip_sy != 1.0f)) {
+            int x0 = (int)floorf((float)next_clip.x * clip_sx);
+            int y0 = (int)floorf((float)next_clip.y * clip_sy);
+            int x1 = (int)ceilf((float)(next_clip.x + next_clip.w) * clip_sx);
+            int y1 = (int)ceilf((float)(next_clip.y + next_clip.h) * clip_sy);
+            next_clip.x = x0;
+            next_clip.y = y0;
+            next_clip.w = x1 > x0 ? x1 - x0 : 0;
+            next_clip.h = y1 > y0 ? y1 - y0 : 0;
+        }
         if (clip.enabled != next_clip.enabled)
             (next_clip.enabled ? gl.glEnable : gl.glDisable)(GL_SCISSOR_TEST);
         if (next_clip.enabled && memcmp(&clip, &next_clip, sizeof(clip)))
@@ -1210,6 +1476,38 @@ static int replay(Window *w, Pose pose, int panel, int upload)
         if (debug_errors && gl.glGetError()) return 0;
         last = type;
     }
+    const HexGlassCmd *hg = panel
+        ? (w->cached_hex_glass_active ? &w->cached_hex_glass : NULL)
+        : (s->hex_glass_active ? &s->hex_glass : NULL);
+    if (hg) draw_hex_glass_overlay(w, pose, hg);
+    return 1;
+}
+
+static int replay(Window *w, Pose pose, int panel, int upload)
+{
+    return replay_scaled(w, pose, panel, upload, 1.0f, 1.0f);
+}
+
+static int commit_panel_capture(Window *w)
+{
+    Shared *s = w->shared;
+    if (!s->count || !s->vbytes) return 0;
+    size_t bytes = s->count * sizeof(Draw);
+    Draw *copy = reserve(w->cached, &w->capacity, 0, bytes);
+    if (!copy) return 0;
+    w->cached = copy;
+    memcpy(copy, s->draws, bytes);
+    w->count = s->count;
+    w->generation = generation;
+    w->cached_hex_glass = s->hex_glass;
+    w->cached_hex_glass_active = s->hex_glass_active;
+    if (!w->buffers) {
+        w->buffers = calloc(1, sizeof(*w->buffers));
+        if (!w->buffers) return 0;
+        gl.glGenBuffers(RING_SIZE * 2, w->buffers->ids);
+    } else {
+        w->buffers->slot = (w->buffers->slot + 1) % RING_SIZE;
+    }
     return 1;
 }
 
@@ -1218,19 +1516,8 @@ int32_t omarchy_gl_present_panel(uint64_t win, int32_t capture, float dx, float 
 {
     Window *w = PTR(win);
     if (!w || w != current || w->failed) return 0;
-    if (capture) {
-        Shared *s = w->shared;
-        if (!s->count || !s->vbytes) return 0;
-        size_t bytes = s->count * sizeof(Draw);
-        Draw *copy = reserve(w->cached, &w->capacity, 0, bytes);
-        if (!copy) return 0;
-        w->cached = copy;
-        memcpy(copy, s->draws, bytes);
-        w->count = s->count;
-        w->generation = generation;
-        if (!w->buffers[0]) gl.glGenBuffers(2, w->buffers);
-    }
-    if (!w->buffers[0] || !w->buffers[1] || w->generation != generation) return 0;
+    if (capture && !commit_panel_capture(w)) return 0;
+    if (!w->buffers || !w->buffers->ids[w->buffers->slot * 2] || !w->buffers->ids[w->buffers->slot * 2 + 1] || w->generation != generation) return 0;
     Pose pose = {dx, dy, scale, alpha, {1,x,y,width,height}};
     return replay(w, pose, 1, capture) && gl.eglSwapBuffers(w->display->egl, w->surface);
 }
@@ -1393,9 +1680,10 @@ void omarchy_ft_done_face(uint64_t face)
 
 int32_t omarchy_ft_measure_advance(uint64_t handle, uint32_t cp, uint32_t size, float *out)
 {
+    enum { FT_LOAD_TARGET_LIGHT = 0x10000 };
     FT_FaceRec *face = PTR(handle);
     if (!face || !out || !size || ft.set_pixel_sizes(face, 0, size) ||
-        ft.load_char(face, cp, 0 /* FT_LOAD_DEFAULT */) || !face->glyph ||
+        ft.load_char(face, cp, FT_LOAD_TARGET_LIGHT) || !face->glyph ||
         !face->glyph->glyph_index) return 0;
     *out = (float)face->glyph->advance.x / 64.0f;
     return 1;
@@ -1404,12 +1692,12 @@ int32_t omarchy_ft_measure_advance(uint64_t handle, uint32_t cp, uint32_t size, 
 int32_t omarchy_ft_rasterize(uint64_t handle, uint32_t cp, uint32_t pixel_size,
                              uint8_t *out, size_t len, FtMetrics *metrics)
 {
-    enum { FT_LOAD_RENDER = 4, FT_PIXEL_MODE_GRAY = 2 };
+    enum { FT_LOAD_RENDER = 4, FT_LOAD_TARGET_LIGHT = 0x10000, FT_PIXEL_MODE_GRAY = 2 };
     FT_FaceRec *face = PTR(handle);
     if (!metrics) return 0;
     *metrics = (FtMetrics){0};
     if (!face || !pixel_size || ft.set_pixel_sizes(face, 0, pixel_size) ||
-        ft.load_char(face, (unsigned long)cp, FT_LOAD_RENDER)) return 0;
+        ft.load_char(face, (unsigned long)cp, FT_LOAD_RENDER | FT_LOAD_TARGET_LIGHT)) return 0;
     FT_GlyphSlotRec *slot = face->glyph;
     if (!slot || !slot->glyph_index || !face->size) return 0; // .notdef
     const FT_Bitmap *b = &slot->bitmap;
@@ -1527,6 +1815,971 @@ fail:
     dlclose(lib);
     lib = NULL;
     return 0;
+}
+
+
+/* -------------------------------------------------------------------------
+ * Wave 13: Locked 60 FPS GPU Wallpaper Diagonal Center-Reveal + 4-band upload
+ * ------------------------------------------------------------------------- */
+static const char WALL_WIPE_VS[] =
+    "#version 100\n"
+    "precision highp float;\n"
+    "attribute vec2 a_pos;\n"
+    "attribute vec2 a_uv;\n"
+    "uniform vec4 u_wipe;\n"
+    "varying highp vec2 v_uv;\n"
+    "varying highp float v_dx;\n"
+    "void main() {\n"
+    "    gl_Position = vec4(a_pos, 0.0, 1.0);\n"
+    "    v_uv = a_uv;\n"
+    "    v_dx = (a_uv.x - 0.5) * u_wipe.z + u_wipe.y * (a_uv.y - 0.5) * u_wipe.w;\n"
+    "}\n";
+
+static const char WALL_WIPE_FS[] =
+    "#version 100\n"
+    "precision mediump float;\n"
+    "uniform sampler2D u_old;\n"
+    "uniform sampler2D u_blur;\n"
+    "uniform sampler2D u_new;\n"
+    "uniform highp vec4 u_wipe;\n"
+    "uniform highp vec4 u_focus;\n"
+    "varying highp vec2 v_uv;\n"
+    "varying highp float v_dx;\n"
+    "void main() {\n"
+    "    highp float ax = abs(v_dx);\n"
+    "    highp float d_out = u_wipe.x - ax;\n"
+    "    highp float d_in = u_focus.x - ax;\n"
+    "    float m_out = clamp(d_out * (u_focus.w * 36.0) + 0.5, 0.0, 1.0);\n"
+    "    float m_in = clamp(d_in * u_focus.w + 0.5, 0.0, 1.0);\n"
+    "    float e_out = max(0.0, 1.0 - abs(d_out) * (u_focus.w * 12.0));\n"
+    "    float e_in = max(0.0, 1.0 - abs(d_in) * (u_focus.w * 1.8));\n"
+    "    vec3 c_old = texture2D(u_old, v_uv).rgb;\n"
+    "    vec3 c_blur = texture2D(u_blur, v_uv).rgb;\n"
+    "    vec3 c_new = texture2D(u_new, v_uv).rgb;\n"
+    "    vec3 inner = mix(c_blur, c_new, m_in) + vec3(0.11, 0.14, 0.18) * (e_in * e_in * u_focus.z);\n"
+    "    vec3 col = mix(c_old, inner, m_out) + vec3(0.22, 0.26, 0.32) * (e_out * e_out * u_focus.y);\n"
+    "    gl_FragColor = vec4(col, 1.0);\n"
+    "}\n";
+
+static int ensure_wall_wipe_program(Shared *s)
+{
+    if (s->wall_wipe_prog && s->wall_quad_vbo) return 1;
+    if (!gl.glCreateShader || !gl.glCreateProgram) return 0;
+    GLuint vs = compile_shader(GL_VERTEX_SHADER, WALL_WIPE_VS);
+    GLuint fs = compile_shader(GL_FRAGMENT_SHADER, WALL_WIPE_FS);
+    if (!vs || !fs) {
+        if (vs) gl.glDeleteShader(vs);
+        if (fs) gl.glDeleteShader(fs);
+        return 0;
+    }
+    GLuint prog = gl.glCreateProgram();
+    gl.glAttachShader(prog, vs);
+    gl.glAttachShader(prog, fs);
+    gl.glBindAttribLocation(prog, 0, "a_pos");
+    gl.glBindAttribLocation(prog, 1, "a_uv");
+    gl.glLinkProgram(prog);
+    gl.glDeleteShader(vs);
+    gl.glDeleteShader(fs);
+    int ok = 0;
+    gl.glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char log[1024] = {0};
+        gl.glGetProgramInfoLog(prog, (int)sizeof(log), NULL, log);
+        fprintf(stderr, "omarchy theme reveal link failed: %s\n", log);
+        gl.glDeleteProgram(prog);
+        return 0;
+    }
+    static const float quad[16] = {
+        -1.0f,  1.0f, 0.0f, 0.0f,
+         1.0f,  1.0f, 1.0f, 0.0f,
+         1.0f, -1.0f, 1.0f, 1.0f,
+        -1.0f, -1.0f, 0.0f, 1.0f,
+    };
+    GLuint vbo = 0;
+    gl.glGenBuffers(1, &vbo);
+    if (!vbo) { gl.glDeleteProgram(prog); return 0; }
+    gl.glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    gl.glBufferData(GL_ARRAY_BUFFER, (ptrdiff_t)sizeof(quad), quad, GL_STATIC_DRAW);
+
+    s->wall_wipe_prog = prog;
+    s->wall_quad_vbo = vbo;
+    s->wall_wipe_u_old = gl.glGetUniformLocation(prog, "u_old");
+    s->wall_wipe_u_blur = gl.glGetUniformLocation(prog, "u_blur");
+    s->wall_wipe_u_new = gl.glGetUniformLocation(prog, "u_new");
+    s->wall_wipe_u_wipe = gl.glGetUniformLocation(prog, "u_wipe");
+    s->wall_wipe_u_focus = gl.glGetUniformLocation(prog, "u_focus");
+    return 1;
+}
+
+static void bgra_to_rgba_rows(const uint8_t *src, uint8_t *dst, size_t nbytes)
+{
+    for (size_t i = 0; i < nbytes; i += 4) {
+        dst[i + 0] = src[i + 2];
+        dst[i + 1] = src[i + 1];
+        dst[i + 2] = src[i + 0];
+        dst[i + 3] = 255;
+    }
+}
+
+#define WALL_BLUR_W 256u
+#define WALL_BLUR_H 192u
+
+static void box_blur_h(const uint8_t *src, uint8_t *dst, uint32_t w, uint32_t h, int r)
+{
+    uint32_t div = (uint32_t)(2 * r + 1);
+    for (uint32_t y = 0; y < h; ++y) {
+        const uint8_t *row = src + (size_t)y * w * 4;
+        uint8_t *out = dst + (size_t)y * w * 4;
+        uint32_t s0 = 0, s1 = 0, s2 = 0;
+        for (int k = -r; k <= r; ++k) {
+            int sx = k < 0 ? 0 : (k >= (int)w ? (int)w - 1 : k);
+            const uint8_t *p = row + (size_t)sx * 4;
+            s0 += p[0]; s1 += p[1]; s2 += p[2];
+        }
+        for (uint32_t x = 0; x < w; ++x) {
+            out[x * 4 + 0] = (uint8_t)(s0 / div);
+            out[x * 4 + 1] = (uint8_t)(s1 / div);
+            out[x * 4 + 2] = (uint8_t)(s2 / div);
+            out[x * 4 + 3] = 255;
+            int rm = (int)x - r; if (rm < 0) rm = 0;
+            int ad = (int)x + r + 1; if (ad >= (int)w) ad = (int)w - 1;
+            const uint8_t *pr = row + (size_t)rm * 4;
+            const uint8_t *pa = row + (size_t)ad * 4;
+            s0 += pa[0] - pr[0]; s1 += pa[1] - pr[1]; s2 += pa[2] - pr[2];
+        }
+    }
+}
+
+static void box_blur_v(const uint8_t *src, uint8_t *dst, uint32_t w, uint32_t h, int r)
+{
+    uint32_t div = (uint32_t)(2 * r + 1);
+    size_t stride = (size_t)w * 4;
+    for (uint32_t x = 0; x < w; ++x) {
+        uint32_t s0 = 0, s1 = 0, s2 = 0;
+        for (int k = -r; k <= r; ++k) {
+            int sy = k < 0 ? 0 : (k >= (int)h ? (int)h - 1 : k);
+            const uint8_t *p = src + (size_t)sy * stride + (size_t)x * 4;
+            s0 += p[0]; s1 += p[1]; s2 += p[2];
+        }
+        for (uint32_t y = 0; y < h; ++y) {
+            uint8_t *o = dst + (size_t)y * stride + (size_t)x * 4;
+            o[0] = (uint8_t)(s0 / div);
+            o[1] = (uint8_t)(s1 / div);
+            o[2] = (uint8_t)(s2 / div);
+            o[3] = 255;
+            int rm = (int)y - r; if (rm < 0) rm = 0;
+            int ad = (int)y + r + 1; if (ad >= (int)h) ad = (int)h - 1;
+            const uint8_t *pr = src + (size_t)rm * stride + (size_t)x * 4;
+            const uint8_t *pa = src + (size_t)ad * stride + (size_t)x * 4;
+            s0 += pa[0] - pr[0]; s1 += pa[1] - pr[1]; s2 += pa[2] - pr[2];
+        }
+    }
+}
+
+static void upload_wall_blur_tex(Shared *s, const uint8_t *src, uint32_t sw, uint32_t sh)
+{
+    size_t nbytes = (size_t)WALL_BLUR_W * WALL_BLUR_H * 4;
+    uint8_t *buf_a = malloc(nbytes);
+    uint8_t *buf_b = malloc(nbytes);
+    if (!buf_a || !buf_b) { free(buf_a); free(buf_b); return; }
+    for (uint32_t y = 0; y < WALL_BLUR_H; ++y) {
+        uint32_t sy = (uint32_t)(((uint64_t)y * sh) / WALL_BLUR_H);
+        if (sy >= sh) sy = sh - 1;
+        const uint8_t *srow = src + (size_t)sy * sw * 4;
+        uint8_t *drow = buf_a + (size_t)y * WALL_BLUR_W * 4;
+        for (uint32_t x = 0; x < WALL_BLUR_W; ++x) {
+            uint32_t sx = (uint32_t)(((uint64_t)x * sw) / WALL_BLUR_W);
+            if (sx >= sw) sx = sw - 1;
+            const uint8_t *p = srow + (size_t)sx * 4;
+            if (s->has_bgra) {
+                drow[x * 4 + 0] = p[0]; drow[x * 4 + 1] = p[1]; drow[x * 4 + 2] = p[2]; drow[x * 4 + 3] = 255;
+            } else {
+                drow[x * 4 + 0] = p[2]; drow[x * 4 + 1] = p[1]; drow[x * 4 + 2] = p[0]; drow[x * 4 + 3] = 255;
+            }
+        }
+    }
+    /* Two separable passes (r=4) on 256x192 -> smooth ~14 logical-px Gaussian frost in ~1 ms */
+    box_blur_h(buf_a, buf_b, WALL_BLUR_W, WALL_BLUR_H, 4);
+    box_blur_v(buf_b, buf_a, WALL_BLUR_W, WALL_BLUR_H, 4);
+    box_blur_h(buf_a, buf_b, WALL_BLUR_W, WALL_BLUR_H, 4);
+    box_blur_v(buf_b, buf_a, WALL_BLUR_W, WALL_BLUR_H, 4);
+    free(buf_b);
+
+    if (!s->wall_blur_tex) gl.glGenTextures(1, &s->wall_blur_tex);
+    if (s->wall_blur_tex) {
+        GLenum fmt = s->has_bgra ? GL_BGRA_EXT : GL_RGBA;
+        gl.glActiveTexture(GL_TEXTURE0);
+        gl.glBindTexture(GL_TEXTURE_2D, s->wall_blur_tex);
+        gl.glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        gl.glTexImage2D(GL_TEXTURE_2D, 0, (int)fmt, (int)WALL_BLUR_W, (int)WALL_BLUR_H, 0, fmt, GL_UNSIGNED_BYTE, buf_a);
+    }
+    free(buf_a);
+}
+
+int32_t omarchy_gl_wall_begin_transition(uint64_t win, int32_t fd, uint32_t w, uint32_t h, int32_t animate)
+{
+    Window *window = PTR(win);
+    if (!window || !valid_size(w, h) || SIZE_MAX / 4 / w < h || fd < 0) return 0;
+    Shared *s = window->shared;
+    if (!make_current(window) || !ensure_wall_wipe_program(s)) return 0;
+
+    size_t len = (size_t)w * h * 4;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < (off_t)len) return 0;
+    const uint8_t *src = mmap(NULL, len, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (src == MAP_FAILED) return 0;
+
+    if (s->wall_stage_tex) {
+        gl.glDeleteTextures(1, &s->wall_stage_tex);
+        s->wall_stage_tex = s->wall_stage_w = s->wall_stage_h = 0;
+    }
+    if (animate && s->wall_cur_tex) {
+        if (s->wall_old_tex) gl.glDeleteTextures(1, &s->wall_old_tex);
+        s->wall_old_tex = s->wall_cur_tex;
+        s->wall_old_w = s->wall_cur_w;
+        s->wall_old_h = s->wall_cur_h;
+        s->wall_cur_tex = 0;
+    } else if (s->wall_old_tex) {
+        gl.glDeleteTextures(1, &s->wall_old_tex);
+        s->wall_old_tex = s->wall_old_w = s->wall_old_h = 0;
+    }
+
+    if (!s->wall_cur_tex) gl.glGenTextures(1, &s->wall_cur_tex);
+    if (!s->wall_cur_tex) { munmap((void *)src, len); return 0; }
+    gl.glActiveTexture(GL_TEXTURE0);
+    gl.glBindTexture(GL_TEXTURE_2D, s->wall_cur_tex);
+    gl.glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+
+    if (s->has_bgra) {
+        gl.glTexImage2D(GL_TEXTURE_2D, 0, GL_BGRA_EXT, (int)w, (int)h, 0, GL_BGRA_EXT, GL_UNSIGNED_BYTE, src);
+    } else {
+        uint8_t *tmp = malloc(len);
+        if (!tmp) { munmap((void *)src, len); return 0; }
+        bgra_to_rgba_rows(src, tmp, len);
+        gl.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (int)w, (int)h, 0, GL_RGBA, GL_UNSIGNED_BYTE, tmp);
+        free(tmp);
+    }
+    if (animate && s->wall_old_tex) {
+        upload_wall_blur_tex(s, src, w, h);
+    } else if (s->wall_blur_tex) {
+        gl.glDeleteTextures(1, &s->wall_blur_tex);
+        s->wall_blur_tex = 0;
+    }
+    munmap((void *)src, len);
+    if (debug_errors && gl.glGetError()) return 0;
+    s->wall_cur_w = w;
+    s->wall_cur_h = h;
+    return 1;
+}
+
+int32_t omarchy_gl_wall_upload_band(uint64_t win, int32_t fd, uint32_t w, uint32_t h,
+                                    uint32_t band, uint32_t total_bands)
+{
+    Window *window = PTR(win);
+    if (!window || !valid_size(w, h) || SIZE_MAX / 4 / w < h || fd < 0 || !total_bands || band >= total_bands)
+        return 0;
+    Shared *s = window->shared;
+    if (!make_current(window)) return 0;
+
+    size_t len = (size_t)w * h * 4;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < (off_t)len) return 0;
+    const uint8_t *src = mmap(NULL, len, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (src == MAP_FAILED) return 0;
+
+    GLenum fmt = s->has_bgra ? GL_BGRA_EXT : GL_RGBA;
+    gl.glActiveTexture(GL_TEXTURE0);
+    if (band == 0 || !s->wall_stage_tex || s->wall_stage_w != w || s->wall_stage_h != h) {
+        if (!s->wall_stage_tex) gl.glGenTextures(1, &s->wall_stage_tex);
+        if (!s->wall_stage_tex) { munmap((void *)src, len); return 0; }
+        gl.glBindTexture(GL_TEXTURE_2D, s->wall_stage_tex);
+        gl.glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        gl.glTexImage2D(GL_TEXTURE_2D, 0, (int)fmt, (int)w, (int)h, 0, fmt, GL_UNSIGNED_BYTE, NULL);
+        s->wall_stage_w = w;
+        s->wall_stage_h = h;
+    } else {
+        gl.glBindTexture(GL_TEXTURE_2D, s->wall_stage_tex);
+        gl.glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    }
+
+    uint32_t y0 = (uint32_t)(((uint64_t)h * band) / total_bands);
+    uint32_t y1 = (uint32_t)(((uint64_t)h * (band + 1)) / total_bands);
+    uint32_t bh = y1 - y0;
+    if (bh > 0) {
+        const uint8_t *band_src = src + (size_t)y0 * w * 4;
+        if (s->has_bgra) {
+            gl.glTexSubImage2D(GL_TEXTURE_2D, 0, 0, (int)y0, (int)w, (int)bh, GL_BGRA_EXT, GL_UNSIGNED_BYTE, band_src);
+        } else {
+            size_t bbytes = (size_t)bh * w * 4;
+            uint8_t *tmp = malloc(bbytes);
+            if (!tmp) { munmap((void *)src, len); return 0; }
+            bgra_to_rgba_rows(band_src, tmp, bbytes);
+            gl.glTexSubImage2D(GL_TEXTURE_2D, 0, 0, (int)y0, (int)w, (int)bh, GL_RGBA, GL_UNSIGNED_BYTE, tmp);
+            free(tmp);
+        }
+    }
+    munmap((void *)src, len);
+    if (debug_errors && gl.glGetError()) return 0;
+
+    if (band + 1 == total_bands) {
+        if (s->wall_cur_tex) gl.glDeleteTextures(1, &s->wall_cur_tex);
+        s->wall_cur_tex = s->wall_stage_tex;
+        s->wall_cur_w = s->wall_stage_w;
+        s->wall_cur_h = s->wall_stage_h;
+        s->wall_stage_tex = s->wall_stage_w = s->wall_stage_h = 0;
+        return 2;
+    }
+    return 1;
+}
+
+int32_t omarchy_gl_wall_present(uint64_t win, float progress, float slant)
+{
+    Window *w = PTR(win);
+    if (!w || !w->width || !w->height) return 0;
+    Shared *s = w->shared;
+    if (!s->wall_cur_tex || !make_current(w) || !ensure_wall_wipe_program(s)) return 0;
+
+    gl.glViewport(0, 0, (int)w->width, (int)w->height);
+    gl.glDisable(GL_SCISSOR_TEST);
+    gl.glDisable(GL_BLEND);
+    gl.glDisable(GL_DEPTH_TEST);
+    gl.glDisable(GL_CULL_FACE);
+    gl.glColorMask(1, 1, 1, 1);
+
+    gl.glUseProgram(s->wall_wipe_prog);
+    GLuint tex_blur = (s->wall_blur_tex && progress < 1.0f) ? s->wall_blur_tex : s->wall_cur_tex;
+    GLuint tex_old = (s->wall_old_tex && progress < 0.62f) ? s->wall_old_tex : tex_blur;
+    gl.glActiveTexture(GL_TEXTURE0);
+    gl.glBindTexture(GL_TEXTURE_2D, tex_old);
+    gl.glUniform1i(s->wall_wipe_u_old, 0);
+    gl.glActiveTexture(GL_TEXTURE1);
+    gl.glBindTexture(GL_TEXTURE_2D, tex_blur);
+    gl.glUniform1i(s->wall_wipe_u_blur, 1);
+    gl.glActiveTexture(GL_TEXTURE2);
+    gl.glBindTexture(GL_TEXTURE_2D, s->wall_cur_tex);
+    gl.glUniform1i(s->wall_wipe_u_new, 2);
+
+    float fw = (float)w->width, fh = (float)w->height;
+    float feather = fw * 0.055f;
+    if (feather < 4.0f) feather = 4.0f;
+    float inv_feather = 1.0f / feather;
+    float spread_out, spread_in, eg_out = 0.0f, eg_in = 0.0f;
+    if (!s->wall_old_tex || progress >= 1.0f) {
+        spread_out = fw + fh + 64.0f;
+        spread_in = fw + fh + 64.0f;
+    } else {
+        float p = progress < 0.0f ? 0.0f : progress;
+        float half_span = fw * 0.5f + slant * fh * 0.5f + 4.0f;
+        /* Outer split (0.00 -> 0.613): old theme parts to frosted blur (cubic-out) */
+        float u_out = p / 0.613f;
+        if (u_out > 1.0f) u_out = 1.0f;
+        float inv_o = 1.0f - u_out;
+        float e_out = 1.0f - inv_o * inv_o * inv_o;
+        spread_out = half_span * e_out;
+        if (spread_out > 1.0f && u_out < 0.995f) {
+            float u2 = u_out * u_out;
+            eg_out = 1.0f - u2 * u2;
+        }
+        /* Inner focus push (0.226 -> 1.00): sharp full-res widens from middle, pushing blur outward */
+        float u_in = (p - 0.226f) / 0.774f;
+        if (u_in < 0.0f) u_in = 0.0f;
+        if (u_in > 1.0f) u_in = 1.0f;
+        float e_in = u_in * u_in * (3.0f - 2.0f * u_in);
+        spread_in = -feather + (half_span + 2.0f * feather) * e_in;
+        if (u_in > 0.01f && u_in < 0.99f) eg_in = 4.0f * u_in * (1.0f - u_in);
+    }
+    gl.glUniform4f(s->wall_wipe_u_wipe, spread_out, slant, fw, fh);
+    gl.glUniform4f(s->wall_wipe_u_focus, spread_in, eg_out, eg_in, inv_feather);
+
+    gl.glBindBuffer(GL_ARRAY_BUFFER, s->wall_quad_vbo);
+    gl.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, s->quad_ebo);
+    gl.glEnableVertexAttribArray(0);
+    gl.glEnableVertexAttribArray(1);
+    gl.glDisableVertexAttribArray(2);
+    gl.glDisableVertexAttribArray(3);
+    gl.glDisableVertexAttribArray(4);
+    gl.glVertexAttribPointer(0, 2, GL_FLOAT, 0, 16, (const void *)0);
+    gl.glVertexAttribPointer(1, 2, GL_FLOAT, 0, 16, (const void *)8);
+    gl.glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, (const void *)0);
+    gl.glActiveTexture(GL_TEXTURE0);
+
+    return gl.eglSwapBuffers(w->display->egl, w->surface) ? 1 : 0;
+}
+
+void omarchy_gl_wall_finish_transition(uint64_t win)
+{
+    Window *w = PTR(win);
+    if (!w) return;
+    Shared *s = w->shared;
+    if ((s->wall_old_tex || s->wall_blur_tex) && make_current(w)) {
+        if (s->wall_old_tex) gl.glDeleteTextures(1, &s->wall_old_tex);
+        if (s->wall_blur_tex) gl.glDeleteTextures(1, &s->wall_blur_tex);
+    }
+    s->wall_old_tex = s->wall_old_w = s->wall_old_h = 0;
+    s->wall_blur_tex = 0;
+}
+
+void omarchy_gl_wall_destroy_textures(uint64_t win)
+{
+    Window *w = PTR(win);
+    if (!w) return;
+    Shared *s = w->shared;
+    if (make_current(w)) {
+        if (s->wall_cur_tex) gl.glDeleteTextures(1, &s->wall_cur_tex);
+        if (s->wall_old_tex) gl.glDeleteTextures(1, &s->wall_old_tex);
+        if (s->wall_stage_tex) gl.glDeleteTextures(1, &s->wall_stage_tex);
+        if (s->wall_blur_tex) gl.glDeleteTextures(1, &s->wall_blur_tex);
+    }
+    s->wall_cur_tex = s->wall_old_tex = s->wall_stage_tex = s->wall_blur_tex = 0;
+    s->wall_cur_w = s->wall_cur_h = s->wall_old_w = s->wall_old_h = s->wall_stage_w = s->wall_stage_h = 0;
+}
+
+
+/* -------------------------------------------------------------------------
+ * Wave 13.5: Blood-Hex orb_wrap_optics Liquid Glass Rim GLES2 Overlay
+ * SGX543MP4-safe GLSL ES 1.00: zero loops, no round()/copysign(), 1 varying.
+ * ------------------------------------------------------------------------- */
+static const char HEX_GLASS_VS[] =
+    "#version 100\n"
+    "precision highp float;\n"
+    "attribute vec2 a_pos;\n"
+    "attribute vec2 a_local;\n"
+    "uniform vec4 u_proj;\n"
+    "varying highp vec2 v_local;\n"
+    "void main() {\n"
+    "    vec2 ndc = vec2((a_pos.x / max(u_proj.z, 1.0)) * 2.0 - 1.0, 1.0 - (a_pos.y / max(u_proj.w, 1.0)) * 2.0);\n"
+    "    gl_Position = vec4(ndc, 0.0, 1.0);\n"
+    "    v_local = a_local;\n"
+    "}\n";
+
+static const char HEX_GLASS_FS[] =
+    "#version 100\n"
+    "precision highp float;\n"
+    "uniform vec4 u_half;\n"
+    "uniform vec4 u_state;\n"
+    "uniform vec4 u_accent;\n"
+    "uniform vec4 u_cyan;\n"
+    "varying highp vec2 v_local;\n"
+    "float rim_profile(float d, float c, float w) {\n"
+    "    float t = (d - c) / max(w, 0.001);\n"
+    "    return exp(-t * t);\n"
+    "}\n"
+    "vec2 orb_emitter(float s, float h, float perim) {\n"
+    "    float d = s - perim * floor(s / perim + 0.5);\n"
+    "    float ad = abs(d);\n"
+    "    float flat_s = clamp(ad - 1.570796327, 0.0, 2.0 * h);\n"
+    "    float ang = ad - flat_s;\n"
+    "    float sgn = d >= 0.0 ? 1.0 : -1.0;\n"
+    "    return vec2(h - flat_s + cos(ang), sin(ang) * sgn);\n"
+    "}\n"
+    "float dir_lobe(vec2 q, vec2 e, float w) {\n"
+    "    vec2 d = q - e;\n"
+    "    return exp(-dot(d, d) / (w * w));\n"
+    "}\n"
+    "void main() {\n"
+    "    float z = u_half.z;\n"
+    "    float R = max(min(u_half.x, u_half.y), 1.0);\n"
+    "    float fh = max(u_half.x - R, 0.0);\n"
+    "    vec2 pa = abs(v_local) - vec2(fh, 0.0);\n"
+    "    float sdf = length(max(pa, vec2(0.0))) + min(max(pa.x, pa.y), 0.0) - R;\n"
+    "    float aa = 1.0;\n"
+    "    float cov = smoothstep(aa, -aa, sdf);\n"
+    "    if (cov <= 0.001) discard;\n"
+    "    float depth = max(0.0, -sdf);\n"
+    "    vec2 q = v_local / R;\n"
+    "    float h = fh / R;\n"
+    "    float perim = 6.283185307 + 4.0 * h;\n"
+    "    float dock = clamp(u_state.w, 0.0, 1.0);\n"
+    "    float v = smoothstep(0.03, 0.92, clamp(u_state.y, 0.0, 1.0));\n"
+    "    float syl = clamp(u_state.z, 0.0, 1.0);\n"
+    "    float energy = 0.55 * v + 0.45 * syl;\n"
+    "    float phase = u_state.x;\n"
+    "    float a = phase - 6.283185307 * floor(phase / 6.283185307 + 0.5);\n"
+    "    float s = a * (perim / 6.283185307);\n"
+    "    float st = 0.44 + 0.13 * energy;\n"
+    "    float w0 = 0.34 + 0.10 * energy;\n"
+    "    float w1 = 0.48 + 0.13 * energy;\n"
+    "    float w2 = 0.64 + 0.16 * energy;\n"
+    "    float c0 = dir_lobe(q, orb_emitter(s, h, perim), w0);\n"
+    "    float c1 = dir_lobe(q, orb_emitter(s - st, h, perim), w1);\n"
+    "    float c2 = dir_lobe(q, orb_emitter(s - 2.0 * st, h, perim), w2);\n"
+    "    float wrap_hot = 0.90 * c0;\n"
+    "    float wrap_cool = 0.44 * c1 + 0.22 * c2;\n"
+    "    float dx_from_cap = max(0.0, h - q.x);\n"
+    "    float right_cap = smoothstep(h - 0.95, h + 0.95, q.x);\n"
+    "    float right_apex = exp(-0.54 * q.y * q.y) * right_cap;\n"
+    "    float cap_tail = exp(-dx_from_cap / (1.35 + 0.52 * energy));\n"
+    "    float bar_tail = exp(-dx_from_cap / (2.35 + 0.75 * energy));\n"
+    "    float dock_hot = 0.68 * right_apex + 0.30 * cap_tail;\n"
+    "    float dock_cool = 0.52 * cap_tail + 0.16 * bar_tail;\n"
+    "    float rim_hot = mix(wrap_hot, dock_hot, dock);\n"
+    "    float rim_cool = mix(wrap_cool, dock_cool, dock);\n"
+    "    float lip = rim_profile(depth, 0.75 * z, (0.45 + 0.10 * syl) * z + 0.65 * aa);\n"
+    "    float bevel = rim_profile(depth, 1.55 * z, (0.95 + 0.24 * syl) * z + aa);\n"
+    "    float window = 1.0 - smoothstep(2.40 * z, 3.60 * z, depth);\n"
+    "    float band = (0.90 * lip + 0.40 * bevel) * window;\n"
+    "    vec2 key_delta = q + vec2(h + 0.707107, 0.707107);\n"
+    "    float key = exp(-1.24 * dot(key_delta, key_delta));\n"
+    "    float spec = (0.04 + 0.24 * key) * lip;\n"
+    "    float rim_k = mix(1.28, 0.98, dock);\n"
+    "    float rim_amp = mix(0.32 + 0.60 * v + 0.55 * syl, 0.30 + 0.46 * v + 0.58 * syl, dock) * rim_k;\n"
+    "    float hot = rim_hot * band * rim_amp;\n"
+    "    float cool = rim_cool * band * rim_amp;\n"
+    "    float depth_reach = (3.8 + 3.8 * cap_tail) + 1.9 * energy;\n"
+    "    float wall_sheen = exp(-depth / (depth_reach * z));\n"
+    "    float inner_focus = mix(0.35 * (c0 + 0.5 * c1), cap_tail * cap_tail, dock);\n"
+    "    float inner_glow = (0.018 + 0.11 * v + 0.12 * syl) * wall_sheen * inner_focus * 0.55;\n"
+    "    hot += 0.38 * inner_glow;\n"
+    "    cool += 0.72 * inner_glow;\n"
+    "    vec3 pearl = mix(vec3(1.0, 0.995, 0.99), u_accent.rgb, 0.38);\n"
+    "    vec3 prism = mix(vec3(0.76, 0.90, 1.0), u_cyan.rgb, 0.58);\n"
+    "    vec3 glint = vec3(0.97, 0.98, 1.0);\n"
+    "    vec3 rgb = glint * spec + pearl * hot + prism * cool;\n"
+    "    float peak_k = mix(0.68, 0.84, dock);\n"
+    "    float power = spec + hot + cool;\n"
+    "    float knee = power / peak_k;\n"
+    "    float gain = smoothstep(-aa, 1.55 * aa, -sdf) * inversesqrt(1.0 + knee * knee);\n"
+    "    float hair = 0.48 * (1.0 - smoothstep(0.0, 0.45 * z + aa, depth));\n"
+    "    float opacity = clamp(power * gain, 0.0, 1.0);\n"
+    "    float alpha = clamp(opacity + hair * (1.0 - opacity), 0.0, 1.0) * cov * u_half.w;\n"
+    "    vec3 out_rgb = clamp(rgb * gain, 0.0, 1.0) * cov * u_half.w;\n"
+    "    gl_FragColor = vec4(out_rgb, alpha);\n"
+    "}\n";
+
+static int ensure_hex_glass_program(Shared *s)
+{
+    if (s->hex_glass_prog && s->hex_glass_vbo) return 1;
+    if (!gl.glCreateProgram || !gl.glCreateShader || !gl.glGenBuffers) return 0;
+    GLuint vs = compile_shader(GL_VERTEX_SHADER, HEX_GLASS_VS);
+    GLuint fs = compile_shader(GL_FRAGMENT_SHADER, HEX_GLASS_FS);
+    if (!vs || !fs) {
+        if (vs) gl.glDeleteShader(vs);
+        if (fs) gl.glDeleteShader(fs);
+        return 0;
+    }
+    GLuint prog = gl.glCreateProgram();
+    gl.glAttachShader(prog, vs);
+    gl.glAttachShader(prog, fs);
+    gl.glBindAttribLocation(prog, 0, "a_pos");
+    gl.glBindAttribLocation(prog, 1, "a_local");
+    gl.glLinkProgram(prog);
+    gl.glDeleteShader(vs);
+    gl.glDeleteShader(fs);
+    int ok = 0;
+    gl.glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char log[1024] = {0};
+        gl.glGetProgramInfoLog(prog, (int)sizeof(log), NULL, log);
+        fprintf(stderr, "omarchy theme reveal link failed: %s\n", log);
+        gl.glDeleteProgram(prog);
+        return 0;
+    }
+    GLuint vbo = 0;
+    gl.glGenBuffers(1, &vbo);
+    if (!vbo) { gl.glDeleteProgram(prog); return 0; }
+    s->hex_glass_prog = prog;
+    s->hex_glass_vbo = vbo;
+    s->hex_u_proj = gl.glGetUniformLocation(prog, "u_proj");
+    s->hex_u_half = gl.glGetUniformLocation(prog, "u_half");
+    s->hex_u_state = gl.glGetUniformLocation(prog, "u_state");
+    s->hex_u_accent = gl.glGetUniformLocation(prog, "u_accent");
+    s->hex_u_cyan = gl.glGetUniformLocation(prog, "u_cyan");
+    return 1;
+}
+
+static void draw_hex_glass_overlay(Window *w, Pose pose, const HexGlassCmd *hg)
+{
+    Shared *s = w->shared;
+    if (!ensure_hex_glass_program(s)) return;
+    float rw = hg->w * pose.scale;
+    float rh = hg->h * pose.scale;
+    if (rw <= 2.0f || rh <= 2.0f) return;
+    float rx = hg->x * pose.scale + pose.dx;
+    float ry = hg->y * pose.scale + pose.dy;
+    float hx = rw * 0.5f, hy = rh * 0.5f;
+    float min_side = rw < rh ? rw : rh;
+    float z = min_side / 44.0f;
+    if (z < 0.75f) z = 0.75f;
+    if (z > 3.0f) z = 3.0f;
+    float grow = 2.0f;
+    float cx = rx + hx, cy = ry + hy;
+    float verts[16] = {
+        cx - hx - grow, cy - hy - grow, -hx - grow, -hy - grow,
+        cx + hx + grow, cy - hy - grow,  hx + grow, -hy - grow,
+        cx + hx + grow, cy + hy + grow,  hx + grow,  hy + grow,
+        cx - hx - grow, cy + hy + grow, -hx - grow,  hy + grow,
+    };
+    if (pose.outer.enabled) {
+        gl.glEnable(GL_SCISSOR_TEST);
+        gl.glScissor(pose.outer.x, pose.outer.y, pose.outer.w, pose.outer.h);
+    } else {
+        gl.glDisable(GL_SCISSOR_TEST);
+    }
+    gl.glEnable(GL_BLEND);
+    gl.glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    gl.glUseProgram(s->hex_glass_prog);
+    gl.glUniform4f(s->hex_u_proj, 0.0f, 0.0f, hg->pw, hg->ph);
+    gl.glUniform4f(s->hex_u_half, hx, hy, z, pose.alpha);
+    gl.glUniform4f(s->hex_u_state, hg->phase, hg->voice, hg->pulse, hg->dock_t);
+    gl.glUniform4f(s->hex_u_accent, hg->r, hg->g, hg->b, 1.0f);
+    gl.glUniform4f(s->hex_u_cyan, hg->cr, hg->cg, hg->cb, 1.0f);
+    gl.glBindBuffer(GL_ARRAY_BUFFER, s->hex_glass_vbo);
+    gl.glBufferData(GL_ARRAY_BUFFER, (ptrdiff_t)sizeof(verts), verts, GL_STREAM_DRAW);
+    gl.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, s->quad_ebo);
+    gl.glEnableVertexAttribArray(0);
+    gl.glEnableVertexAttribArray(1);
+    gl.glDisableVertexAttribArray(2);
+    gl.glDisableVertexAttribArray(3);
+    gl.glDisableVertexAttribArray(4);
+    gl.glVertexAttribPointer(0, 2, GL_FLOAT, 0, 16, (const void *)0);
+    gl.glVertexAttribPointer(1, 2, GL_FLOAT, 0, 16, (const void *)8);
+    gl.glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, (const void *)0);
+}
+
+void omarchy_gl_draw_hex_glass(uint64_t win, float x, float y, float w, float h,
+                               float phase, float voice, float pulse, float dock_t,
+                               float r, float g, float b, float cr, float cg, float cb,
+                               float pw, float ph)
+{
+    Window *window = PTR(win);
+    if (!window || window->failed || w <= 0.0f || h <= 0.0f || pw <= 0.0f || ph <= 0.0f) return;
+    Shared *s = window->shared;
+    s->hex_glass = (HexGlassCmd){ x, y, w, h, phase, voice, pulse, dock_t, r, g, b, cr, cg, cb, pw, ph };
+    s->hex_glass_active = 1;
+}
+
+/* -------------------------------------------------------------------------
+ * Wave 14.1: Settings 420 ms 60 FPS Radial Circular Theme-Switch Reveal
+ * SGX543MP4-safe GLSL ES 1.00: branchless, 2 varyings, 2 texture samples.
+ * ------------------------------------------------------------------------- */
+static const char THEME_REVEAL_VS[] =
+    "#version 100\n"
+    "precision highp float;\n"
+    "attribute vec2 a_pos;\n"
+    "attribute vec2 a_uv;\n"
+    "uniform vec2 u_size;\n"
+    "uniform vec4 u_center;\n"
+    "varying mediump vec2 v_uv;\n"
+    "varying mediump vec2 v_delta;\n"
+    "void main() {\n"
+    "    gl_Position = vec4(a_pos, 0.0, 1.0);\n"
+    "    v_uv = a_uv;\n"
+    "    v_delta = (vec2(a_uv.x * u_size.x, (1.0 - a_uv.y) * u_size.y) - u_center.xy) * u_center.z;\n"
+    "}\n";
+
+static const char THEME_REVEAL_FS[] =
+    "#version 100\n"
+    "precision mediump float;\n"
+    "uniform sampler2D u_old;\n"
+    "uniform sampler2D u_new;\n"
+    "uniform mediump vec4 u_circle;\n"
+    "uniform mediump vec4 u_ring;\n"
+    "varying mediump vec2 v_uv;\n"
+    "varying mediump vec2 v_delta;\n"
+    "void main() {\n"
+    "    float r2 = dot(v_delta, v_delta);\n"
+    "    float mask = clamp((u_circle.y - r2) * u_circle.z, 0.0, 1.0);\n"
+    "    float edge = mask * (1.0 - mask) * 4.0;\n"
+    "    vec3 c_old = texture2D(u_old, v_uv).rgb;\n"
+    "    vec3 c_new = texture2D(u_new, v_uv).rgb;\n"
+    "    gl_FragColor = vec4(mix(c_old, c_new, mask) + u_ring.rgb * (edge * u_ring.a), 1.0);\n"
+    "}\n";
+
+static int ensure_theme_reveal_program(Shared *s)
+{
+    if (s->reveal_prog && s->reveal_quad_vbo) return 1;
+    if (!gl.glCreateShader || !gl.glCreateProgram || !gl.glGenBuffers) return 0;
+    GLuint vs = compile_shader(GL_VERTEX_SHADER, THEME_REVEAL_VS);
+    GLuint fs = compile_shader(GL_FRAGMENT_SHADER, THEME_REVEAL_FS);
+    if (!vs || !fs) {
+        if (vs) gl.glDeleteShader(vs);
+        if (fs) gl.glDeleteShader(fs);
+        return 0;
+    }
+    GLuint prog = gl.glCreateProgram();
+    gl.glAttachShader(prog, vs);
+    gl.glAttachShader(prog, fs);
+    gl.glBindAttribLocation(prog, 0, "a_pos");
+    gl.glBindAttribLocation(prog, 1, "a_uv");
+    gl.glLinkProgram(prog);
+    gl.glDeleteShader(vs);
+    gl.glDeleteShader(fs);
+    int ok = 0;
+    gl.glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char log[1024] = {0};
+        gl.glGetProgramInfoLog(prog, (int)sizeof(log), NULL, log);
+        fprintf(stderr, "omarchy theme reveal link failed: %s\n", log);
+        gl.glDeleteProgram(prog);
+        return 0;
+    }
+    static const float quad[16] = {
+        -1.0f,  1.0f, 0.0f, 1.0f,
+         1.0f,  1.0f, 1.0f, 1.0f,
+         1.0f, -1.0f, 1.0f, 0.0f,
+        -1.0f, -1.0f, 0.0f, 0.0f,
+    };
+    GLuint vbo = 0;
+    gl.glGenBuffers(1, &vbo);
+    if (!vbo) { gl.glDeleteProgram(prog); return 0; }
+    gl.glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    gl.glBufferData(GL_ARRAY_BUFFER, (ptrdiff_t)sizeof(quad), quad, GL_STATIC_DRAW);
+
+    s->reveal_prog = prog;
+    s->reveal_quad_vbo = vbo;
+    s->reveal_u_old = gl.glGetUniformLocation(prog, "u_old");
+    s->reveal_u_new = gl.glGetUniformLocation(prog, "u_new");
+    s->reveal_u_size = gl.glGetUniformLocation(prog, "u_size");
+    s->reveal_u_center = gl.glGetUniformLocation(prog, "u_center");
+    s->reveal_u_circle = gl.glGetUniformLocation(prog, "u_circle");
+    s->reveal_u_ring = gl.glGetUniformLocation(prog, "u_ring");
+    return 1;
+}
+
+static int reveal_debug_enabled(void)
+{
+    static int enabled = -1;
+    if (enabled < 0) enabled = getenv("OMARCHY_REVEAL_DEBUG") != NULL;
+    return enabled;
+}
+
+static uint64_t reveal_now_ms(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000);
+}
+
+static int render_panel_to_reveal_tex(Window *w, GLuint *tex_out, uint32_t *tw_out,
+                                      uint32_t *th_out, int upload,
+                                      float br, float bg, float bb)
+{
+    uint64_t t0 = reveal_debug_enabled() ? reveal_now_ms() : 0;
+    Shared *s = w->shared;
+    if (!gl.glGenFramebuffers || !gl.glBindFramebuffer || !gl.glFramebufferTexture2D ||
+        !gl.glCheckFramebufferStatus) {
+        if (reveal_debug_enabled()) fprintf(stderr, "REVEAL fail: missing FBO funcs\n");
+        return 0;
+    }
+    if (!w->width || !w->height || !w->buffers || !w->count || w->generation != generation) {
+        if (reveal_debug_enabled()) fprintf(stderr, "REVEAL fail: no cached panel w=%u h=%u bufs=%p cnt=%zu\n", w->width, w->height, (void*)w->buffers, w->count);
+        return 0;
+    }
+    if (!w->buffers->ids[w->buffers->slot * 2] || !w->buffers->ids[w->buffers->slot * 2 + 1]) return 0;
+
+    /* Half-res 1x logical FBO snapshots on 2x Retina surfaces (2048x1472 -> 1024x736,
+     * 3 MB each) keep every label sharp during the 420 ms radial sweep while cutting
+     * capture cost & CMA memory 4x on SGX543MP4 before snapping to 2x Retina on settle. */
+    int div = (w->width > 1024 || w->height > 1024) ? 2 : 1;
+    uint32_t tw = div > 1 ? (w->width + (uint32_t)div - 1u) / (uint32_t)div : w->width;
+    uint32_t th = div > 1 ? (w->height + (uint32_t)div - 1u) / (uint32_t)div : w->height;
+
+    if (!s->reveal_fbo) gl.glGenFramebuffers(1, &s->reveal_fbo);
+    if (!s->reveal_fbo) return 0;
+
+    if (!*tex_out) gl.glGenTextures(1, tex_out);
+    if (!*tex_out) return 0;
+
+    gl.glActiveTexture(GL_TEXTURE1);
+    gl.glBindTexture(GL_TEXTURE_2D, 0);
+    gl.glActiveTexture(GL_TEXTURE0);
+    gl.glBindTexture(GL_TEXTURE_2D, *tex_out);
+    gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    if (*tw_out != tw || *th_out != th) {
+        while (gl.glGetError() != 0) {}
+        gl.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (int)tw, (int)th,
+                        0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        GLenum err = gl.glGetError();
+        if (err != 0) {
+            if (reveal_debug_enabled()) fprintf(stderr, "REVEAL fail: glTexImage2D(%ux%u) err=0x%x\n", tw, th, err);
+            gl.glDeleteTextures(1, tex_out);
+            *tex_out = 0;
+            *tw_out = *th_out = 0;
+            return 0;
+        }
+        *tw_out = tw;
+        *th_out = th;
+    }
+    /* Unbind target texture from TEXTURE0 before attaching to FBO (zero feedback loop). */
+    gl.glBindTexture(GL_TEXTURE_2D, 0);
+
+    gl.glBindFramebuffer(GL_FRAMEBUFFER, s->reveal_fbo);
+    gl.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, *tex_out, 0);
+    GLenum fb_st = gl.glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    if (fb_st != GL_FRAMEBUFFER_COMPLETE) {
+        if (reveal_debug_enabled()) fprintf(stderr, "REVEAL fail: FBO incomplete 0x%x (%ux%u)\n", fb_st, tw, th);
+        gl.glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        return 0;
+    }
+
+    gl.glViewport(0, 0, (int)tw, (int)th);
+    gl.glDisable(GL_SCISSOR_TEST);
+    gl.glDisable(GL_DEPTH_TEST);
+    gl.glDisable(GL_CULL_FACE);
+    gl.glColorMask(1, 1, 1, 1);
+    gl.glClearColor(br, bg, bb, 1.0f);
+    gl.glClear(GL_COLOR_BUFFER_BIT);
+
+    float sx = (float)tw / (float)w->width;
+    float sy = (float)th / (float)w->height;
+    int ok = replay_scaled(w, (Pose){0.0f, 0.0f, 1.0f, 1.0f, {0}}, 1, upload, sx, sy);
+    gl.glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    gl.glDisable(GL_SCISSOR_TEST);
+    gl.glViewport(0, 0, (int)w->width, (int)w->height);
+    if (ok) s->reveal_owner = w;
+    if (reveal_debug_enabled()) {
+        fprintf(stderr, "REVEAL capture_%s ok=%d tex=%u fbo=%ux%u win=%ux%u draws=%zu dt=%llums\n",
+                upload ? "new" : "old", ok, *tex_out, tw, th, w->width, w->height, w->count,
+                (unsigned long long)(reveal_now_ms() - t0));
+    }
+    return ok;
+}
+
+int32_t omarchy_gl_theme_reveal_capture_old(uint64_t win, float br, float bg, float bb)
+{
+    Window *w = PTR(win);
+    if (!w || !w->width || !w->height || !make_current(w)) return 0;
+    Shared *s = w->shared;
+    if (!ensure_theme_reveal_program(s)) return 0;
+    /* Rapid theme click mid-reveal: promote the in-flight target snapshot to old
+     * in O(1) without needing full-res VBOs while the window is in 1x reveal mode. */
+    if (s->reveal_new_tex) {
+        if (s->reveal_old_tex) gl.glDeleteTextures(1, &s->reveal_old_tex);
+        s->reveal_old_tex = s->reveal_new_tex;
+        s->reveal_old_w = s->reveal_new_w;
+        s->reveal_old_h = s->reveal_new_h;
+        s->reveal_new_tex = 0;
+        s->reveal_new_w = s->reveal_new_h = 0;
+        s->reveal_owner = w;
+        return 1;
+    }
+    return render_panel_to_reveal_tex(w, &s->reveal_old_tex, &s->reveal_old_w, &s->reveal_old_h, 0, br, bg, bb);
+}
+
+int32_t omarchy_gl_theme_reveal_capture_new(uint64_t win, float br, float bg, float bb)
+{
+    Window *w = PTR(win);
+    if (!w || w != current || w->failed) return 0;
+    Shared *s = w->shared;
+    if (!s->reveal_old_tex || !ensure_theme_reveal_program(s)) return 0;
+    if (!commit_panel_capture(w)) return 0;
+    return render_panel_to_reveal_tex(w, &s->reveal_new_tex, &s->reveal_new_w, &s->reveal_new_h, 1, br, bg, bb);
+}
+
+int32_t omarchy_gl_theme_reveal_present(uint64_t win, float cx, float cy, float progress,
+                                        float ar, float ag, float ab)
+{
+    Window *w = PTR(win);
+    if (!w || !w->width || !w->height || !make_current(w)) return 0;
+    Shared *s = w->shared;
+    if (!s->reveal_old_tex || !s->reveal_new_tex || !ensure_theme_reveal_program(s)) return 0;
+
+    float fw = (float)w->width, fh = (float)w->height;
+    if (cx < 0.0f) cx = 0.0f; else if (cx > fw) cx = fw;
+    if (cy < 0.0f) cy = 0.0f; else if (cy > fh) cy = fh;
+    float p = progress < 0.0f ? 0.0f : (progress > 1.0f ? 1.0f : progress);
+
+    float dx_max = cx > fw - cx ? cx : fw - cx;
+    float dy_max = cy > fh - cy ? cy : fh - cy;
+    float max_r = hypotf(dx_max, dy_max) * 1.04f;
+    if (max_r < 1.0f) max_r = 1.0f;
+    float inv_max_r = 1.0f / max_r;
+    float feather = 0.018f;
+    float r_in = p - feather;
+    if (r_in < 0.0f) r_in = 0.0f;
+    float r_out = p + feather;
+    float r_in2 = r_in * r_in;
+    float r_out2 = r_out * r_out;
+    float band = r_out2 - r_in2;
+    if (band < 1e-4f) band = 1e-4f;
+    float inv_band = 1.0f / band;
+    float ring_alpha = sinf(p * 3.14159265f) * 0.26f;
+    float radius = max_r * p;
+    float rr = 0.45f + 0.55f * ar;
+    float rg = 0.45f + 0.55f * ag;
+    float rb = 0.45f + 0.55f * ab;
+
+    if (gl.glBindFramebuffer) gl.glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    gl.glViewport(0, 0, (int)w->width, (int)w->height);
+    gl.glDisable(GL_SCISSOR_TEST);
+    gl.glDisable(GL_BLEND);
+    gl.glDisable(GL_DEPTH_TEST);
+    gl.glDisable(GL_CULL_FACE);
+    gl.glColorMask(1, 1, 1, 1);
+    gl.glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    gl.glClear(GL_COLOR_BUFFER_BIT);
+
+    gl.glUseProgram(s->reveal_prog);
+    int old_filter = (s->reveal_old_w == w->width && s->reveal_old_h == w->height) ? GL_NEAREST : GL_LINEAR;
+    int new_filter = (s->reveal_new_w == w->width && s->reveal_new_h == w->height) ? GL_NEAREST : GL_LINEAR;
+    gl.glActiveTexture(GL_TEXTURE0);
+    gl.glBindTexture(GL_TEXTURE_2D, s->reveal_old_tex);
+    gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, old_filter);
+    gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, old_filter);
+    gl.glUniform1i(s->reveal_u_old, 0);
+    gl.glActiveTexture(GL_TEXTURE1);
+    gl.glBindTexture(GL_TEXTURE_2D, s->reveal_new_tex);
+    gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, new_filter);
+    gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, new_filter);
+    gl.glUniform1i(s->reveal_u_new, 1);
+
+    gl.glUniform2f(s->reveal_u_size, fw, fh);
+    gl.glUniform4f(s->reveal_u_center, cx, cy, inv_max_r, 0.0f);
+    gl.glUniform4f(s->reveal_u_circle, r_in2, r_out2, inv_band, 0.0f);
+    gl.glUniform4f(s->reveal_u_ring, rr, rg, rb, ring_alpha);
+
+    gl.glBindBuffer(GL_ARRAY_BUFFER, s->reveal_quad_vbo);
+    gl.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, s->quad_ebo);
+    gl.glEnableVertexAttribArray(0);
+    gl.glEnableVertexAttribArray(1);
+    gl.glDisableVertexAttribArray(2);
+    gl.glDisableVertexAttribArray(3);
+    gl.glDisableVertexAttribArray(4);
+    gl.glVertexAttribPointer(0, 2, GL_FLOAT, 0, 16, (const void *)0);
+    gl.glVertexAttribPointer(1, 2, GL_FLOAT, 0, 16, (const void *)8);
+    gl.glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, (const void *)0);
+    gl.glActiveTexture(GL_TEXTURE1);
+    gl.glBindTexture(GL_TEXTURE_2D, 0);
+    gl.glActiveTexture(GL_TEXTURE0);
+
+    uint64_t t0 = reveal_debug_enabled() ? reveal_now_ms() : 0;
+    int swapped = gl.eglSwapBuffers(w->display->egl, w->surface) ? 1 : 0;
+    if (reveal_debug_enabled()) {
+        fprintf(stderr, "REVEAL present t=%llu p=%.3f r=%.1f/%.1f c=(%.0f,%.0f) win=%ux%u swap=%d dt=%llums\n",
+                (unsigned long long)t0, p, radius, max_r, cx, cy, w->width, w->height, swapped,
+                (unsigned long long)(reveal_now_ms() - t0));
+    }
+    return swapped;
+}
+
+void omarchy_gl_theme_reveal_finish(uint64_t win)
+{
+    Window *w = PTR(win);
+    if (!w) return;
+    Shared *s = w->shared;
+    if ((s->reveal_old_tex || s->reveal_new_tex || s->reveal_fbo) && make_current(w)) {
+        if (s->reveal_old_tex) gl.glDeleteTextures(1, &s->reveal_old_tex);
+        if (s->reveal_new_tex) gl.glDeleteTextures(1, &s->reveal_new_tex);
+        if (s->reveal_fbo && gl.glDeleteFramebuffers) gl.glDeleteFramebuffers(1, &s->reveal_fbo);
+    }
+    s->reveal_old_tex = s->reveal_new_tex = s->reveal_fbo = 0;
+    s->reveal_old_w = s->reveal_old_h = s->reveal_new_w = s->reveal_new_h = 0;
+    s->reveal_owner = NULL;
 }
 
 #include "gles2_verify.h"

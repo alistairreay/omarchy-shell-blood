@@ -41,6 +41,15 @@ priv fn weather_cache_read(path: str, key: str) -> Option<WeatherCache> needs { 
     .Some(move cache)
 }
 
+priv fn weather_load_cached_path(path: str) -> Option<Weather> needs { std.sys.Fs } {
+    if path.is_empty() { return .None }
+    let raw = std.sys.Fs.read_text(path) ?? return .None
+    let cache = std.json.decode<WeatherCache>(raw) ?? return .None
+    if cache.report.temp.is_empty() || cache.report.forecast.len() > 3 { return .None }
+    let WeatherCache { report, .. } = move cache
+    .Some(move report)
+}
+
 priv fn weather_cache_ttl(saved: u64, now: u64) -> u64 {
     if saved > now || now-saved >= 900 { 0 } else { (900-(now-saved))*1000 }
 }

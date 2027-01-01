@@ -7,9 +7,9 @@ pub fn ui_launcher_draw(mut p: Painter, m: Model, pressed: Option<UiAction>, mut
     let accent = field.hue(t, t.palette.accent)
     let search = rect(20.0, 15.0, 508.0, 44.0)
     ui_hit(mut hits, search, .FocusSearch)
-    ui_card(mut p, t, search, 14.0, field.base)
-    ui_block(mut p, t, rect(36.0, 27.0, 14.0, 14.0), 7.0, accent)
-    ui_block(mut p, t, rect(38.0, 29.0, 10.0, 10.0), 5.0, field.base)
+    ui_card(mut p, t, search, field.base)
+    painter_rect(mut p, rect(36.0, 27.0, 14.0, 14.0), 7.0, accent)
+    painter_rect(mut p, rect(38.0, 29.0, 10.0, 10.0), 5.0, field.base)
     painter_line(mut p, 48.0, 39.0, 53.0, 44.0, 2.0, accent)
     let searching = !m.search.is_empty()
     let query: view str = if searching { m.search } else { "Search apps" }
@@ -37,10 +37,11 @@ pub fn ui_launcher_draw(mut p: Painter, m: Model, pressed: Option<UiAction>, mut
         let tile = g.on(t, fill)
         let ink_rgb = tile.text
         if selected {
-            ui_framed(mut p, t, bounds, 15.0, fill, look.selected_border, std.f32.max(1.0, t.controls.border_width))
+            let width = if t.controls.selected_border_width > 0.0 { t.controls.selected_border_width } else { t.controls.border_width }
+            ui_framed(mut p, t, bounds, fill, look.selected_border, width)
             ink_rgb = tile.hue(t, look.selected_text)
         } else {
-            ui_block(mut p, t, bounds, 15.0, fill)
+            ui_block(mut p, t, bounds, 0.0, fill)
         }
         ui_app_icon(mut p, m, index, x + 67.0, y + 25.0, 34.0)
         let label = rect(x + 4.0, y + 44.0, 126.0, 24.0)

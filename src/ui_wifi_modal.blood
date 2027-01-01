@@ -182,11 +182,11 @@ priv fn wifi_prompt(mut p: Painter, t: Theme, g: Ground, s: WifiModalState, ssid
     if compact {
         field = rect(12.0,std.f32.max(0.0,(p.h-44.0)*0.5),p.w-300.0,44.0)
     } else {
-        ui_outlined(mut p,t,rect(12.0,54.0,p.w-24.0,134.0),14.0,card.base,accent)
+        ui_outlined(mut p,t,rect(12.0,54.0,p.w-24.0,134.0),card.base,accent)
         ui_clipped(mut p,rect(24.0,58.0,p.w-48.0,26.0),"Password for $ssid",t.font.body,card.text)
     }
     let fg = g.on(t, theme_field_rgb(t))
-    ui_outlined(mut p, t, field, 10.0, fg.base, accent)
+    ui_outlined(mut p, t, field, fg.base, accent)
     ui_hit(mut hits, field, .WifiFocusPassword)
     let pad = theme_spacing_pad(t, 12.0)
     let x = field.x + pad
@@ -208,7 +208,7 @@ priv fn wifi_prompt(mut p: Painter, t: Theme, g: Ground, s: WifiModalState, ssid
     } else {
         let dots = std.num.min(wifi_char_count(s.password), (inside.w / 9.0).to_u64())
         for i in 0..dots {
-            ui_block(mut p, t, rect(x + 9.0 * i.to_f32(), field.y+16.5, 5.0, 5.0), 2.5, fg.text)
+            painter_rect(mut p, rect(x + 9.0 * i.to_f32(), field.y+16.5, 5.0, 5.0), 2.5, fg.text)
         }
         end = 9.0 * dots.to_f32()
     }
@@ -224,7 +224,7 @@ priv fn wifi_prompt(mut p: Painter, t: Theme, g: Ground, s: WifiModalState, ssid
     ui_hit(mut hits, cancel, .WifiCancelPassword)
     let connect = if compact { rect(p.w-112.0,field.y,100.0,44.0) } else { rect(36.0+width,136.0,width,44.0) }
     if s.password.is_empty() {
-        ui_block(mut p, t, connect, 11.0, fill)
+        ui_block(mut p, t, connect, 0.0, fill)
         ui_centered(mut p, rect_inset(connect, 2.0), "Connect", t.font.body, card.on(t, fill).subtext(t))
     } else {
         ui_primary(mut p, t, connect, "Connect")
@@ -234,40 +234,42 @@ priv fn wifi_prompt(mut p: Painter, t: Theme, g: Ground, s: WifiModalState, ssid
 
 priv fn wifi_row(mut p: Painter, t: Theme, panel: Ground, left: f32, y: f32, width: f32, index: u64, net: WifiNetwork, saved: bool, busy: bool, mut hits: Vec<Hit>) needs { GlSys } {
     let c = t.palette
-    let r = rect(left+12.0,y,width-24.0,52.0)
+    let r = rect(left+12.0,y,width-24.0,46.0)
     let base = theme_card_rgb(t)
-    let g = panel.on(t, if net.active { swatch_over(t.controls.selected_fill, base) } else { base })
-    if net.active { ui_outlined(mut p, t, r, 13.0, g.base, c.green) }
-    else { ui_card(mut p, t, r, 13.0, g.base) }
-    let strength = if net.active { c.green } else if net.signal >= 50 { c.accent } else { c.yellow }
+    let light = theme_is_light(t)
+    let fill = if net.active { mix_rgb(base, c.accent, if light { 0.14 } else { 0.18 }) } else { base }
+    let g = panel.on(t, fill)
+    if net.active { ui_framed(mut p, t, r, g.base, swatch(c.accent, 0.92), 1.5) }
+    else { ui_framed(mut p, t, r, g.base, swatch(g.text, 0.12), 1.0) }
+    let strength = if net.active { c.accent } else if net.signal >= 50 { g.text } else { c.yellow }
     let unlit = if net.active { g.faint() } else { theme_border_rgb(t) }
     for i in 0..4u8 {
         let height: f32 = 5.0 + 4.0 * i.to_f32()
-        let bar = rect(left+26.0 + 6.0 * i.to_f32(), y + 35.0 - height, 4.0, height)
+        let bar = rect(left+26.0 + 6.0 * i.to_f32(), y + 32.0 - height, 4.0, height)
         ui_block(mut p, t, bar, 1.5, if net.signal > 25 * i { strength } else { unlit })
     }
     let right = left+width-24.0
     if net.active {
-        ui_pill(mut p, t, rect(left+width-76.0,y+4.0,56.0,44.0), "Disc.", theme_field_rgb(t), c.red, false)
-        ui_hit(mut hits, rect(left+width-80.0,y,68.0,52.0), .WifiDisconnect(index))
+        ui_pill(mut p, t, rect(left+width-76.0,y+1.0,56.0,44.0), "Disc.", theme_field_rgb(t), c.red, false)
+        ui_hit(mut hits, rect(left+width-80.0,y,68.0,46.0), .WifiDisconnect(index))
         right = left+width-88.0
     } else { ui_hit(mut hits, r, .WifiSelect(index)) }
     let secured = wifi_net_is_secured(net)
     if secured {
         let x = right - 12.0
         let color = g.subtext(t)
-        ui_block(mut p, t, rect(x + 2.0, y + 18.0, 8.0, 11.0), 4.0, color)
-        ui_block(mut p, t, rect(x + 3.5, y + 19.5, 5.0, 9.0), 2.5, g.base)
-        ui_block(mut p, t, rect(x, y + 24.0, 12.0, 9.0), 2.5, color)
-        ui_block(mut p, t, rect(x + 5.0, y + 27.0, 2.0, 3.0), 1.0, g.base)
+        ui_block(mut p, t, rect(x + 2.0, y + 15.0, 8.0, 11.0), 4.0, color)
+        ui_block(mut p, t, rect(x + 3.5, y + 16.5, 5.0, 9.0), 2.5, g.base)
+        ui_block(mut p, t, rect(x, y + 21.0, 12.0, 9.0), 2.5, color)
+        ui_block(mut p, t, rect(x + 5.0, y + 24.0, 2.0, 3.0), 1.0, g.base)
         right -= 20.0
     }
     let detail: view str = if busy {
         if net.active { "Disconnecting..." } else { "Connecting..." }
     } else if net.active { "Connected" } else if saved { "Saved · Auto-connect" } else if secured { net.security } else { "Open" }
-    let ink = if busy { g.hue(t, c.cyan) } else if net.active { g.hue(t, c.green) } else { g.subtext(t) }
-    ui_clipped(mut p, rect(left+60.0, y + 6.0, right-left-60.0, 23.0), net.ssid, t.font.subtitle, g.text)
-    ui_clipped(mut p, rect(left+60.0, y + 28.0, right-left-60.0, 18.0), detail, t.font.body_small, ink)
+    let ink = if busy { g.hue(t, c.cyan) } else if net.active { g.hue(t, c.accent) } else { g.subtext(t) }
+    ui_clipped(mut p, rect(left+60.0, y + 4.0, right-left-60.0, 21.0), net.ssid, t.font.subtitle, g.text)
+    ui_clipped(mut p, rect(left+60.0, y + 24.0, right-left-60.0, 17.0), detail, t.font.body_small, ink)
 }
 
 pub fn ui_wifi_modal_draw(mut p: Painter, m: Model, mut hits: Vec<Hit>) needs { GlSys } {
@@ -277,29 +279,57 @@ pub fn ui_wifi_modal_draw(mut p: Painter, m: Model, mut hits: Vec<Hit>) needs { 
     if p.h < 192.0 && p.w >= 640.0 && s.prompt_ssid is .Some(name) {
         return wifi_prompt(mut p,t,g,s,name,mut hits)
     }
-    ui_header(mut p, t, g, mut hits, "Wi-Fi", .ControlBack)
+    let title = if m.hw.wifi && !m.hw.ssid.is_empty() { m.hw.ssid.clone() } else { "Wi-Fi" }
+    ui_subpage_header(mut p, t, g, mut hits, title, "WIRING BITS", .ControlBack, if m.hw.wifi { 120.0 } else { 64.0 })
+    settings_draw_switch(mut p, t, g, p.w - 54.0, 28.0, m.hw.wifi, false)
+    ui_hit(mut hits, rect(p.w - 60.0, 6.0, 52.0, 44.0), .Wifi)
     if !m.hw.wifi { return ui_radio_off(mut p, t, g, mut hits, "Wi-Fi", .Wifi) }
     let c = t.palette
-    ui_pill(mut p, t, rect(p.w-126.0, 9.0, 64.0, 44.0), if s.scanning { "..." } else { "Scan" }, theme_elevated_rgb(t), c.accent, false)
-    ui_hit(mut hits, rect(p.w-126.0, 9.0, 64.0, 44.0), .WifiRescan)
+    let scan_r = rect(p.w - 116.0, 12.0, 52.0, 30.0)
+    let scan_bg = theme_card_rgb(t)
+    ui_framed(mut p, t, scan_r, scan_bg, swatch(g.text, 0.16), 1.0)
+    ui_centered(mut p, scan_r, if s.scanning { "..." } else { "Scan" }, t.font.caption, theme_hue_on(t, c.accent, scan_bg))
+    ui_hit(mut hits, rect(p.w - 118.0, 6.0, 56.0, 44.0), .WifiRescan)
     let y: f32 = 54.0
     if s.prompt_ssid is .Some(ssid) {
         wifi_prompt(mut p, t, g, s, ssid, mut hits)
         y += 140.0
         if p.h < 450.0 { return }
+    } else if p.h >= 400.0 {
+        let info = rect(12.0, 58.0, p.w - 24.0, 34.0)
+        let ig = settings_group_bg(mut p, t, info)
+        let half = info.w * 0.5
+        let ip_s = if m.hw.ip_addr.is_empty() { "—" } else { m.hw.ip_addr.clone() }
+        let gw_s = if m.hw.gateway.is_empty() { "—" } else { m.hw.gateway.clone() }
+        ui_clipped(mut p, rect(info.x + 10.0, info.y + 3.0, half - 14.0, 12.0), "IP ADDRESS", 8.5, ig.subtext(t))
+        ui_clipped(mut p, rect(info.x + 10.0, info.y + 15.0, half - 14.0, 16.0), ip_s, 11.0, ig.text)
+        painter_rect_rgba(mut p, rect(info.x + half, info.y + 6.0, 1.0 / p.scale, info.h - 12.0), 0.0, ig.text, 0.10)
+        ui_clipped(mut p, rect(info.x + half + 10.0, info.y + 3.0, half - 14.0, 12.0), "GATEWAY", 8.5, ig.subtext(t))
+        ui_clipped(mut p, rect(info.x + half + 10.0, info.y + 15.0, half - 14.0, 16.0), gw_s, 11.0, ig.text)
+        let dns_id = hw_dns_provider_id(m.hw.dns_server)
+        let dns_w = (p.w - 36.0) / 3.0
+        let dns_labels: Vec<str> = ["DHCP", "Cloudflare", "Google"]
+        for i in 0..3u8 {
+            let dr = rect(12.0 + i.to_f32() * (dns_w + 6.0), 98.0, dns_w, 44.0)
+            ui_calm_choice(mut p, t, dr, dns_labels[i.to_u64()], dns_id == i)
+            ui_hit(mut hits, dr, .SetDns(i))
+        }
+        y = 148.0
     }
-    if s.error is .Some(error) { ui_notice(mut p, t, y, error, c.red) }
+    let notice = false
+    if s.error is .Some(error) { ui_notice(mut p, t, y, error, c.red); notice = true }
     else if s.busy_ssid is .Some(ssid) {
         let leaving = s.networks.any { net => net.active && net.ssid == ssid }
         let verb = if leaving { "Disconnecting from" } else if s.saved_ssids.contains(ssid) { "Using saved profile for" } else { "Connecting to" }
         ui_notice(mut p, t, y, "$verb $ssid...", c.cyan)
-    } else if s.scanning { ui_notice(mut p, t, y, "Scanning for networks...", c.cyan) }
+        notice = true
+    } else if s.scanning { ui_notice(mut p, t, y, "Scanning for networks...", c.cyan); notice = true }
     else if !s.networks.is_empty() {
-        ui_caption(mut p, rect(24.0, y, 292.0, 26.0), "Choose a network", t.font.body_small, g.subtext(t))
+        painter_draw_text(mut p, rect(14.0, y, p.w - 28.0, 18.0), "AVAILABLE NETWORKS", 9.5, g.subtext(t), false, true)
     }
-    y += 34.0
+    y += if notice { 28.0 } else { 22.0 }
     if s.networks.is_empty() && !s.scanning {
-        ui_centered(mut p, rect(30.0, y + 40.0, 280.0, 30.0), "No networks found", t.font.title, g.subtext(t))
+        ui_centered(mut p, rect(30.0, y + 40.0, p.w - 60.0, 30.0), "No networks found", t.font.title, g.subtext(t))
     }
     for slot in 0..s.per_page() {
         let index = s.page * s.per_page() + slot
@@ -307,7 +337,7 @@ pub fn ui_wifi_modal_draw(mut p: Painter, m: Model, mut hits: Vec<Hit>) needs { 
         let busy = s.busy_ssid is .Some(name) && name == s.networks[index].ssid
         let cols = if control_columns(p) { 2u64 } else { 1u64 }
         let stride = p.w/cols.to_f32()
-        wifi_row(mut p,t,g,stride*(slot%cols).to_f32(),y+58.0*(slot/cols).to_f32(),stride,index, s.networks[index], s.saved_ssids.contains(s.networks[index].ssid), busy, mut hits)
+        wifi_row(mut p,t,g,stride*(slot%cols).to_f32(),y+50.0*(slot/cols).to_f32(),stride,index, s.networks[index], s.saved_ssids.contains(s.networks[index].ssid), busy, mut hits)
     }
     if s.pages() > 1 { ui_pager(mut p, t, g, mut hits, s.page, s.pages()) }
 }

@@ -23,6 +23,29 @@ priv fn wallpaper_readable(path: str) -> str needs { std.sys.Fs, OsSys } {
     move real
 }
 
+priv fn wallpaper_image(name: str) -> bool {
+    let lower = std.text.lower(name)
+    lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg") ||
+        lower.ends_with(".webp") || lower.ends_with(".gif") || lower.ends_with(".bmp")
+}
+
+pub fn wallpaper_first_in_dir(theme_dir: str) -> str needs { std.sys.Env, std.sys.Fs, OsSys } {
+    if !theme_dir.is_empty() {
+        let dir = "$theme_dir/backgrounds"
+        let entries = std.sys.Fs.list(dir) ?? []
+        let names: Vec<str> = []
+        for entry in entries {
+            if wallpaper_image(entry.name) { names.push(entry.name.clone()) }
+        }
+        names.sort()
+        for name in names {
+            let real = wallpaper_readable("$dir/$name")
+            if !real.is_empty() { return move real }
+        }
+    }
+    wallpaper_source_path("", theme_dir)
+}
+
 pub fn wallpaper_source_path(explicit: str, theme_dir: str) -> str needs { std.sys.Env, std.sys.Fs, OsSys } {
     let home = shell_env("HOME")
     let state = shell_env("XDG_STATE_HOME")
@@ -41,8 +64,7 @@ pub fn wallpaper_source_path(explicit: str, theme_dir: str) -> str needs { std.s
         let entries = std.sys.Fs.list(dir) ?? []
         let names: Vec<str> = []
         for entry in entries {
-            let name = std.text.lower(entry.name)
-            if name.ends_with(".png") || name.ends_with(".jpg") || name.ends_with(".jpeg") || name.ends_with(".webp") {
+            if wallpaper_image(entry.name) {
                 names.push(entry.name.clone())
             }
         }
@@ -74,15 +96,15 @@ pub fn wallpaper_cache_key(real: str, sig: str, w: u32, h: u32, crop: str) -> st
 }
 
 priv fn wallpaper_cached(dir: str, real: str, w: u32, h: u32) -> str needs { OsSys } {
-    let pair = Vec.filled<i64>(2, 0)
+    let pair = Vec.filled<std.ffi.CI64>(2, std.ffi.CI64.from_i64(0))
     if OsSys.stat_mtime_size(std.bytes.of_str(real), mut pair.slice_mut(0, 2)) != 0 { return "" }
-    let sig = "${pair[0]}:${pair[1]}"
+    let sig = "${pair[0].to_i64()}:${pair[1].to_i64()}"
     let side = std.num.max(w, h)
     let key = wallpaper_cache_key(real, sig, side, side, "crop")
     for ext in ["jpg", "png"] {
         let path = "$dir/${key}.$ext"
         let bytes = std.bytes.of_str(path)
-        if OsSys.is_file(bytes) == 1 && OsSys.stat_mtime_size(bytes, mut pair.slice_mut(0, 2)) == 0 && pair[1] > 0 {
+        if OsSys.is_file(bytes) == 1 && OsSys.stat_mtime_size(bytes, mut pair.slice_mut(0, 2)) == 0 && pair[1].to_i64() > 0 {
             return move path
         }
     }
@@ -146,7 +168,9 @@ pub struct WallpaperRequest {
     pub bot_rgb: u32 = 0,
     pub from_path: str = "",
     // Ownership of these descriptors transfers to the worker on submission.
+    priv bar_phys_h: u32 = 68,
     priv single_orientation: bool = false,
+    priv gpu_surface: bool = false,
     priv old_fd: i32 = -1,
     priv cached: WallpaperFrame = WallpaperFrame {},
 }
@@ -159,7 +183,16 @@ pub struct WallpaperFrame {
     pub rotated_fd: i32 = -1,
     pub width: u32 = 0,
     pub height: u32 = 0,
+    pub src_w: u32 = 0,
+    pub src_h: u32 = 0,
     pub scale: i32 = 1,
+    pub is_fast: bool = false,
+    pub is_upgrade: bool = false,
+    pub bar_blur_fd: i32 = -1,
+    pub bar_top_rgb: u32 = 0,
+    pub bar_bot_rgb: u32 = 0,
+    pub bar_top_luma: f32 = 0.0,
+    pub bar_bot_luma: f32 = 0.0,
     priv wipe: u64 = 0,
     priv attempted: bool = false,
 }
@@ -167,7 +200,8 @@ pub struct WallpaperFrame {
 priv fn wallpaper_frame_close(frame: WallpaperFrame) needs { OsSys, ImgSys } {
     if frame.fd >= 0 { OsSys.fd_close(frame.fd) }
     if frame.rotated_fd >= 0 { OsSys.fd_close(frame.rotated_fd) }
-    if frame.wipe != 0 { ImgSys.wipe_free(frame.wipe) }
+    if frame.bar_blur_fd >= 0 { OsSys.fd_close(frame.bar_blur_fd) }
+    if frame.wipe != 0 { ImgSys.wipe_free(c_u64(frame.wipe)) }
 }
 
 priv fn wallpaper_orientation(frame: WallpaperFrame, w: u32, h: u32, scale: i32) -> i32 {
@@ -237,25 +271,91 @@ priv fn wallpaper_run(ep: WallpaperEndpoints) needs { std.sys.Env, std.sys.Fs, O
         let height = request.height * scale.to_u32()
         let side = std.num.max(width,height)
         let frame = request.cached
+        // Fast standardized .omwall two-phase pipeline for GPU surfaces (~12 ms phase-1 + async Retina upgrade)
+        if frame.fd < 0 && request.gpu_surface {
+            let real = wallpaper_source_path(request.path, request.theme_dir)
+            if !real.is_empty() {
+                let fds = Vec.filled<i32>(2, -1)
+                let meta = Vec.filled<u32>(6, 0)
+                if ImgSys.load_omwall_fast(std.bytes.of_str(real), width, height, mut fds.slice_mut(0, 2), mut meta.slice_mut(0, 6)) == 1 {
+                    let fast = WallpaperFrame {
+                        output, generation,
+                        fd: fds[0], width, height, src_w: meta[0], src_h: meta[1], scale,
+                        is_fast: true, is_upgrade: false,
+                        bar_blur_fd: fds[1],
+                        bar_top_rgb: meta[2], bar_bot_rgb: meta[3],
+                        bar_top_luma: meta[4].to_f32() / 1000.0,
+                        bar_bot_luma: meta[5].to_f32() / 1000.0,
+                    }
+                    if old >= 0 { OsSys.fd_close(old); old = -1 }
+                    if wallpaper_current(ep, output, generation) && ep.frames.try_send(fast).is_ok() {
+                        OsSys.wake_signal()
+                        // Brief 100 ms cancellable debounce keeps initial frames uncontended and aborts
+                        // obsolete decodes on rapid taps, while finishing Retina decode in time for the
+                        // inner full-res wave that pushes the frosted blur outward (380..620 ms).
+                        let empty_fds: Vec<OsPollFd> = []
+                        let waited: u32 = 0
+                        while waited < 520 && wallpaper_current(ep, output, generation) && !ep.jobs.is_closed() {
+                            let _ = OsSys.poll(mut empty_fds.slice_mut(0, 0), 0, 50)
+                            waited += 50
+                        }
+                        if wallpaper_current(ep, output, generation) && !ep.jobs.is_closed() {
+                            let full_fd = ImgSys.decode_omwall_full(std.bytes.of_str(real), width, height)
+                            let up = WallpaperFrame {
+                                output, generation,
+                                fd: full_fd, width, height,
+                                src_w: if full_fd >= 0 { width } else { 0 },
+                                src_h: if full_fd >= 0 { height } else { 0 },
+                                scale,
+                                is_fast: false, is_upgrade: true,
+                            }
+                            if wallpaper_current(ep, output, generation) && ep.frames.try_send(up).is_ok() {
+                                OsSys.wake_signal()
+                            } else {
+                                wallpaper_frame_close(up)
+                            }
+                        }
+                    } else {
+                        wallpaper_frame_close(fast)
+                    }
+                    continue
+                }
+            }
+        }
         if frame.fd < 0 && request.single_orientation {
             let fd = wallpaper_render(request.path, request.theme_dir, width, height, request.top_rgb, request.bot_rgb) {
                 wallpaper_current(ep, output, generation)
             }
-            frame = WallpaperFrame { fd, width, height, scale }
+            frame = WallpaperFrame { fd, width, height, src_w: width, src_h: height, scale }
         } else if frame.fd < 0 {
             let square = wallpaper_render(request.path, request.theme_dir, side, side, request.top_rgb, request.bot_rgb) {
                 wallpaper_current(ep, output, generation)
             }
             frame = wallpaper_pair(square,width,height,scale)
+            frame.src_w = frame.width
+            frame.src_h = frame.height
         }
         frame.output = output
         frame.generation = generation
         if frame.fd >= 0 && wallpaper_current(ep, output, generation) {
-            frame.attempted = old >= 0 || !request.from_path.is_empty()
-            if old < 0 && !request.from_path.is_empty() {
-                old = wallpaper_render_fd(request.from_path, request.theme_dir, width, height, request.top_rgb, request.bot_rgb)
+            if frame.bar_blur_fd < 0 {
+                let stats = Vec.filled<u32>(4, 0)
+                let bfd = ImgSys.create_bar_blur_shm(frame.fd, width, height, request.bar_phys_h, mut stats.slice_mut(0, 4))
+                if bfd >= 0 {
+                    frame.bar_blur_fd = bfd
+                    frame.bar_top_rgb = stats[0]
+                    frame.bar_bot_rgb = stats[1]
+                    frame.bar_top_luma = stats[2].to_f32() / 1000.0
+                    frame.bar_bot_luma = stats[3].to_f32() / 1000.0
+                }
             }
-            if old >= 0 { frame.wipe = ImgSys.wipe_create(old,frame.fd,width,height) }
+            if !request.gpu_surface {
+                frame.attempted = old >= 0 || !request.from_path.is_empty()
+                if old < 0 && !request.from_path.is_empty() {
+                    old = wallpaper_render_fd(request.from_path, request.theme_dir, width, height, request.top_rgb, request.bot_rgb)
+                }
+                if old >= 0 { frame.wipe = ImgSys.wipe_create(old,frame.fd,width,height).to_u64() }
+            }
         }
         if old >= 0 { OsSys.fd_close(old) }
         if wallpaper_current(ep, output, generation) && ep.frames.try_send(frame).is_ok() {
@@ -348,7 +448,9 @@ pub fn wallpaper_worker_stop(move w: WallpaperWorker) needs { OsSys, ImgSys } {
     std.sync.Shared.release_mutex(move latest)
 }
 
-pub const WALLPAPER_WIPE_MS: u64 = 840
+pub const WALLPAPER_WIPE_MS: u64 = 240
+pub const WALLPAPER_GPU_OUTER_MS: u64 = 300
+pub const WALLPAPER_GPU_REVEAL_MS: u64 = 480
 
 // The display thread owns every proxy. Current and target are immutable
 // pairs of memfds. Only the two scratch buffers are ever written again.
@@ -379,10 +481,22 @@ priv struct WallpaperLayer {
     priv job_size: Option<(u32, u32, i32)> = .None,
     priv active_tag: u64 = 0,
     priv started: u64 = 0,
+    priv last_tick: u64 = 0,
     priv slots: Vec<WipeSlot> = [],
     priv damage: Vec<i32> = [0,0,0,0],
     priv next_slot: u32 = 0,
     priv frame_due: bool = false,
+    priv gl_win: u64 = 0,
+    priv gl_w: u32 = 0,
+    priv gl_h: u32 = 0,
+    priv gl_halfres: bool = false,
+    priv gpu_active: bool = false,
+    priv gpu_failed: bool = false,
+    priv upgrade_gen: u64 = 0,
+    priv upgrade_fd: i32 = -1,
+    priv upgrade_w: u32 = 0,
+    priv upgrade_h: u32 = 0,
+    priv upgrade_band: u32 = 0,
 }
 
 priv fn wallpaper_layers(mut s: Shell) needs { WlSys } {
@@ -393,18 +507,18 @@ priv fn wallpaper_layers(mut s: Shell) needs { WlSys } {
             if wall.output == output.name { exists = true }
         }
         if exists { continue }
-        let surface = WlSys.create_surface(s.compositor)
+        let surface = WlSys.create_surface(c_u64(s.compositor)).to_u64()
         if surface == 0 { continue }
         s.serial += 1
-        let layer = WlSys.get_layer_surface(s.layers, surface, output.proxy, WL_LAYER_BACKGROUND,
-            std.bytes.of_str("omarchy-wallpaper"), s.serial)
+        let layer = WlSys.get_layer_surface(c_u64(s.layers), c_u64(surface), c_u64(output.proxy), WL_LAYER_BACKGROUND,
+            std.bytes.of_str("omarchy-wallpaper"), c_u64(s.serial)).to_u64()
         if layer == 0 {
-            WlSys.destroy_surface(surface)
+            WlSys.destroy_surface(c_u64(surface))
             continue
         }
-        WlSys.layer_configure_props(layer, 0, 0, WL_ANCHOR_ALL, -1, 0, 0, 0, 0, WL_KB_NONE)
-        WlSys.surface_set_empty_input_rect(s.compositor, surface)
-        WlSys.surface_commit(surface)
+        WlSys.layer_configure_props(c_u64(layer), 0, 0, WL_ANCHOR_ALL, -1, 0, 0, 0, 0, WL_KB_NONE)
+        WlSys.surface_set_empty_input_rect(c_u64(s.compositor), c_u64(surface))
+        WlSys.surface_commit(c_u64(surface))
         s.wallpapers.push(move WallpaperLayer { output: output.name, tag: s.serial, surface, layer })
     }
 }
@@ -424,21 +538,37 @@ priv fn wallpaper_theme_dir() -> str needs { std.sys.Env, OsSys } {
 }
 
 priv fn wallpaper_drop_slots(mut wall: WallpaperLayer) needs { WlSys, ImgSys } {
-    for slot in wall.slots { WlSys.buffer_destroy(slot.buffer) }
+    for slot in wall.slots { WlSys.buffer_destroy(c_u64(slot.buffer)) }
     wall.slots.clear()
-    ImgSys.wipe_free(wall.target.wipe)
+    ImgSys.wipe_free(c_u64(wall.target.wipe))
     wall.target.wipe = 0
     wall.active_tag = 0
     wall.frame_due = false
 }
 
-priv fn wallpaper_remove(mut walls: Vec<WallpaperLayer>, i: u64) needs { WlSys, OsSys, ImgSys } {
+priv fn wallpaper_close_upgrade(mut wall: WallpaperLayer) needs { OsSys } {
+    if wall.upgrade_fd >= 0 {
+        OsSys.fd_close(wall.upgrade_fd)
+        wall.upgrade_fd = -1
+    }
+    wall.upgrade_w = 0
+    wall.upgrade_h = 0
+    wall.upgrade_band = 0
+}
+
+priv fn wallpaper_remove(mut walls: Vec<WallpaperLayer>, i: u64) needs { WlSys, OsSys, ImgSys, GlSys } {
     let .Some(wall) = walls.try_remove(i) else { return }
-    WlSys.layer_destroy(wall.layer)
-    WlSys.destroy_surface(wall.surface)
+    wallpaper_close_upgrade(mut wall)
+    if wall.gl_win != 0 {
+        GlSys.wall_destroy_textures(c_u64(wall.gl_win))
+        GlSys.destroy_window(c_u64(wall.gl_win))
+        wall.gl_win = 0
+    }
+    WlSys.layer_destroy(c_u64(wall.layer))
+    WlSys.destroy_surface(c_u64(wall.surface))
     wallpaper_drop_slots(mut wall)
-    WlSys.buffer_destroy(wall.primary)
-    WlSys.buffer_destroy(wall.rotated)
+    WlSys.buffer_destroy(c_u64(wall.primary))
+    WlSys.buffer_destroy(c_u64(wall.rotated))
     wallpaper_frame_close(wall.current)
     wallpaper_frame_close(wall.target)
     wallpaper_frame_close(wall.ready)
@@ -469,7 +599,7 @@ priv fn wallpaper_present(wall: WallpaperLayer, compositor: u64) -> bool needs {
     let fd = wallpaper_orientation(wall.current,w,h,wall.scale)
     if fd < 0 { return false }
     let buf = if fd == wall.current.fd { wall.primary } else { wall.rotated }
-    WlSys.shm_commit_damage(compositor,wall.surface,buf,w.to_i32(),h.to_i32(),wall.scale,0,0,w.to_i32(),h.to_i32(),0)
+    WlSys.shm_commit_damage(c_u64(compositor),c_u64(wall.surface),c_u64(buf),w.to_i32(),h.to_i32(),wall.scale,0,0,w.to_i32(),h.to_i32(),0)
     true
 }
 
@@ -483,10 +613,46 @@ priv struct LockWallpaper {
     priv rev: u64 = 0,
 }
 
+@derive(Copy)
+priv struct BarBlurStrip {
+    priv fd: i32 = -1,
+    priv rev: u64 = 0,
+    priv rgb: u32 = 0,
+    priv luma: f32 = 0.0,
+}
+
+priv fn wallpaper_bar_blur_for(walls: Vec<WallpaperLayer>, output: u32, bottom: bool) -> BarBlurStrip {
+    for wall in walls {
+        if output != 0 && wall.output != output { continue }
+        let f = if wall.target.fd >= 0 { wall.target } else { wall.current }
+        if f.bar_blur_fd >= 0 {
+            let side: u64 = if bottom { 1 } else { 0 }
+            let rgb = if bottom { f.bar_bot_rgb } else { f.bar_top_rgb }
+            let luma = if bottom { f.bar_bot_luma } else { f.bar_top_luma }
+            return BarBlurStrip { fd: f.bar_blur_fd, rev: (f.generation << 1) | side, rgb, luma }
+        }
+    }
+    BarBlurStrip {}
+}
+
+priv fn wallpaper_sync_bar_strip(mut s: Shell) {
+    let out = if s.outputs.is_empty() { 0u32 } else { s.outputs[0].name }
+    let strip = wallpaper_bar_blur_for(s.wallpapers, out, s.model.bar_bottom)
+    if strip.fd >= 0 {
+        let changed = !s.model.bar_strip_valid || s.model.bar_strip_rgb != strip.rgb
+            || s.model.bar_strip_luma != strip.luma
+        s.model.bar_strip_valid = true
+        s.model.bar_strip_rgb = strip.rgb
+        s.model.bar_strip_luma = strip.luma
+        if changed || s.model.theme.bar_background_mode != .Opaque { shell_dirty(mut s, .Bar) }
+    }
+}
+
 priv fn wallpaper_for_lock(walls: Vec<WallpaperLayer>, output: u32, w: u32, h: u32, scale: i32) -> LockWallpaper {
     for wall in walls {
         if wall.output != output { continue }
         let f = if wall.target.fd >= 0 { wall.target } else { wall.current }
+        if f.is_fast { continue }
         let fd = wallpaper_orientation(f,w,h,scale)
         if fd >= 0 {
             let side: u64 = if w == f.width { 0 } else { 1 }
@@ -500,49 +666,192 @@ priv fn wallpaper_finish(mut wall: WallpaperLayer, shm: u64, compositor: u64) ne
     wallpaper_drop_slots(mut wall)
     let f = wall.target
     wall.target = WallpaperFrame {}
-    WlSys.buffer_destroy(wall.primary)
-    WlSys.buffer_destroy(wall.rotated)
+    WlSys.buffer_destroy(c_u64(wall.primary))
+    WlSys.buffer_destroy(c_u64(wall.rotated))
     wallpaper_frame_close(wall.current)
     wall.current = f
-    wall.primary = WlSys.shm_create_buffer(shm,f.fd,f.width.to_i32(),f.height.to_i32(),wall.tag)
+    wall.primary = WlSys.shm_create_buffer(c_u64(shm),f.fd,f.width.to_i32(),f.height.to_i32(),c_u64(wall.tag)).to_u64()
     wall.rotated = if f.rotated_fd >= 0 {
-        WlSys.shm_create_buffer(shm,f.rotated_fd,f.height.to_i32(),f.width.to_i32(),wall.tag)
+        WlSys.shm_create_buffer(c_u64(shm),f.rotated_fd,f.height.to_i32(),f.width.to_i32(),c_u64(wall.tag)).to_u64()
     } else { 0 }
     let _ = wallpaper_present(wall,compositor)
 }
 
-priv fn wallpaper_begin(mut wall: WallpaperLayer, shm: u64, compositor: u64, tag: u64, now: u64, animate: bool)
-    needs { WlSys, OsSys, ImgSys } {
-    // A new transition supersedes an unfinished one. Its source was seeded
-    // from that previous destination, never from a compositor-owned slot.
+priv fn wallpaper_gl_target(wall: WallpaperLayer, half_res: bool) -> (u32, u32, i32, bool) {
+    let (pw, ph) = wallpaper_physical(wall)
+    let use_half = half_res && wall.scale > 1 && wall.width > 0 && wall.height > 0
+    if use_half { (wall.width, wall.height, 1, true) }
+    else { (pw, ph, wall.scale, false) }
+}
+
+priv fn wallpaper_set_gl_scale(mut wall: WallpaperLayer, half_res: bool) -> bool needs { WlSys, GlSys } {
+    if wall.gl_win == 0 { return false }
+    let (tw, th, sc, use_half) = wallpaper_gl_target(wall, half_res)
+    if tw == 0 || th == 0 { return false }
+    if wall.gl_w == tw && wall.gl_h == th && wall.gl_halfres == use_half { return true }
+    if GlSys.resize_window(c_u64(wall.gl_win), tw, th) == 0 { return false }
+    if wall.surface != 0 { WlSys.surface_set_buffer_scale(c_u64(wall.surface), sc) }
+    wall.gl_w = tw
+    wall.gl_h = th
+    wall.gl_halfres = use_half
+    true
+}
+
+priv fn wallpaper_ensure_gl(mut wall: WallpaperLayer, display: u64, compositor: u64, software: bool,
+    half_res: bool = false) -> bool needs { WlSys, GlSys } {
+    if display == 0 || wall.gpu_failed || wall.surface == 0 { return false }
+    let (tw, th, sc, use_half) = wallpaper_gl_target(wall, half_res)
+    if tw == 0 || th == 0 { return false }
+    if compositor != 0 {
+        WlSys.surface_set_opaque_rect(c_u64(compositor), c_u64(wall.surface), wall.width.to_i32(), wall.height.to_i32())
+    }
+    if wall.gl_win == 0 {
+        wall.gl_win = GlSys.create_window(c_u64(display), c_u64(wall.surface), tw, th, 0, if software { 1 } else { 0 }, 1).to_u64()
+        if wall.gl_win == 0 {
+            wall.gpu_failed = true
+            return false
+        }
+        WlSys.surface_set_buffer_scale(c_u64(wall.surface), sc)
+    } else if wall.gl_w != tw || wall.gl_h != th || wall.gl_halfres != use_half {
+        if GlSys.resize_window(c_u64(wall.gl_win), tw, th) == 0 {
+            GlSys.wall_destroy_textures(c_u64(wall.gl_win))
+            GlSys.destroy_window(c_u64(wall.gl_win))
+            wall.gl_win = 0
+            wall.gl_halfres = false
+            wall.gpu_failed = true
+            return false
+        }
+        WlSys.surface_set_buffer_scale(c_u64(wall.surface), sc)
+    }
+    wall.gl_w = tw
+    wall.gl_h = th
+    wall.gl_halfres = use_half
+    true
+}
+
+priv fn wallpaper_begin(mut wall: WallpaperLayer, shm: u64, compositor: u64, tag: u64, now: u64, animate: bool,
+    display: u64 = 0, software: bool = false) needs { WlSys, OsSys, ImgSys, GlSys } {
+    // GPU 3-layer reveal: old theme parts into frosted blur at 1x (1024x768, 60 FPS),
+    // while crisp pixels widen from the middle pushing blur & old theme outward,
+    // snapping atomically to Retina 2x (2048x1536) as full-res finishes pushing blur off-screen.
+    let do_anim = animate && wall.current.fd >= 0
+    if display != 0 && wallpaper_ensure_gl(mut wall, display, compositor, software, false) {
+        let f = wall.ready
+        wall.ready = WallpaperFrame {}
+        wallpaper_close_upgrade(mut wall)
+        wallpaper_drop_slots(mut wall)
+        if wall.primary != 0 { WlSys.buffer_destroy(c_u64(wall.primary)); wall.primary = 0 }
+        if wall.rotated != 0 { WlSys.buffer_destroy(c_u64(wall.rotated)); wall.rotated = 0 }
+        let sw = if f.src_w > 0 { f.src_w } else { f.width }
+        let sh = if f.src_h > 0 { f.src_h } else { f.height }
+        if GlSys.wall_begin_transition(c_u64(wall.gl_win), f.fd, sw, sh, if do_anim { 1 } else { 0 }) == 1 {
+            wallpaper_frame_close(wall.target)
+            wall.target = WallpaperFrame {}
+            wallpaper_frame_close(wall.current)
+            wall.current = f
+            if do_anim && WlSys.wallpaper_frame(c_u64(wall.surface), c_u64(tag)) != 0 {
+                wall.active_tag = tag
+                wall.started = now
+                wall.last_tick = now
+                wall.gpu_active = true
+                wall.frame_due = false
+                let _ = GlSys.wall_present(c_u64(wall.gl_win), 0.02, 0.18)
+                return
+            }
+            if wall.gl_halfres { let _ = wallpaper_set_gl_scale(mut wall, false) }
+            let _ = GlSys.wall_present(c_u64(wall.gl_win), 1.0, 0.18)
+            GlSys.wall_finish_transition(c_u64(wall.gl_win))
+            wall.gpu_active = false
+            wall.active_tag = 0
+            wall.frame_due = false
+            return
+        }
+        wall.ready = f
+    }
+    // Software wl_shm fallback (used in headless trace tests when display == 0).
     if wall.target.fd >= 0 { wallpaper_finish(mut wall,shm,compositor) }
     wall.target = wall.ready
     wall.ready = WallpaperFrame {}
     let f = wall.target
     if animate && f.wipe != 0 && wallpaper_physical(wall) == (f.width,f.height) {
         for i in 0u32..2u32 {
-            let fd = ImgSys.wipe_fd(f.wipe,i)
-            let buffer = WlSys.shm_create_buffer(shm,fd,f.width.to_i32(),f.height.to_i32(),tag)
+            let fd = ImgSys.wipe_fd(c_u64(f.wipe),i)
+            let buffer = WlSys.shm_create_buffer(c_u64(shm),fd,f.width.to_i32(),f.height.to_i32(),c_u64(tag)).to_u64()
             if buffer == 0 { break }
             wall.slots.push(WipeSlot { buffer })
         }
-        if wall.slots.len() == 2 && WlSys.wallpaper_frame(wall.surface,tag) != 0 {
+        if wall.slots.len() == 2 && WlSys.wallpaper_frame(c_u64(wall.surface),c_u64(tag)) != 0 {
             wall.active_tag = tag
             wall.started = now
             wall.next_slot = 1
             wall.slots[0].busy = true
             let w = f.width.to_i32()
             let h = f.height.to_i32()
-            WlSys.shm_commit_damage(compositor,wall.surface,wall.slots[0].buffer,w,h,f.scale,0,0,w,h,0)
+            WlSys.shm_commit_damage(c_u64(compositor),c_u64(wall.surface),c_u64(wall.slots[0].buffer),w,h,f.scale,0,0,w,h,0)
             return
         }
     }
     wallpaper_finish(mut wall,shm,compositor)
 }
 
+priv fn wallpaper_gpu_ease(t: f32) -> f32 {
+    if t <= 0.0 { return 0.0 }
+    if t >= 1.0 { return 1.0 }
+    let inv = 1.0 - t
+    1.0 - inv * inv * inv
+}
+
 priv fn wallpaper_tick(mut wall: WallpaperLayer, shm: u64, compositor: u64, now: u64)
-    needs { WlSys, OsSys, ImgSys } {
-    if !wall.frame_due || wall.active_tag == 0 { return }
+    needs { WlSys, OsSys, ImgSys, GlSys } {
+    if !wall.frame_due { return }
+    if wall.gl_win != 0 && (wall.gpu_active || wall.upgrade_fd >= 0) {
+        wall.last_tick = now
+        let elapsed = std.num.max(now, wall.started) - wall.started
+        let t: f32 = if !wall.gpu_active || elapsed >= WALLPAPER_GPU_REVEAL_MS { 1.0 }
+            else { elapsed.to_f32() / WALLPAPER_GPU_REVEAL_MS.to_f32() }
+        let outer_done = !wall.gpu_active || elapsed >= WALLPAPER_GPU_OUTER_MS
+        let more_anim = wall.gpu_active && t < 1.0
+        wall.gpu_active = more_anim
+        // Wave 13.8: stay at steady native resolution (zero mid-animation wl_egl_window_resize
+        // swapchain stalls) and keep SGX543MP4 100% upload-free until the 480 ms 3-layer reveal finishes.
+        if !more_anim && wall.upgrade_fd >= 0 {
+            let rc = GlSys.wall_upload_band(c_u64(wall.gl_win), wall.upgrade_fd, wall.upgrade_w, wall.upgrade_h, wall.upgrade_band, 4)
+            if rc == 1 {
+                wall.upgrade_band += 1
+            } else if rc == 2 {
+                if wall.current.fd >= 0 { OsSys.fd_close(wall.current.fd) }
+                wall.current.fd = wall.upgrade_fd
+                wall.current.width = wall.upgrade_w
+                wall.current.height = wall.upgrade_h
+                wall.current.src_w = wall.upgrade_w
+                wall.current.src_h = wall.upgrade_h
+                wall.current.is_fast = false
+                wall.upgrade_fd = -1
+                wall.upgrade_w = 0
+                wall.upgrade_h = 0
+                wall.upgrade_band = 0
+            } else {
+                wallpaper_close_upgrade(mut wall)
+                wall.current.is_fast = false
+            }
+        }
+        let more = more_anim || wall.upgrade_fd >= 0
+        wall.frame_due = false
+        if more && wall.active_tag != 0 {
+            let _ = WlSys.wallpaper_frame(c_u64(wall.surface), c_u64(wall.active_tag))
+        }
+        if outer_done && !wall.current.is_fast && wall.gl_halfres {
+            let _ = wallpaper_set_gl_scale(mut wall, false)
+        }
+        let _ = GlSys.wall_present(c_u64(wall.gl_win), t, 0.18)
+        if !more {
+            GlSys.wall_finish_transition(c_u64(wall.gl_win))
+            wall.gpu_active = false
+            wall.active_tag = 0
+        }
+        return
+    }
+    if wall.active_tag == 0 { return }
     let elapsed = std.num.max(now,wall.started) - wall.started
     if elapsed >= WALLPAPER_WIPE_MS {
         wallpaper_finish(mut wall,shm,compositor)
@@ -550,31 +859,29 @@ priv fn wallpaper_tick(mut wall: WallpaperLayer, shm: u64, compositor: u64, now:
     }
     let i = wall.next_slot
     if wall.slots[i.to_u64()].busy { i = 1-i }
-    // Hold the callback credit until a release arrives. Never poll or
-    // write into a buffer still being read by the compositor.
     if wall.slots[i.to_u64()].busy { return }
     let t = elapsed.to_f32()/WALLPAPER_WIPE_MS.to_f32()
     let f = wall.target
-    if ImgSys.wipe_advance(f.wipe,i,t,mut wall.damage.slice_mut(0,4)) != 0
-        || WlSys.wallpaper_frame(wall.surface,wall.active_tag) == 0 {
+    if ImgSys.wipe_advance(c_u64(f.wipe),i,t,mut wall.damage.slice_mut(0,4)) != 0
+        || WlSys.wallpaper_frame(c_u64(wall.surface),c_u64(wall.active_tag)) == 0 {
         wallpaper_finish(mut wall,shm,compositor)
         return
     }
     wall.frame_due = false
     wall.next_slot = 1-i
     wall.slots[i.to_u64()].busy = true
-    WlSys.shm_commit_damage(compositor,wall.surface,wall.slots[i.to_u64()].buffer,
+    WlSys.shm_commit_damage(c_u64(compositor),c_u64(wall.surface),c_u64(wall.slots[i.to_u64()].buffer),
         f.width.to_i32(),f.height.to_i32(),f.scale,wall.damage[0],wall.damage[1],wall.damage[2],wall.damage[3],1)
 }
 
-priv fn wallpaper_event(mut s: Shell, photos: WallpaperWorker, ev: WlEvent) needs { WlSys, OsSys, ImgSys } {
+priv fn wallpaper_event(mut s: Shell, photos: WallpaperWorker, ev: WlEvent) needs { WlSys, OsSys, ImgSys, GlSys } {
     if ev.kind == WL_EV_BUFFER_RELEASE || (ev.kind == WL_EV_CALLBACK_DONE && ev.i0 == WL_CB_WALLPAPER_FRAME) {
         for wall in mut s.wallpapers {
-            if wall.active_tag == 0 || ev.tag != wall.active_tag { continue }
+            if wall.active_tag == 0 || ev.tag.to_u64() != wall.active_tag { continue }
             if ev.kind == WL_EV_CALLBACK_DONE { wall.frame_due = true }
             else {
                 for slot in mut wall.slots {
-                    if slot.buffer == ev.handle { slot.busy = false }
+                    if slot.buffer == ev.handle.to_u64() { slot.busy = false }
                 }
             }
             return
@@ -586,7 +893,7 @@ priv fn wallpaper_event(mut s: Shell, photos: WallpaperWorker, ev: WlEvent) need
         let name = s.wallpapers[i].output
         if ev.kind == WL_EV_GLOBAL_REMOVE {
             if name != ev.u0 { continue }
-        } else if s.wallpapers[i].tag != ev.tag || s.wallpapers[i].layer != ev.handle {
+        } else if s.wallpapers[i].tag != ev.tag.to_u64() || s.wallpapers[i].layer != ev.handle.to_u64() {
             continue
         }
         if ev.kind == WL_EV_LAYER_CONFIGURE {
@@ -608,15 +915,70 @@ priv struct WallpaperChange {
     priv from_path: str = "",
     priv animate: bool = false,
     priv theme: Option<Theme> = .None,
+    priv pending_slug: str = "",
+    priv pending_bg: str = "",
     priv persist: str = "",
+}
+
+priv fn wallpaper_file_identity(path: str) -> (str, str, str) needs { std.sys.Fs, OsSys } {
+    let real = wallpaper_readable(path)
+    if real.is_empty() { return ("", "", "") }
+    let pair = Vec.filled<std.ffi.CI64>(2, std.ffi.CI64.from_i64(0))
+    if OsSys.stat_mtime_size(std.bytes.of_str(real), mut pair.slice_mut(0, 2)) != 0 {
+        return (move real, "", "")
+    }
+    let sig = "${pair[0].to_i64()}:${pair[1].to_i64()}"
+    let base = std.text.lower(std.path.file_name(real) ?? "")
+    let base_size = if base.is_empty() { "" } else { "$base:${pair[1].to_i64()}" }
+    (move real, move sig, move base_size)
+}
+
+priv fn wallpaper_has_active_layer(s: Shell) -> bool {
+    for wall in s.wallpapers {
+        if wall.current.fd >= 0 || wall.target.fd >= 0 || wall.ready.fd >= 0 || wall.request != 0 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn wallpaper_is_duplicate(s: Shell, path: str, prepare: bool) -> bool needs { std.sys.Fs, OsSys } {
+    if prepare || path.is_empty() || s.active_wall_real.is_empty() || !wallpaper_has_active_layer(s) {
+        return false
+    }
+    let (real, sig, base_size) = wallpaper_file_identity(path)
+    if real.is_empty() { return false }
+    if real == s.active_wall_real && sig == s.active_wall_sig { return true }
+    if !base_size.is_empty() && base_size == s.active_wall_base_size
+        && (real.contains("/current/theme/backgrounds/") || s.active_wall_real.contains("/themes/")) {
+        return true
+    }
+    false
+}
+
+priv fn wallpaper_record_active(mut s: Shell, path: str) needs { std.sys.Fs, OsSys } {
+    if path.is_empty() {
+        s.active_wall_real = ""
+        s.active_wall_sig = ""
+        s.active_wall_base_size = ""
+        return
+    }
+    let (real, sig, base_size) = wallpaper_file_identity(path)
+    s.active_wall_real = move real
+    s.active_wall_sig = move sig
+    s.active_wall_base_size = move base_size
 }
 
 priv fn wallpaper_invalidate(mut s: Shell) {
     s.change = move WallpaperChange { epoch: s.change.epoch + 1 }
+    s.active_wall_real = ""
+    s.active_wall_sig = ""
+    s.active_wall_base_size = ""
     for wall in mut s.wallpapers { wall.dirty = true }
 }
 
-priv fn wallpaper_queue(mut s: Shell, path: str, from_path: str, animate: bool, prepare: bool) {
+priv fn wallpaper_queue(mut s: Shell, path: str, from_path: str, animate: bool, prepare: bool) needs { std.sys.Fs, OsSys } {
+    if from_path.is_empty() && wallpaper_is_duplicate(s, path, prepare) { return }
     let reuse = !path.is_empty() && s.change.prepare == path
     if !reuse { wallpaper_invalidate(mut s) }
     if prepare {
@@ -624,18 +986,45 @@ priv fn wallpaper_queue(mut s: Shell, path: str, from_path: str, animate: bool, 
     } else {
         s.background = path.clone()
         s.change.prepare = ""
+        wallpaper_record_active(mut s, path)
     }
     s.change.from_path = from_path.clone()
     s.change.animate = animate
 }
 
 priv fn wallpaper_apply_pending(mut s: Shell) needs { std.sys.Env, std.sys.Fs, WlSys, GlSys, OsSys } {
+    let pending_slug = std.mem.take(mut s.change.pending_slug)
+    let pending_bg = std.mem.take(mut s.change.pending_bg)
     if std.mem.take(mut s.change.theme) is .Some(theme) {
+        let theme_diff = !theme_content_eq(s.model.theme, theme)
+            || (!pending_slug.is_empty() && pending_slug != s.model.settings.current_theme)
+        if theme_diff { settings_theme_reveal_begin(mut s, theme.palette.accent) }
         let before = shell_layout(s)
+        let before_font_family = s.model.theme.font_spec.family.clone()
         theme_replace(mut s.model.theme, move theme)
-        shell_invalidate_icons(mut s)
-        shell_reload_fonts(mut s)
-        shell_restyle(mut s,before,false)
+        if !pending_slug.is_empty() { s.model.settings.current_theme = move pending_slug }
+        if !pending_bg.is_empty() { s.model.settings.current_bg = move pending_bg }
+        if shell_has(s, .Settings) {
+            if s.model.settings.page == .Background {
+                settings_wallpapers(mut s.model.settings, s.background)
+                thumb_reconcile(mut s)
+                s.model.settings.backgrounds_dirty = false
+            } else {
+                s.model.settings.backgrounds_dirty = true
+            }
+            s.model.settings.revision += 1
+        } else {
+            s.model.settings.backgrounds_dirty = true
+        }
+        if s.change.animate && wallpaper_configured(s) {
+            s.pending_icon_invalidate = true
+        } else {
+            shell_invalidate_icons(mut s)
+        }
+        if before_font_family != s.model.theme.font_spec.family {
+            shell_reload_fonts(mut s)
+        }
+        shell_restyle(mut s, before, false)
     }
     if !s.change.persist.is_empty() {
         let path = std.mem.take(mut s.change.persist)
@@ -661,12 +1050,21 @@ priv fn wallpaper_launch_ready(mut s: Shell) needs { std.sys.Env, std.sys.Fs, Os
     }
     if !ready { return }
     wallpaper_apply_pending(mut s)
+    // While full-viewport opaque Settings runs its 420 ms 60 FPS radial reveal,
+    // keep the ready wallpaper queued (only syncing the glassy bar strip now) so
+    // SGX543MP4 devotes 100% fillrate to Settings; wallpaper_begin launches the
+    // moment the reveal finishes or Settings closes.
+    if s.model.settings.theme_reveal_active && shell_has(s, .Settings) {
+        wallpaper_sync_bar_strip(mut s)
+        return
+    }
     let now = OsSys.monotonic_ms()
     for wall in mut s.wallpapers {
         if wall.ready.fd < 0 { continue }
         s.serial += 1
-        wallpaper_begin(mut wall,s.shm,s.compositor,s.serial,now,s.change.animate)
+        wallpaper_begin(mut wall,s.shm,s.compositor,s.serial,now,s.change.animate,s.display,s.opts.software)
     }
+    wallpaper_sync_bar_strip(mut s)
     shell_dirty(mut s,.Lock)
     // A later output addition or scale change needs the destination only.
     s.change.from_path = ""
@@ -680,14 +1078,26 @@ priv fn wallpaper_job_size(w: u32, h: u32, scale: i32, single: bool) -> (u32,u32
 
 priv fn wallpaper_update(mut s: Shell, mut photos: WallpaperWorker)
     needs { std.sys.Env, std.sys.Fs, OsSys, WlSys, ImgSys, GlSys } {
+    let settings_revealing = s.model.settings.theme_reveal_active && shell_has(s, .Settings)
     for wall in mut s.wallpapers {
         if wall.width == 0 || wall.height == 0 { continue }
         if wall.resize {
             wall.resize = false
-            if wall.target.fd >= 0 { wallpaper_finish(mut wall,s.shm,s.compositor) }
+            if wall.gl_win != 0 {
+                wall.gpu_active = false
+                wall.active_tag = 0
+                let _ = wallpaper_ensure_gl(mut wall, s.display, s.compositor, s.opts.software, false)
+                let _ = GlSys.wall_present(c_u64(wall.gl_win), 1.0, 0.18)
+            } else if wall.target.fd >= 0 { wallpaper_finish(mut wall,s.shm,s.compositor) }
             else { let _ = wallpaper_present(wall,s.compositor) }
         }
-        if wall.frame_due { wallpaper_tick(mut wall,s.shm,s.compositor,OsSys.monotonic_ms()) }
+        let tick_now = OsSys.monotonic_ms()
+        if !settings_revealing {
+            if !wall.frame_due && wall.gl_win != 0 && (wall.gpu_active || wall.upgrade_fd >= 0) && tick_now >= wall.last_tick + 32 {
+                wall.frame_due = true
+            }
+            if wall.frame_due { wallpaper_tick(mut wall,s.shm,s.compositor,tick_now) }
+        }
         if !wall.dirty { continue }
         wall.dirty = false
         let (w,h) = wallpaper_physical(wall)
@@ -697,8 +1107,10 @@ priv fn wallpaper_update(mut s: Shell, mut photos: WallpaperWorker)
             else { wall.current.rotated_fd < 0 }
         let size = wallpaper_job_size(w,h,wall.scale,single)
         if wall.epoch == s.change.epoch && wall.job_size == .Some(size) { continue }
-        wall.job_single = s.background.is_empty() && wall.job_size.is_none() && wall.current.fd < 0 && !s.change.animate
+        let cold_boot = s.background.is_empty() && wall.job_size.is_none() && wall.current.fd < 0 && !s.change.animate
             && s.change.from_path.is_empty() && s.change.prepare.is_empty()
+        let interactive_switch = s.change.animate && s.change.prepare.is_empty()
+        wall.job_single = cold_boot || interactive_switch
         wall.epoch = s.change.epoch
         wall.job_size = .Some(wallpaper_job_size(w,h,wall.scale,wall.job_single))
         wallpaper_frame_close(wall.ready)
@@ -716,21 +1128,52 @@ priv fn wallpaper_update(mut s: Shell, mut photos: WallpaperWorker)
             bot_rgb = colors.1
         }
         let path = if s.change.prepare.is_empty() { s.background.clone() } else { s.change.prepare.clone() }
+        let use_gpu = s.display != 0 && !wall.gpu_failed
+        if use_gpu { wall.job_single = true; wall.job_size = .Some(wallpaper_job_size(w,h,wall.scale,true)) }
         wall.request = wallpaper_worker_request(mut photos, move WallpaperRequest {
             output: wall.output, width: wall.width, height: wall.height, scale: wall.scale,
+            bar_phys_h: theme_bar_height(s.model.theme) * wall.scale.to_u32(),
             single_orientation: wall.job_single,
-            path: move path, old_fd, from_path: s.change.from_path.clone(), top_rgb, bot_rgb,
+            gpu_surface: use_gpu,
+            path: move path, old_fd: if use_gpu { -1 } else { old_fd }, from_path: s.change.from_path.clone(), top_rgb, bot_rgb,
             theme_dir: if s.model.theme.dir.is_empty() { wallpaper_theme_dir() } else { s.model.theme.dir.clone() },
         })
+        wall.upgrade_gen = wall.request
+        if use_gpu && old_fd >= 0 { OsSys.fd_close(old_fd) }
     }
     while wallpaper_worker_poll(photos) is .Some(frame) {
         let found = false
         for wall in mut s.wallpapers {
-            if wall.output != frame.output || wall.request != frame.generation { continue }
-            wall.request = 0
-            wall.ready = frame
-            found = true
-            break
+            if wall.output != frame.output { continue }
+            if frame.is_upgrade && wall.upgrade_gen == frame.generation && wall.gl_win != 0 {
+                wallpaper_close_upgrade(mut wall)
+                if frame.fd >= 0 {
+                    wall.upgrade_fd = frame.fd
+                    wall.upgrade_w = frame.width
+                    wall.upgrade_h = frame.height
+                    wall.upgrade_band = 0
+                    if wall.active_tag == 0 {
+                        s.serial += 1
+                        wall.active_tag = s.serial
+                        wall.frame_due = true
+                        wallpaper_tick(mut wall, s.shm, s.compositor, OsSys.monotonic_ms())
+                    }
+                } else {
+                    wall.current.is_fast = false
+                    if !wall.gpu_active && wall.gl_halfres {
+                        let _ = wallpaper_set_gl_scale(mut wall, false)
+                        let _ = GlSys.wall_present(c_u64(wall.gl_win), 1.0, 0.18)
+                    }
+                }
+                found = true
+                break
+            }
+            if !frame.is_upgrade && wall.request == frame.generation {
+                wall.request = 0
+                wall.ready = frame
+                found = true
+                break
+            }
         }
         if !found { wallpaper_frame_close(frame) }
     }
@@ -745,7 +1188,7 @@ priv fn wallpaper_update(mut s: Shell, mut photos: WallpaperWorker)
             if !turned && (wall.ready.attempted || s.change.from_path.is_empty()) { continue }
             let cached = wall.ready
             wall.ready = WallpaperFrame {}
-            ImgSys.wipe_free(cached.wipe)
+            ImgSys.wipe_free(c_u64(cached.wipe))
             cached.wipe = 0
             if turned {
                 let fd = cached.fd
@@ -753,6 +1196,7 @@ priv fn wallpaper_update(mut s: Shell, mut photos: WallpaperWorker)
                 cached.rotated_fd = fd
                 cached.width = w
                 cached.height = h
+                if cached.bar_blur_fd >= 0 { OsSys.fd_close(cached.bar_blur_fd); cached.bar_blur_fd = -1 }
             }
             let source = if wall.target.fd >= 0 { wall.target } else { wall.current }
             let old = wallpaper_orientation(source,w,h,wall.scale)
@@ -764,4 +1208,9 @@ priv fn wallpaper_update(mut s: Shell, mut photos: WallpaperWorker)
         }
     }
     wallpaper_launch_ready(mut s)
+    if s.pending_icon_invalidate && s.change.theme.is_none() && !(s.wallpapers.any { w => w.gpu_active })
+        && !(s.model.settings.theme_reveal_active && shell_has(s, .Settings)) {
+        s.pending_icon_invalidate = false
+        shell_invalidate_icons(mut s)
+    }
 }

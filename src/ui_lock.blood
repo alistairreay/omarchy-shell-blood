@@ -150,7 +150,7 @@ priv fn lock_status(mut p: Painter, m: Model, l: LockLayout, y: f32) needs { GlS
     let x = right
     if m.hw.battery.is_some() {
         x -= ui_battery_width(m.hw,m.battery_percentage)*s
-        ui_battery(mut p,Ground { base:c,text:bar_gray(c) },m.hw,x,y,s,m.battery_percentage)
+        ui_battery(mut p,Ground { base:c,text:bar_gray(c) },m.hw,x,y,s,m.battery_percentage,m.low_power.enabled)
         x -= 13.0*s
     }
     x -= 10.0*s
@@ -188,7 +188,9 @@ priv fn lock_clock(mut p: Painter, m: Model, l: LockLayout, dy: f32) needs { GlS
     let y = r.y+dy
     painter_border_rgba(mut p,rect(x-a*0.26,y,a*0.52,a*0.77),a*0.26,c,0.0,c,1.0,1.6*s)
     painter_rect(mut p,rect(x-a*0.42,y+a*0.41,a*0.84,a*0.59),2.0*s,c)
-    painter_draw_text(mut p,rect(r.x,y+a+6.0*s,r.w,l.clock_size*s),m.clock,l.clock_size*s,c,!l.two_col,true)
+    let clock = settings_clock(m.clock, m.settings.clock24)
+    let csize = if m.settings.clock24 { l.clock_size * s } else { l.clock_size * s * 0.78 }
+    painter_draw_text(mut p,rect(r.x,y+a+6.0*s,r.w,l.clock_size*s),clock,csize,c,!l.two_col,true)
     let date = rect(r.x,y+r.h-l.date_size*s*1.5,r.w,l.date_size*s*1.5)
     painter_draw_text(mut p,date,m.lock_date,l.date_size*s,c,!l.two_col)
 }
@@ -205,13 +207,13 @@ priv fn lock_keypad(mut p: Painter, m: Model, l: LockLayout, mut hits: Vec<Hit>,
     let s = l.scale
     let c = m.theme.lock.text
     let edge = if m.pin.error { m.theme.palette.red } else { m.theme.lock.placeholder }
-    let radius = std.f32.min(m.theme.spacing.corner_radius,6.0)*s
     for i in 0u64..6u64 {
         let slot = rect(r.x+r.w*0.5+(26.0*i.to_f32()-71.0)*s,r.y+6.0*s,12.0*s,12.0*s)
+        // Hollow square PIN indicators (□ □ □ □ □ □) matching Omarchy A 13_lock_screen.png.
         if m.pin.busy || i < m.pin.digits.len() {
-            painter_rect(mut p,slot,radius,c)
+            painter_rect_rgba(mut p,slot,0.0,c,1.0,true)
         } else {
-            painter_border_rgba(mut p,slot,radius,m.theme.palette.background,0.35,edge,1.0,1.5*s)
+            painter_border_rgba(mut p,slot,0.0,m.theme.palette.background,0.20,edge,1.0,1.5*s,true)
         }
     }
     if m.pin.busy || m.pin.error {
@@ -230,7 +232,7 @@ priv fn lock_keypad(mut p: Painter, m: Model, l: LockLayout, mut hits: Vec<Hit>,
         if !m.pin.busy {
             ui_hit(mut hits,cell,action)
             if pressed == .Some(action) {
-                painter_rect_rgba(mut p,cell,m.theme.spacing.corner_radius*s,c,0.12)
+                painter_rect_rgba(mut p,cell,ui_rounded(m.theme,cell),c,0.12,true)
             }
         }
         if action is .LockPinDigit(digit) {

@@ -33,16 +33,16 @@ pub fn notif_pull(from: f32, dy: f32, span: f32) -> f32 {
     if r > 1.0 { 1.0 + (1.0-1.0/(1.0+(r-1.0)*2.0))*0.08 } else { std.f32.max(0.0,r) }
 }
 
-priv fn center_snap(mut c: NotifCenter, keep: bool, velocity: f32, now: u64) {
+priv fn center_snap(mut c: NotifCenter, keep: bool, velocity: f32, now: u64, reduce_motion: bool = false) {
     c.last = now
-    c.close_by = if keep { 0 } else { now+1100 }
+    c.close_by = if keep { 0 } else if reduce_motion { now } else { now+1100 }
     c.pulling = false
-    c.reveal = spring_start(if keep { SPRING_OPEN } else { SPRING_CLOSE },c.reveal.pos,if keep { 1.0 } else { 0.0 },velocity)
+    c.reveal = spring_start_motion(if keep { SPRING_OPEN } else { SPRING_CLOSE },c.reveal.pos,if keep { 1.0 } else { 0.0 },velocity,reduce_motion)
 }
 
-priv fn center_lift(mut c: NotifCenter, vy: f32, span: f32, now: u64) {
+priv fn center_lift(mut c: NotifCenter, vy: f32, span: f32, now: u64, reduce_motion: bool = false) {
     let keep = vy > 400.0 || (vy > -400.0 && c.reveal.pos > 0.4)
-    center_snap(mut c,keep,vy/std.f32.max(1.0,span),now)
+    center_snap(mut c,keep,vy/std.f32.max(1.0,span),now,reduce_motion)
 }
 
 priv fn peek_count(count: u64) -> u64 { std.num.min(2u64,std.num.max(count,1u64)-1) }
@@ -88,7 +88,8 @@ priv fn draw_group(mut p: Painter, m: Model, g: NotifGroup, r: Rect, pressed: Op
             let depth = peek_count(g.count)
             while depth > 0 {
                 let d = depth.to_f32()*(1.0-a)
-                painter_rect_rgba(mut p,rect(x+8.0*d,y+6.0*d,r.w-16.0*d,h),ui_rounded(m.theme,r,16.0),base,if depth == 2 { 0.55 } else { 0.8 })
+                let peek = rect(x+8.0*d,y+6.0*d,r.w-16.0*d,h)
+                painter_rect_rgba(mut p,peek,ui_rounded(m.theme,peek),base,if depth == 2 { 0.55 } else { 0.8 })
                 depth -= 1
             }
         }
@@ -117,7 +118,8 @@ priv fn draw_group(mut p: Painter, m: Model, g: NotifGroup, r: Rect, pressed: Op
 
 pub fn notif_scrim_swatch(t: Theme) -> Swatch {
     let s = lock_scrim_swatch(t)
-    if theme_is_light(t) { s } else { swatch(s.rgb, std.f32.max(0.76, s.alpha)) }
+    if theme_is_light(t) { swatch(s.rgb, std.f32.max(0.94, s.alpha)) }
+    else { swatch(s.rgb, std.f32.max(0.95, s.alpha)) }
 }
 
 priv fn notif_dim(reveal: f32) -> f32 {
@@ -138,20 +140,50 @@ pub fn ui_notif_draw(mut p: Painter, m: Model, pressed: Option<UiAction>, mut hi
     layout.today.x -= (full-p.w)*0.5
     layout.list.x -= (full-p.w)*0.5
     let list = layout.list
-    if m.osk.visible && m.notes.reply_id != 0 { list.h = std.f32.max(1.0,list.h-OSK_HEIGHT) }
+    if m.osk.visible && m.notes.reply_id != 0 { list.h = std.f32.max(1.0,list.h-osk_height(m)) }
     let today = layout.today
     let ink = t.lock.text
+    let muted = mix_rgb(scrim.rgb, ink, 0.65)
+    let clock = settings_clock(m.clock, m.settings.clock24)
+    let w: view Weather = m.today.weather
     if layout.two {
-        painter_center(mut p,rect(today.x,today.y,300.0,88.0),m.clock,72.0,ink)
-        painter_center(mut p,rect(today.x,today.y+90.0,300.0,32.0),m.date,18.0,ink)
+        painter_center(mut p,rect(today.x,today.y,300.0,82.0),clock,if m.settings.clock24 { 66.0 } else { 50.0 },ink)
+        painter_center(mut p,rect(today.x,today.y+82.0,300.0,28.0),m.lock_date,16.0,muted)
+        // Compact bordered Weather card below date in 2-column landscape Notification Center
+        let pill = rect(today.x + 28.0, today.y + 124.0, 244.0, 62.0)
+        painter_border_rgba(mut p, pill, ui_rounded(t, pill), t.notifications.background.rgb, 0.85, ink, 0.20, 1.0)
+        if !w.temp.is_empty() {
+            weather_symbol(mut p, w.icon, pill.x + 28.0, pill.y + 31.0, 26.0, ink, t.palette.accent)
+            painter_draw_text(mut p, rect(pill.x + 54.0, pill.y + 8.0, pill.w - 64.0, 24.0), w.temp, 18.0, ink, false, true)
+            let hi_lo = if !w.forecast.is_empty() { "H ${w.forecast[0].high} · L ${w.forecast[0].low} · ${w.place}" } else { w.place.clone() }
+            ui_clipped(mut p, rect(pill.x + 54.0, pill.y + 34.0, pill.w - 64.0, 18.0), hi_lo, 11.0, muted)
+        } else {
+            ui_centered(mut p, pill, if m.today.fetching { "Updating weather…" } else { "Weather unavailable" }, 12.0, muted)
+        }
     } else {
-        painter_draw_text(mut p,rect(today.x,today.y,128.0,52.0),m.clock,40.0,ink,false,true)
-        ui_caption(mut p,rect(today.x+130.0,today.y,today.w-130.0,52.0),m.date,16.0,ink)
+        let cw: f32 = if m.settings.clock24 { 154.0 } else { 190.0 }
+        painter_draw_text(mut p,rect(today.x,today.y,cw,42.0),clock,if m.settings.clock24 { 40.0 } else { 32.0 },ink,false,true)
+        ui_caption(mut p,rect(today.x,today.y+42.0,std.f32.max(120.0,today.w-220.0),22.0),m.lock_date,13.5,muted)
+        // Top-right compact bordered Weather pill (matching 05_notification_center.png)
+        if today.w >= 340.0 {
+            let pw = std.f32.min(208.0, today.w - cw - 10.0)
+            let pill = rect(today.x + today.w - pw, today.y + 2.0, pw, 56.0)
+            painter_border_rgba(mut p, pill, ui_rounded(t, pill), t.notifications.background.rgb, 0.88, ink, 0.22, 1.0)
+            if !w.temp.is_empty() {
+                weather_symbol(mut p, w.icon, pill.x + 26.0, pill.y + 28.0, 24.0, ink, t.palette.accent)
+                painter_draw_text(mut p, rect(pill.x + 50.0, pill.y + 6.0, pw - 58.0, 24.0), w.temp, 16.0, ink, false, true)
+                let hi_lo = if !w.forecast.is_empty() { "H ${w.forecast[0].high} · L ${w.forecast[0].low} · ${w.place}" } else { w.place.clone() }
+                ui_clipped(mut p, rect(pill.x + 50.0, pill.y + 31.0, pw - 58.0, 18.0), hi_lo, 10.5, muted)
+            } else {
+                ui_centered(mut p, pill, "Weather", 12.0, muted)
+            }
+        }
     }
     let y = list.y-52.0
     ui_caption(mut p,rect(list.x,y,list.w-154.0,44.0),"Notifications",22.0,ink)
     card_button(mut p,t,mut hits,pressed,rect(list.x+list.w-150.0,y,62.0,44.0),.Dnd,"DND",m.dnd)
     card_button(mut p,t,mut hits,pressed,rect(list.x+list.w-82.0,y,82.0,44.0),.Clear,"Clear all",false)
+    ui_hit(mut hits,list,.Noop)
     painter_push_clip(mut p,list)
     let top = list.y-std.f32.min(c.scroll,notif_max_scroll(m.notes,list.h))
     if m.notes.groups.is_empty() { painter_center(mut p,rect(list.x,top+24.0,list.w,44.0),"No notifications",17.0,ink) }
@@ -168,6 +200,6 @@ pub fn ui_notif_draw(mut p: Painter, m: Model, pressed: Option<UiAction>, mut hi
         let y0 = std.f32.max(r.y,list.y)
         hits[i].bounds = rect(r.x,y0,r.w,std.f32.max(0.0,std.f32.min(r.y+r.h,list.y+list.h)-y0))
     }
-    hits.retain { hit => hit.bounds.h >= 44.0 && hit.bounds.w >= 44.0 }
-    painter_rect(mut p,rect((p.w-134.0)*0.5,p.h*reveal-16.0,134.0,5.0),ui_rounded(t,screen,2.5),ink)
+    hits.retain { hit => hit.bounds.h >= 12.0 && hit.bounds.w >= 12.0 }
+    painter_rect(mut p,rect((p.w-134.0)*0.5,p.h*reveal-16.0,134.0,5.0),2.5,ink)
 }

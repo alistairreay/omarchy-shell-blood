@@ -1,0 +1,423 @@
+namespace omarchy_shell
+
+@derive(Copy, Eq)
+pub enum SettingsPage { Theme, Background, Appearance, Display, Power, Wifi, Bluetooth, Sound, Lock, DateTime, Shortcuts, About }
+
+priv fn settings_pages() -> Vec<SettingsPage> {
+    [.Theme,.Background,.Appearance,.Display,.Power,.Wifi,.Bluetooth,.Sound,.Lock,.DateTime,.Shortcuts,.About]
+}
+
+priv fn settings_page(path: str, current: SettingsPage) -> SettingsPage {
+    let name = std.text.lower(path.trim())
+    if name.is_empty() { return current }
+    let parts = name.split("/")
+    match parts[0] {
+        "theme" | "themes" => .Theme,
+        "background" | "backgrounds" | "wallpaper" | "wallpapers" => .Background,
+        "appearance" | "icons" | "bar" | "home" => .Appearance,
+        "display" | "monitor" | "monitors" => .Display,
+        "power" | "battery" => .Power,
+        "network" | "wifi" => .Wifi,
+        "bluetooth" | "bt" => .Bluetooth,
+        "sound" | "audio" => .Sound,
+        "lock" | "security" => .Lock,
+        "datetime" | "time" | "date" | "timezone" => .DateTime,
+        "shortcuts" | "keyboard" | "gestures" => .Shortcuts,
+        "about" | "system" => .About,
+        _ => .Appearance,
+    }
+}
+
+priv fn settings_title(page: SettingsPage) -> str {
+    match page {
+        .Theme => "Theme", .Background => "Wallpaper", .Appearance => "Appearance",
+        .Display => "Display", .Power => "Power", .Wifi => "Wi-Fi", .Bluetooth => "Bluetooth",
+        .Sound => "Sound", .Lock => "Lock & Security", .DateTime => "Date & Time",
+        .Shortcuts => "Shortcuts", .About => "About",
+    }
+}
+
+pub struct ThemePreview {
+    pub slug: str, pub label: str, pub dir: str, pub bg_path: str = "",
+    pub bg: u32, pub fg: u32, pub accent: u32, pub bar_bg: u32, pub bar_text: u32,
+    pub card_bg: u32, pub border_rgb: u32, pub border_alpha: f32, pub border_w: f32,
+    pub corner_radius: f32, pub swatches: Vec<u32>, pub is_light: bool,
+}
+
+priv fn settings_theme_bg(dir: str) -> str needs { std.sys.Fs, OsSys } {
+    let entries = std.sys.Fs.list("$dir/backgrounds") ?? []
+    let found: Vec<str> = []
+    for entry in entries {
+        if !wallpaper_image(entry.name) { continue }
+        let path = wallpaper_readable("$dir/backgrounds/${entry.name}")
+        if !path.is_empty() { found.push(move path) }
+    }
+    if !found.is_empty() {
+        found.sort()
+        return found[0].clone()
+    }
+    wallpaper_readable("$dir/preview.png")
+}
+
+priv fn settings_preview(slug: str, t: Theme, bg_path: str = "") -> ThemePreview {
+    let c = t.palette
+    let edge = t.controls.normal_border
+    ThemePreview { slug:slug.clone(), label:settings_theme_label(slug), dir:t.dir.clone(), bg_path:bg_path.clone(),
+        bg:c.background,fg:c.foreground,accent:c.accent,bar_bg:swatch_over(t.bar.background,c.background),
+        bar_text:t.bar.text,card_bg:theme_card_rgb(t),border_rgb:edge.rgb,border_alpha:edge.alpha,
+        border_w:t.controls.border_width,corner_radius:t.spacing.corner_radius,
+        swatches:[c.accent,c.red,c.green,c.yellow,c.blue,c.magenta,c.cyan],is_light:c.mode == .Light }
+}
+
+pub const SETTINGS_THEME_REVEAL_MS: u64 = 420
+
+pub struct SettingsState {
+    pub page: SettingsPage = .Theme,
+    pub narrow_list: bool = true,
+    pub scroll_y: f32 = 0.0, pub max_scroll: f32 = 0.0,
+    pub nav_scroll_y: f32 = 0.0, pub nav_max_scroll: f32 = 0.0,
+    pub scroll_vel: f32 = 0.0, pub nav_scroll_vel: f32 = 0.0, pub scroll_last_ms: u64 = 0,
+    pub themes: Vec<ThemePreview> = [], pub current_theme: str = "",
+    priv themes_root_sig: str = "",
+    pub backgrounds: Vec<str> = [], pub current_bg: str = "",
+    pub backgrounds_dirty: bool = false,
+    pub icons: Vec<str> = [], pub icon_previews: Vec<str> = [], pub current_icons: str = "papercraft",
+    priv thumb_gen: u64 = 1, priv thumb_start: u64 = 0, priv uploaded: Vec<u64> = [],
+    priv thumb_slot_paths: Vec<str> = [], priv thumb_path_map: Map<str, u32> = Map.new<str, u32>(),
+    priv thumb_failed: std.Set<str> = std.Set.new<str>(),
+    priv clock24: bool = true, priv ntp: bool = true, priv time_request: u64 = 0,
+    priv current_timezone: str = "UTC", priv full_date: str = "",
+    priv tz_list: Vec<str> = [],
+    priv blank: u32 = 0, priv lock: u32 = 300,
+    priv keys: Vec<(str,str)> = [], priv facts: Vec<(str,str)> = [],
+    priv memory: MonitorSample = MonitorSample {}, priv total: u64 = 0, priv avail: u64 = 0,
+    priv revision: u64 = 0,
+    priv reveal: EaseTrack = EaseTrack { value:1.0 },
+    pub theme_reveal_active: bool = false,
+    pub theme_reveal_start_ms: u64 = 0,
+    pub theme_reveal_progress: f32 = 0.0,
+    pub theme_reveal_cx: f32 = 0.0,
+    pub theme_reveal_cy: f32 = 0.0,
+    pub theme_reveal_accent: u32 = 0,
+    pub theme_reveal_has_tap: bool = false,
+}
+
+priv const SETTINGS_TZ_COUNT: u64 = 15
+
+priv fn settings_tz_list() -> Vec<str> {
+    ["UTC","America/New_York","America/Chicago","America/Denver","America/Los_Angeles","America/Toronto",
+        "Europe/London","Europe/Paris","Europe/Berlin","Asia/Dubai","Asia/Kolkata","Asia/Shanghai","Asia/Tokyo",
+        "Australia/Sydney","Pacific/Auckland"]
+}
+
+priv fn settings_timezone() -> str needs { std.sys.Env,std.sys.Fs,OsSys } {
+    let explicit = shell_env("TZ")
+    if !explicit.is_empty() { return move explicit }
+    let zone = (std.sys.Fs.read_text("/etc/timezone") ?? "").trim()
+    if !zone.is_empty() { return move zone }
+    let path = wallpaper_readable("/etc/localtime")
+    if (try std.text.split_once(path,"zoneinfo/")) is .Ok(parts) { return parts.after.clone() }
+    "UTC"
+}
+
+priv fn settings_clock(raw: str,use24: bool) -> str {
+    if use24 { return raw.clone() }
+    let parts = raw.split(":")
+    if parts.len() != 2 { return raw.clone() }
+    let h = std.num.parse_u32(parts[0]) ?? return raw.clone()
+    let suffix = if h < 12 { "AM" } else { "PM" }
+    "${(h+11)%12+1}:${parts[1]} $suffix"
+}
+
+priv fn settings_date() -> str needs { OsSys } {
+    let tm = OsLocalTime { hour:0,min:0,wday:0,mon:0,mday:0,sec:0,year:0 }
+    if OsSys.localtime(mut tm) < 0 || tm.mon < 0 || tm.mon >= 12 || tm.wday < 0 || tm.wday >= 7 { return "" }
+    let days = ["Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"]
+    "${days[tm.wday.to_u64()]}, ${tm.mday} ${month_label(tm.mon+1)} ${tm.year}"
+}
+
+priv fn settings_widgets() -> Vec<(str,str)> {
+    [("Agents","omarchy.agents"),("Weather","omarchy.weather"),("Calendar","omarchy.clock"),
+     ("Power","omarchy.power"),("Monitor","omarchy.monitor")]
+}
+
+priv fn settings_gestures() -> Vec<(str,str)> {
+    [("Bottom-edge swipe up","Home / Overview"),("Top-right swipe down","Control Center"),
+     ("Top-left swipe down","Notification Center"),("Desktop swipe right","Today View"),
+     ("Side-edge swipe","Back / Forward"),("Double-tap wallpaper","Next Wallpaper"),("Hold icon / wallpaper","Move, Menu & Theme")]
+}
+
+priv fn settings_keys(xml: str) -> Vec<(str,str)> {
+    let keys: Vec<(str,str)> = []
+    let stock: Vec<(str,str)> = [("Super+Space","Launcher"),("Super+Return","Terminal"),
+        ("Super+Ctrl+1","Control Center"),("Super+Shift+L","Lock"),("Super+W","Close Window"),
+        ("Super+F","Fullscreen"),("Super+Tab","Overview")]
+    for binding in font_elements(font_xml_clean(xml),"keybind") {
+        let raw = font_attribute(binding.0,"key")
+        let start = binding.1.find("<action ") ?? continue
+        let end = binding.1.find_from(">",start) ?? continue
+        let attrs = binding.1[start..end]
+        let name = font_attribute(attrs,"name")
+        if name == "Execute" {
+            name = font_attribute(attrs,"command")
+            if name.is_empty() { name = font_xml_text(binding.1,"command") }
+        }
+        if raw.is_empty() || name.is_empty() { continue }
+        let tokens = raw.split("-")
+        let parts: Vec<str> = []
+        for i in 0..tokens.len() {
+            let token = tokens[i]
+            let label = if i+1 == tokens.len() { if token.len() == 1 { std.text.upper(token) } else { settings_theme_label(token) } }
+                else { match token { "W" => "Super", "C" => "Ctrl", "S" => "Shift", "A" => "Alt", _ => token.clone() } }
+            parts.push(move label)
+        }
+        keys.push(move (std.text.join(parts,"+"),move name))
+    }
+    for row in stock { if !(keys.any { k => k.0 == row.0 }) { keys.push(row.clone()) } }
+    move keys
+}
+
+priv fn settings_wall_label(path: str) -> str {
+    let name = std.path.file_name(path) ?? ""
+    let end = name.len()
+    while end > 0 && name.byte(end-1) != '.' { end -= 1 }
+    if end == 0 { return move name }
+    let i = 0u64
+    while i < end && name.byte(i) >= '0' && name.byte(i) <= '9' { i += 1 }
+    let start = if i > 0 && i < end && name.byte(i) == '-' { i+1 } else { 0u64 }
+    let stem: view str = name[start..end-1]
+    stem.to_owned().replace("-"," ").replace("_"," ")
+}
+
+priv fn settings_wallpapers(mut a: SettingsState,fallback: str) needs { std.sys.Env,std.sys.Fs,OsSys } {
+    a.backgrounds.clear()
+    a.current_bg = ""
+    let dirs: Vec<str> = []
+    let home = shell_env("HOME")
+    let state_theme = ""
+    let state_dirs: Vec<str> = []
+    // Scan canonical theme dir FIRST so system paths win over copied state-dir files
+    // and hit /usr/share/omarchy/thumb-cache/<key>.jpg cleanly.
+    for theme in a.themes { if theme.slug == a.current_theme { dirs.push("${theme.dir}/backgrounds") } }
+    for root in [shell_env("XDG_STATE_HOME"),"$home/.local/state"] {
+        if root.is_empty() { continue }
+        if state_theme.is_empty() {
+            state_theme = (std.sys.Fs.read_text("$root/omarchy/current/theme.name") ?? "").trim()
+        }
+        state_dirs.push("$root/omarchy/current/theme/backgrounds")
+        if a.current_bg.is_empty() { a.current_bg = wallpaper_readable("$root/omarchy/current/background") }
+    }
+    if a.current_theme.is_empty() || state_theme.is_empty() || state_theme == a.current_theme {
+        for d in state_dirs { dirs.push(d.clone()) }
+    }
+    if a.current_bg.is_empty() { a.current_bg = wallpaper_readable(fallback) }
+    for root in theme_config_dirs(true) {
+        if !a.current_theme.is_empty() && !a.current_theme.contains("/") && !a.current_theme.starts_with(".") {
+            dirs.push("$root/omarchy/backgrounds/${a.current_theme}")
+        }
+        dirs.push("$root/omarchy/backgrounds")
+    }
+    let seen = std.Set.new<str>()
+    let seen_inodes = std.Set.new<u64>()
+    let seen_names = std.Set.new<str>()
+    for dir in dirs {
+        let entries = std.sys.Fs.list(dir) ?? continue
+        for entry in entries {
+            if !wallpaper_image(entry.name) { continue }
+            let path = wallpaper_readable("$dir/${entry.name}")
+            if path.is_empty() || seen.contains(path) { continue }
+            let inode = OsSys.path_inode(std.bytes.of_str(path))
+            if inode != 0 && seen_inodes.contains(inode) { continue }
+            let lower_base = std.text.lower(std.path.file_name(path) ?? entry.name)
+            if !lower_base.is_empty() && seen_names.contains(lower_base) { continue }
+            let _ = seen.insert(path.clone())
+            if inode != 0 { let _ = seen_inodes.insert(inode) }
+            if !lower_base.is_empty() { let _ = seen_names.insert(move lower_base) }
+            a.backgrounds.push(move path)
+        }
+    }
+    a.backgrounds.sort()
+    // Normalize current_bg if it pointed to a state-dir copy whose canonical entry won dedup.
+    if !a.current_bg.is_empty() && !a.backgrounds.contains(a.current_bg) {
+        let want = std.text.lower(std.path.file_name(a.current_bg) ?? "")
+        if !want.is_empty() {
+            for bg in a.backgrounds {
+                if std.text.lower(std.path.file_name(bg) ?? "") == want {
+                    a.current_bg = bg.clone()
+                    break
+                }
+            }
+        }
+    }
+}
+
+priv fn settings_resources(mut a: SettingsState) needs { std.sys.Fs,OsSys } {
+    a.facts = settings_facts()
+    a.memory = monitor_memory(std.sys.Fs.read_text("/proc/meminfo") ?? "")
+    let total = c_u64(0)
+    let avail = c_u64(0)
+    let _ = OsSys.statvfs(std.bytes.of_str("/"),mut total,mut avail)
+    a.total = total.to_u64()
+    a.avail = std.num.min(avail.to_u64(), a.total)
+    a.revision += 1
+}
+
+priv fn settings_root_sig() -> str needs { std.sys.Env } {
+    "${shell_env("HOME")}|${shell_env("XDG_CONFIG_HOME")}|${shell_env("OMARCHY_PATH")}"
+}
+
+priv fn settings_refresh_state(mut a: SettingsState, fallback: str) needs { std.sys.Env,std.sys.Fs,OsSys } {
+    let home = shell_env("HOME")
+    let prev_theme = a.current_theme.clone()
+    a.current_theme = ""
+    a.current_icons = ""
+    for root in [shell_env("XDG_STATE_HOME"),"$home/.local/state"] {
+        if root.is_empty() { continue }
+        if a.current_theme.is_empty() { a.current_theme = (std.sys.Fs.read_text("$root/omarchy/current/theme.name") ?? "").trim() }
+        if a.current_icons.is_empty() { a.current_icons = (std.sys.Fs.read_text("$root/omarchy/current/icons.name") ?? "").trim() }
+    }
+    if a.current_icons.is_empty() { a.current_icons = "papercraft" }
+    if a.tz_list.is_empty() { a.tz_list = settings_tz_list() }
+    a.current_timezone = settings_timezone()
+    a.full_date = settings_date()
+    if a.backgrounds.is_empty() || a.backgrounds_dirty || a.current_theme != prev_theme {
+        settings_wallpapers(mut a, fallback)
+        a.backgrounds_dirty = false
+    } else if !fallback.is_empty() {
+        let cur = wallpaper_readable(fallback)
+        if !cur.is_empty() { a.current_bg = move cur }
+    }
+    a.revision += 1
+}
+
+// Fast warm open path: reuse cached 23-theme + icon + keybind metadata when roots are unchanged
+// (< 2 ms IPC open instead of rescanning 23 theme dirs from disk on every Settings open).
+priv fn settings_refresh_warm(mut a: SettingsState, fallback: str) needs { std.sys.Env,std.sys.Fs,OsSys } {
+    let sig = settings_root_sig()
+    if a.themes.is_empty() || a.themes_root_sig != sig {
+        settings_refresh(mut a, fallback)
+        return
+    }
+    settings_refresh_state(mut a, fallback)
+}
+
+priv fn settings_refresh(mut a: SettingsState,fallback: str) needs { std.sys.Env,std.sys.Fs,OsSys } {
+    a.themes_root_sig = settings_root_sig()
+    a.themes.clear()
+    a.icons = ["original"]
+    let roots: Vec<str> = []
+    for root in theme_config_dirs(true) { roots.push("$root/omarchy") }
+    let path = shell_env("OMARCHY_PATH")
+    if !path.is_empty() { roots.push(path.clone()) }
+    roots.push("/usr/share/omarchy")
+    for root in roots {
+        let entries = std.sys.Fs.list("$root/themes") ?? []
+        for entry in entries {
+            let slug = entry.name
+            if slug.starts_with(".") || slug.starts_with("-") || (a.themes.any { v => v.slug == slug }) { continue }
+            let dir = "$root/themes/$slug"
+            let colors = std.sys.Fs.read_text("$dir/colors.toml") ?? continue
+            let bg_path = settings_theme_bg(dir)
+            a.themes.push(settings_preview(slug, theme_read_dir(dir, colors, ""), bg_path))
+        }
+        let packs = std.sys.Fs.list("$root/icons") ?? []
+        for pack in packs {
+            let id = pack.name
+            if !id.starts_with(".") && !id.starts_with("-") && !a.icons.contains(id)
+                && OsSys.is_dir(std.bytes.of_str("$root/icons/$id")) == 1 { a.icons.push(id.clone()) }
+        }
+    }
+    a.themes.sort_by { x,y => std.text.cmp(x.slug,y.slug) }
+    a.icons.sort()
+    a.icon_previews.clear()
+    for id in a.icons {
+        let preview = ""
+        for root in roots {
+            let cand = wallpaper_readable("$root/icons/$id/preview.png")
+            if !cand.is_empty() { preview = move cand; break }
+        }
+        a.icon_previews.push(move preview)
+    }
+    let home = shell_env("HOME")
+    a.current_theme = ""
+    a.current_icons = ""
+    for root in [shell_env("XDG_STATE_HOME"),"$home/.local/state"] {
+        if root.is_empty() { continue }
+        if a.current_theme.is_empty() { a.current_theme = (std.sys.Fs.read_text("$root/omarchy/current/theme.name") ?? "").trim() }
+        if a.current_icons.is_empty() { a.current_icons = (std.sys.Fs.read_text("$root/omarchy/current/icons.name") ?? "").trim() }
+    }
+    if a.current_icons.is_empty() { a.current_icons = "papercraft" }
+    let xml = ""
+    for root in theme_config_dirs(true) {
+        xml = std.sys.Fs.read_text("$root/labwc/rc.xml") ?? continue
+        break
+    }
+    a.keys = settings_keys(xml)
+    if a.tz_list.is_empty() { a.tz_list = settings_tz_list() }
+    a.current_timezone = settings_timezone()
+    a.full_date = settings_date()
+    settings_wallpapers(mut a,fallback)
+    a.backgrounds_dirty = false
+    settings_resources(mut a)
+}
+
+priv fn settings_action_apply(mut s: Shell,action: UiAction) needs { std.sys.Env,std.sys.Fs,OsSys,WlSys,GlSys } {
+    match action {
+        .SetBarPosition(_) => {
+            s.model.bar_bottom = false
+            s.bottom = false
+        },
+        .SettingsWallpaper(i) => {
+            let path = s.model.settings.backgrounds.get_cloned(i) ?? return
+            s.model.settings.current_bg = path.clone()
+            wallpaper_queue(mut s,path,"",true,false)
+            shell_spawn(mut s,move ["omarchy-theme-bg-set",move path])
+        },
+        .SettingsIcons(i) => {
+            let id = s.model.settings.icons.get_cloned(i) ?? return
+            s.model.settings.current_icons = id.clone()
+            shell_spawn(mut s,move ["omarchy-icons-set",move id])
+        },
+        .SettingsWidget(i) => {
+            let widget = settings_widgets().get_cloned(i) ?? return
+            let ids = s.model.today.ids.clone()
+            if ids.contains(widget.1) { ids.retain { id => id != widget.1 } }
+            else { ids.push(widget.1.clone()) }
+            if !persist_setting("home","today",move today_json(std.json.encode(ids))) { return }
+            let unit = s.model.today.unit.clone()
+            home_apply_today(mut s.model,ids,unit)
+            s.today.reconfigure = true
+            shell_dirty(mut s,.Home)
+        },
+        .SettingsToggleRequirePin => {
+            let pin = !s.model.require_pin
+            if !persist_setting("security","requirePin",move std.json.Value.Bool(pin)) { return }
+            s.model.require_pin = pin
+            s.require_pin = pin
+        },
+        .SettingsCycleLock | .SettingsCycleBlank => settings_cycle(mut s.model.settings,action == .SettingsCycleLock),
+        .SettingsToggle24Hour => {
+            let on = !s.model.settings.clock24
+            if !persist_setting("bar","clock24h",move std.json.Value.Bool(on)) { return }
+            s.model.settings.clock24 = on
+            shell_dirty(mut s,.Bar)
+            shell_dirty(mut s,.Lock)
+            shell_dirty(mut s,.Notif)
+        },
+        .SettingsToggleNtp => {
+            s.model.settings.time_request += 1
+            s.model.settings.ntp = !s.model.settings.ntp
+            let value = if s.model.settings.ntp { "true" } else { "false" }
+            shell_spawn(mut s,move ["timedatectl","set-ntp",move value])
+        },
+        .SettingsZone(i) => {
+            if s.model.settings.tz_list.is_empty() { s.model.settings.tz_list = settings_tz_list() }
+            let zone = s.model.settings.tz_list.get_cloned(i) ?? return
+            s.model.settings.current_timezone = zone.clone()
+            shell_spawn(mut s,move ["timedatectl","set-timezone",move zone])
+        },
+        _ => return,
+    }
+    s.model.settings.revision += 1
+    shell_dirty(mut s,.Settings)
+}

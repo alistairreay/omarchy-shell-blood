@@ -1,0 +1,172 @@
+namespace omarchy_shell
+
+// Coordinates are logical points around the optical centre of a 14 pt mark.
+priv fn icon_disk(mut p: Painter,x: f32,y: f32,r: f32,c: u32) {
+    let a = r
+    let b = 0.0f32
+    for i in 0..24 {
+        let u = 0.9659258*a-0.258819*b
+        let v = 0.258819*a+0.9659258*b
+        painter_triangle(mut p,x,y,x+a,y+b,x+u,y+v,c)
+        a = u
+        b = v
+    }
+}
+
+priv fn icon_check(mut p: Painter,x: f32,y: f32,c: u32) {
+    painter_line(mut p,x-6.0,y,x-2.0,y+4.0,2.0,c)
+    painter_line(mut p,x-2.6,y+4.5,x+6.0,y-4.5,2.0,c)
+}
+
+priv fn icon_lock(mut p: Painter,x: f32,y: f32,c: u32,bg: u32) {
+    ui_arc(mut p,x,y-3.0,-3.8,0.0,16,1.7,c)
+    for d in [-3.8f32,3.8f32] { painter_line(mut p,x+d,y-3.2,x+d,y,1.7,c) }
+    painter_rect(mut p,rect(x-6.0,y-1.0,12.0,8.0),0.0,c)
+    painter_rect(mut p,rect(x-1.0,y+1.0,2.0,4.0),0.0,bg)
+}
+
+priv fn icon_keyboard(mut p: Painter,x: f32,y: f32,c: u32) {
+    painter_border_rgba(mut p,rect(x-7.5,y-5.5,15.0,11.0),0.0,c,0.0,c,1.0,1.2)
+    for i in 0..5 {
+        for j in 0..2 {
+            painter_rect(mut p,rect(x-5.75+i.to_f32()*2.5,y-3.0+j.to_f32()*2.5,1.5,1.5),0.0,c)
+        }
+    }
+    painter_rect(mut p,rect(x-3.5,y+2.0,7.0,1.3),0.0,c)
+}
+
+priv fn icon_refresh(mut p: Painter,x: f32,y: f32,c: u32) {
+    ui_arc(mut p,x,y,6.0,0.0,26,1.7,c)
+    painter_triangle(mut p,x+1.0,y-3.5,x+4.0,y-7.5,x+6.7,y-2.0,c)
+}
+
+priv fn icon_signal(mut p: Painter,x: f32,y: f32,c: u32,base: u32,level: u8) {
+    for i in 0..4 {
+        let h = 3.0+i.to_f32()*3.0
+        painter_rect(mut p,rect(x-7.0+4.0*i.to_f32(),y+6.0-h,2.5,h),0.0,
+            if level > i.to_u8()*25 { c } else { mix_rgb(base,c,0.25) })
+    }
+}
+
+priv fn control_icon(mut p: Painter,m: Model,action: UiAction,x: f32,y: f32,c: u32,bg: u32) {
+    match action {
+        .Lock => icon_lock(mut p,x,y,c,bg),
+        .Dnd | .Power(_) => {
+            if action == .Power(POWER_POWEROFF) {
+                ui_arc(mut p,x,y+1.0,4.25,-4.25,24,1.8,c)
+                painter_line(mut p,x,y-7.0,x,y+1.5,2.0,c)
+            } else if action == .Power(POWER_REBOOT) {
+                icon_refresh(mut p,x,y,c)
+            } else {
+                icon_disk(mut p,x,y,6.5,c)
+                icon_disk(mut p,x+3.0,y-2.5,5.0,bg)
+            }
+        },
+        .WifiRescan => icon_refresh(mut p,x,y,c),
+        .SettingsNextBg => {
+            for d in [-1.0f32,1.0f32] {
+                painter_line(mut p,x-7.0,y+4.0*d,x-4.0,y+4.0*d,1.6,c)
+                painter_line(mut p,x-4.5,y+4.3*d,x+3.5,y-4.3*d,1.6,c)
+                painter_line(mut p,x+3.0,y-4.0*d,x+5.0,y-4.0*d,1.6,c)
+                painter_triangle(mut p,x+4.0,y-7.0*d,x+4.0,y-1.0*d,x+8.0,y-4.0*d,c)
+            }
+        },
+        .MicMute | .MicVolume => {
+            painter_rect(mut p,rect(x-2.5,y-4.5,5.0,4.0),0.0,c)
+            icon_disk(mut p,x,y-4.5,2.5,c)
+            icon_disk(mut p,x,y-0.5,2.5,c)
+            ui_arc(mut p,x,y-1.0,5.0,0.0,16,1.5,c)
+            painter_line(mut p,x,y+4.0,x,y+7.0,1.5,c)
+            if action == .MicMute && m.hw.mic_muted {
+                painter_line(mut p,x-6.0,y-6.0,x+6.0,y+6.0,3.4,bg)
+                painter_line(mut p,x-6.0,y-6.0,x+6.0,y+6.0,1.6,c)
+            }
+        },
+        .RotationLock => {
+            icon_refresh(mut p,x,y,c)
+            if m.hw.rotation_locked {
+                ui_arc(mut p,x,y-1.0,-1.6,0.0,16,1.1,c)
+                painter_rect(mut p,rect(x-2.5,y-1.0,5.0,4.0),0.0,c)
+            }
+        },
+        .Awake => {
+            painter_rect(mut p,rect(x-6.0,y-1.5,10.0,7.0),0.0,c)
+            ui_arc(mut p,x+4.0,y+1.5,0.0,-2.7,16,1.4,c)
+            for d in [-3.0f32,0.5f32] { painter_line(mut p,x+d,y-3.0,x+d+1.0,y-6.5,1.3,c) }
+        },
+        .Keyboard => icon_keyboard(mut p,x,y,c),
+        .CycleProfile | .Profile(0) => {
+            ui_arc(mut p,x,y+2.0,-5.8,2.4,20,1.6,c)
+            let d: f32 = if action == .Profile(0) { 0.0 } else { match m.hw.power_profile {
+                "power-saver" => -4.0, "performance" => 4.0, _ => 0.0,
+            } }
+            painter_line(mut p,x,y+3.0,x+d,y-if d == 0.0 { 3.0 } else { 0.0 },1.7,c)
+            icon_disk(mut p,x,y+3.0,1.7,c)
+        },
+        .Profile(1) => {
+            ui_arc(mut p,x+5.0,y+5.0,-10.0,0.0,8,1.6,c)
+            ui_arc(mut p,x-5.0,y-5.0,10.0,0.0,8,1.6,c)
+            painter_line(mut p,x-6.0,y+6.0,x+2.0,y-2.0,1.6,c)
+        },
+        .Profile(_) => {
+            painter_triangle(mut p,x+2.5,y-7.5,x-5.0,y+1.0,x+1.0,y+1.0,c)
+            painter_triangle(mut p,x-2.5,y+7.5,x+5.0,y-1.0,x-1.0,y-1.0,c)
+        },
+        .LowPower => {
+            painter_border_rgba(mut p,rect(x-8.5,y-5.0,15.5,10.0),theme_spacing_radius(m.theme,2.5),c,0.0,c,1.0,1.6)
+            painter_rect(mut p,rect(x+7.5,y-2.2,2.0,4.4),0.0,c)
+            painter_rect(mut p,rect(x-6.2,y-2.6,4.5,5.2),0.0,c)
+            painter_line(mut p,x+0.5,y-2.8,x+3.5,y+0.2,1.5,c)
+            painter_line(mut p,x+3.5,y+0.2,x+1.0,y+2.8,1.5,c)
+        },
+        .NightLight => {
+            ui_arc(mut p,x,y+2.0,-3.7,0.0,16,1.6,c)
+            painter_line(mut p,x-7.0,y+3.0,x+7.0,y+3.0,1.5,c)
+            painter_line(mut p,x-4.0,y+6.0,x+4.0,y+6.0,1.3,c)
+            painter_line(mut p,x,y-6.5,x,y-4.0,1.6,c)
+            for d in [-1.0f32,1.0f32] { painter_line(mut p,x+4.0*d,y-2.0,x+6.0*d,y-4.0,1.6,c) }
+        },
+        .Media => if m.media.status == .Playing {
+            for d in [-5.0f32,1.5f32] { painter_rect(mut p,rect(x+d,y-6.0,3.5,12.0),0.0,c) }
+        } else { painter_triangle(mut p,x-4.5,y-6.5,x+6.0,y,x-4.5,y+6.5,c) },
+        .Volume | .SettingsTestChime => {
+            painter_rect(mut p,rect(x-7.0,y-2.5,4.0,5.0),0.0,c)
+            painter_triangle(mut p,x-6.0,y,x,y-6.0,x,y+6.0,c)
+            ui_arc(mut p,x,y,2.5,-2.5,8,1.4,c)
+            ui_arc(mut p,x,y,4.5,-4.5,8,1.4,c)
+        },
+        _ => (),
+    }
+}
+
+priv fn icon_device(mut p: Painter,kind: BtIcon,x: f32,y: f32,c: u32) {
+    match kind {
+        .Audio => {
+            ui_arc(mut p,x,y,-6.0,0.0,16,1.5,c)
+            for d in [-7.0f32,3.5f32] { painter_rect(mut p,rect(x+d,y-0.5,3.5,6.5),1.0,c) }
+        },
+        .Keyboard => icon_keyboard(mut p,x,y,c),
+        .Mouse | .Phone => {
+            painter_border_rgba(mut p,rect(x-5.0,y-7.0,10.0,14.0),if kind == .Mouse { 5.0 } else { 1.5 },c,0.0,c,1.0,1.5)
+            if kind == .Mouse { painter_line(mut p,x,y-4.5,x,y-1.0,1.5,c) }
+            else { painter_line(mut p,x-2.0,y+4.0,x+2.0,y+4.0,1.0,c) }
+        },
+        .Computer => {
+            painter_border_rgba(mut p,rect(x-7.0,y-6.0,14.0,10.5),1.0,c,0.0,c,1.0,1.5)
+            painter_line(mut p,x-4.0,y+6.5,x+4.0,y+6.5,1.5,c)
+        },
+        .Gamepad => {
+            painter_border_rgba(mut p,rect(x-7.5,y-5.0,15.0,10.0),4.0,c,0.0,c,1.0,1.4)
+            painter_line(mut p,x-5.5,y,x-1.5,y,1.2,c)
+            painter_line(mut p,x-3.5,y-2.0,x-3.5,y+2.0,1.2,c)
+            for d in [1.0f32,3.5f32] { painter_rect(mut p,rect(x+d,y+1.5-d,1.6,1.6),0.8,c) }
+        },
+        .Other => {
+            painter_line(mut p,x,y-7.0,x,y+7.0,1.5,c)
+            for d in [-1.0f32,1.0f32] {
+                painter_line(mut p,x,y+d*7.0,x+4.5,y+d*3.5,1.5,c)
+                painter_line(mut p,x+4.5,y+d*3.5,x-5.0,y-d*4.0,1.5,c)
+            }
+        },
+    }
+}
