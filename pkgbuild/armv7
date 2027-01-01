@@ -182,6 +182,37 @@ audit_isa tree/omarchy-shell-blood/omarchy-shell-blood.unstripped tree/omarchy-s
 said=$(qemu-arm -cpu cortex-a9 -L "$root" tree/omarchy-shell-blood/omarchy-shell-blood --version)
 [ "$said" = "omarchy-shell-blood $pkgver" ] || { echo "unexpected --version output: $said" >&2; exit 1; }
 
+# Stage Ubuntu noble armhf libjpeg.so.8 into a QEMU-only directory so the
+# Wave 12 JPEG thumbnail cache self-test exercises real dlopen + Q=85 encode/decode.
+mkdir -p "$work/qemu-libs"
+if [ ! -e "$work/qemu-libs/usr/lib/arm-linux-gnueabihf/libjpeg.so.8" ]; then
+    python3 - "$work/qemu-libs" <<'PY'
+import gzip, hashlib, os, subprocess, sys, urllib.request
+base = "http://ports.ubuntu.com/ubuntu-ports/"
+data = gzip.decompress(
+    urllib.request.urlopen(base + "dists/noble/main/binary-armhf/Packages.gz", timeout=30).read()
+).decode()
+filename = sha256 = None
+for stanza in data.split("\n\n"):
+    fields = {}
+    for line in stanza.splitlines():
+        if ": " in line:
+            k, v = line.split(": ", 1)
+            fields[k] = v
+    if fields.get("Package") == "libjpeg-turbo8":
+        filename = fields["Filename"]
+        sha256 = fields["SHA256"]
+        break
+assert filename and sha256, "libjpeg-turbo8 not found in Ubuntu noble armhf Packages.gz"
+deb = os.path.join(sys.argv[1], "libjpeg-turbo8.deb")
+urllib.request.urlretrieve(base + filename, deb)
+got = hashlib.sha256(open(deb, "rb").read()).hexdigest()
+assert got == sha256, f"checksum mismatch for {filename}: {got} != {sha256}"
+subprocess.run(["dpkg-deb", "-x", deb, sys.argv[1]], check=True)
+os.remove(deb)
+PY
+fi
+
 self_tmp=$(mktemp -d)
 trap 'rm -rf "$self_tmp"' EXIT
 echo "=== Running isolated --self-test under qemu-arm -cpu cortex-a9 ==="
@@ -191,7 +222,9 @@ env -i HOME="$self_tmp" PATH=/usr/bin:/bin LANG=C.UTF-8 \
     XDG_CACHE_HOME="$self_tmp/.cache" \
     XDG_RUNTIME_DIR="$self_tmp/runtime" \
     TMPDIR="$self_tmp/tmp" \
-    qemu-arm -cpu cortex-a9 -L "$root" tree/omarchy-shell-blood/omarchy-shell-blood --self-test
+    qemu-arm -cpu cortex-a9 -L "$root" \
+    -E LD_LIBRARY_PATH="$work/qemu-libs/usr/lib/arm-linux-gnueabihf" \
+    tree/omarchy-shell-blood/omarchy-shell-blood --self-test
 
 # Assemble the Arch Linux ARM armv7h package using package() from PKGBUILD.
 srcdir=$work/tree
