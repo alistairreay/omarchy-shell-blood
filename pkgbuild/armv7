@@ -52,7 +52,7 @@ cp -r "$src"/{package.blood,c,src,README.md} tree/omarchy-shell-blood
 
 (
     cd tree/omarchy-shell-blood
-    BLOOD_CC="$work/bin/$triple-clang" "$work/blood-$version/blood" build \
+    BLOOD_KEEP_SYMS=1 BLOOD_CC="$work/bin/$triple-clang" "$work/blood-$version/blood" build \
         --target linux-armv7 --cpu cortex-a9 --opt s --lto full --strip-blame \
         -o omarchy-shell-blood.unstripped
 )

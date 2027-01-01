@@ -67,7 +67,18 @@ prepare() {
 
 build() {
     cd "$srcdir/omarchy-shell-blood"
-    _blood build -o omarchy-shell-blood --opt s --lto full --strip-blame
+    if [ "$(uname -m)" = aarch64 ]; then
+        # Disable out-of-line LSE atomic helpers in C shims so the binary stays
+        # strictly ARMv8.0-A (zero swp/ldadd/cas instructions on Apple A7).
+        cat > "$srcdir/aarch64-generic-clang" <<'EOF'
+#!/bin/sh
+exec clang -Qunused-arguments -march=armv8-a -mcpu=generic -mno-outline-atomics "$@"
+EOF
+        chmod +x "$srcdir/aarch64-generic-clang"
+        BLOOD_CC="$srcdir/aarch64-generic-clang" _blood build -o omarchy-shell-blood --opt s --lto full --strip-blame
+    else
+        _blood build -o omarchy-shell-blood --opt s --lto full --strip-blame
+    fi
 }
 
 check() {
