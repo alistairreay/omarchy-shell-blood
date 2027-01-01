@@ -996,6 +996,9 @@ priv fn wallpaper_apply_pending(mut s: Shell) needs { std.sys.Env, std.sys.Fs, W
     let pending_slug = std.mem.take(mut s.change.pending_slug)
     let pending_bg = std.mem.take(mut s.change.pending_bg)
     if std.mem.take(mut s.change.theme) is .Some(theme) {
+        let theme_diff = !theme_content_eq(s.model.theme, theme)
+            || (!pending_slug.is_empty() && pending_slug != s.model.settings.current_theme)
+        if theme_diff { settings_theme_reveal_begin(mut s, theme.palette.accent) }
         let before = shell_layout(s)
         let before_font_family = s.model.theme.font_spec.family.clone()
         theme_replace(mut s.model.theme, move theme)
@@ -1047,6 +1050,14 @@ priv fn wallpaper_launch_ready(mut s: Shell) needs { std.sys.Env, std.sys.Fs, Os
     }
     if !ready { return }
     wallpaper_apply_pending(mut s)
+    // While full-viewport opaque Settings runs its 420 ms 60 FPS radial reveal,
+    // keep the ready wallpaper queued (only syncing the glassy bar strip now) so
+    // SGX543MP4 devotes 100% fillrate to Settings; wallpaper_begin launches the
+    // moment the reveal finishes or Settings closes.
+    if s.model.settings.theme_reveal_active && shell_has(s, .Settings) {
+        wallpaper_sync_bar_strip(mut s)
+        return
+    }
     let now = OsSys.monotonic_ms()
     for wall in mut s.wallpapers {
         if wall.ready.fd < 0 { continue }
@@ -1067,6 +1078,7 @@ priv fn wallpaper_job_size(w: u32, h: u32, scale: i32, single: bool) -> (u32,u32
 
 priv fn wallpaper_update(mut s: Shell, mut photos: WallpaperWorker)
     needs { std.sys.Env, std.sys.Fs, OsSys, WlSys, ImgSys, GlSys } {
+    let settings_revealing = s.model.settings.theme_reveal_active && shell_has(s, .Settings)
     for wall in mut s.wallpapers {
         if wall.width == 0 || wall.height == 0 { continue }
         if wall.resize {
@@ -1080,10 +1092,12 @@ priv fn wallpaper_update(mut s: Shell, mut photos: WallpaperWorker)
             else { let _ = wallpaper_present(wall,s.compositor) }
         }
         let tick_now = OsSys.monotonic_ms()
-        if !wall.frame_due && wall.gl_win != 0 && (wall.gpu_active || wall.upgrade_fd >= 0) && tick_now >= wall.last_tick + 32 {
-            wall.frame_due = true
+        if !settings_revealing {
+            if !wall.frame_due && wall.gl_win != 0 && (wall.gpu_active || wall.upgrade_fd >= 0) && tick_now >= wall.last_tick + 32 {
+                wall.frame_due = true
+            }
+            if wall.frame_due { wallpaper_tick(mut wall,s.shm,s.compositor,tick_now) }
         }
-        if wall.frame_due { wallpaper_tick(mut wall,s.shm,s.compositor,tick_now) }
         if !wall.dirty { continue }
         wall.dirty = false
         let (w,h) = wallpaper_physical(wall)
@@ -1194,7 +1208,8 @@ priv fn wallpaper_update(mut s: Shell, mut photos: WallpaperWorker)
         }
     }
     wallpaper_launch_ready(mut s)
-    if s.pending_icon_invalidate && s.change.theme.is_none() && !(s.wallpapers.any { w => w.gpu_active }) {
+    if s.pending_icon_invalidate && s.change.theme.is_none() && !(s.wallpapers.any { w => w.gpu_active })
+        && !(s.model.settings.theme_reveal_active && shell_has(s, .Settings)) {
         s.pending_icon_invalidate = false
         shell_invalidate_icons(mut s)
     }

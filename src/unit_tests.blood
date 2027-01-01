@@ -1080,3 +1080,8 @@ test "Wave 14: Omarchy A aesthetic, 37-agent smart filter, theme bg thumbs, Cloc
     let ok = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, OsSys, ImgSys, GlSys, WlSys } { check_wave14_shell_upgrade() }
     assert ok
 }
+
+test "Wave 14.1: Settings top-bar swipe, bottom-edge Home/Overview dismiss & 420 ms radial theme reveal" {
+    let ok = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, OsSys, ImgSys, GlSys, WlSys } { check_wave14_1_fixes() }
+    assert ok
+}

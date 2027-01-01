@@ -105,6 +105,9 @@ priv struct Host {
     priv dirty: bool = false,
     priv waiting: bool = false,
     priv presented: bool = false,
+    priv theme_reveal_live: bool = false,
+    priv theme_reveal_new_ready: bool = false,
+    priv theme_reveal_started: bool = false,
 }
 
 @derive(Copy)
@@ -248,6 +251,8 @@ priv struct Shell {
     priv pending_icon_invalidate: bool = false,
     priv self_theme_slug: str = "",
     priv self_theme_until_ms: u64 = 0,
+    priv pending_theme_cmd: str = "",
+    priv pending_theme_cmd_at: u64 = 0,
     priv perf_frames: Vec<u64> = [],
 }
 
@@ -277,11 +282,84 @@ priv fn shell_dirty(mut s: Shell, kind: SurfaceKind) {
     }
 }
 
+pub fn settings_theme_reveal_ease(now: u64, start_ms: u64) -> f32 {
+    let elapsed = std.num.max(now, start_ms) - start_ms
+    if elapsed >= SETTINGS_THEME_REVEAL_MS { return 1.0 }
+    let t = std.num.clamp(elapsed.to_f32() / SETTINGS_THEME_REVEAL_MS.to_f32(), 0.0, 1.0)
+    let inv = 1.0 - t
+    let quad_out = 1.0 - inv * inv
+    let smooth = t * t * (3.0 - 2.0 * t)
+    std.num.clamp(0.55 * quad_out + 0.45 * smooth, 0.03, 1.0)
+}
+
+priv fn top_pull_contact(s: Shell, p: Press) -> bool {
+    if s.bottom { return false }
+    if p.kind == .Bar { return true }
+    p.kind == .Settings && p.start_y <= 24.0
+}
+
+priv fn settings_surface_height(s: Shell, host_id: u64) -> f32 {
+    for h in s.hosts {
+        if h.id == host_id && h.kind == .Settings {
+            return control_canvas(h, s.model).h
+        }
+    }
+    std.f32.max(1.0, s.model.home.h - theme_bar_height(s.model.theme).to_f32())
+}
+
+priv fn settings_theme_reveal_cancel(mut s: Shell) needs { GlSys } {
+    let was_active = s.model.settings.theme_reveal_active
+    s.model.settings.theme_reveal_active = false
+    s.model.settings.theme_reveal_progress = 0.0
+    s.model.settings.theme_reveal_has_tap = false
+    for h in mut s.hosts {
+        if h.kind == .Settings && h.theme_reveal_live {
+            if h.renderer.gl_win != 0 { GlSys.theme_reveal_finish(c_u64(h.renderer.gl_win)) }
+            h.theme_reveal_live = false
+            h.theme_reveal_new_ready = false
+            h.theme_reveal_started = false
+            h.dirty = true
+        }
+    }
+    if was_active { shell_dirty(mut s, .Settings) }
+}
+
+priv fn settings_theme_reveal_begin(mut s: Shell, accent_rgb: u32) needs { GlSys, OsSys } {
+    if !shell_has(s, .Settings) || shell_reduce_motion_active(s.model.low_power, s.model.labwc_style) {
+        s.model.settings.theme_reveal_has_tap = false
+        return
+    }
+    let bg = ink(s.model.theme.menu.background.rgb, 1.0)
+    let now = OsSys.monotonic_ms()
+    for h in mut s.hosts {
+        if h.kind != .Settings || h.renderer.gl_win == 0 || !h.presented { continue }
+        if GlSys.theme_reveal_capture_old(c_u64(h.renderer.gl_win), bg.r, bg.g, bg.b) == 1 {
+            h.theme_reveal_live = true
+            h.theme_reveal_new_ready = false
+            h.theme_reveal_started = false
+            h.snapshot.clear()
+            h.dirty = true
+            if !s.model.settings.theme_reveal_has_tap {
+                let area = control_canvas(h, s.model)
+                s.model.settings.theme_reveal_cx = area.w * 0.5
+                s.model.settings.theme_reveal_cy = area.h * 0.5
+            }
+            s.model.settings.theme_reveal_has_tap = false
+            s.model.settings.theme_reveal_active = true
+            s.model.settings.theme_reveal_start_ms = now
+            s.model.settings.theme_reveal_progress = 0.03
+            s.model.settings.theme_reveal_accent = accent_rgb
+            return
+        }
+    }
+    s.model.settings.theme_reveal_has_tap = false
+}
+
 priv fn panel_in_motion(kind: SurfaceKind, m: Model) -> bool {
     match kind {
         .Control => m.control.pulling || m.control.reveal.active,
         .Notif => m.notes.center.pulling || m.notes.center.reveal.active,
-        .Settings => m.settings.reveal.active,
+        .Settings => m.settings.reveal.active || m.settings.theme_reveal_active,
         _ => false,
     }
 }
@@ -365,7 +443,10 @@ priv fn destroy_scrim(c: PanelScrim) needs { WlSys } {
 
 priv fn destroy_host(mut h: Host) needs { WlSys, GlSys } {
     if h.kind == .Lock && h.renderer.gl_win != 0 { GlSys.destroy_wallpaper(c_u64(h.renderer.gl_win)) }
-    if h.kind == .Settings && h.renderer.gl_win != 0 { GlSys.destroy_thumbs(c_u64(h.renderer.gl_win)) }
+    if h.kind == .Settings && h.renderer.gl_win != 0 {
+        GlSys.theme_reveal_finish(c_u64(h.renderer.gl_win))
+        GlSys.destroy_thumbs(c_u64(h.renderer.gl_win))
+    }
     surface_renderer_release(mut h.renderer)
     match h.role {
         .Layer(proxy) => WlSys.layer_destroy(c_u64(proxy)),
@@ -599,7 +680,9 @@ priv fn configure_layer(layer_proxy: u64, surface: u64, kind: SurfaceKind, at_bo
         h = size.1
     }
     let kb = layer_keyboard(kind,model,false)
-    let top: i32 = if kind == .Toast { height.to_i32() + 8 } else { 0 }
+    let top: i32 = if kind == .Toast { height.to_i32() + 8 }
+        else if !compact && kind == .Settings && !at_bottom { height.to_i32() }
+        else { 0 }
     if kind == .Launcher {
         let position = launcher_margin(model.osk.visible, height)
         anchor = position.0
@@ -822,6 +905,7 @@ priv fn close_panel_kind(mut s: Shell, kind: SurfaceKind) needs { std.sys.Fs, Os
     }
     if kind == .Settings {
         s.power_poll_at = 0
+        settings_theme_reveal_cancel(mut s)
         thumb_reset(mut s)
         s.model.settings.reveal = EaseTrack { value:1.0 }
         s.model.settings.nav_scroll_y = 0.0
@@ -851,7 +935,7 @@ priv fn close_panel_kind(mut s: Shell, kind: SurfaceKind) needs { std.sys.Fs, Os
     }
     osk_close_auto(mut s)
     let _ = WlSys.flush(c_u64(s.display))
-    write_center_notes(s.opts, shell_has(s, .Control), shell_has(s, .Notif))
+    write_center_notes(s.opts, shell_has(s, .Control), shell_has(s, .Notif), shell_has(s, .Settings))
     if kind == .Launcher || !shell_has(s, .Settings) {
         s.model.search = ""
         s.model.page = 0
@@ -930,7 +1014,7 @@ priv fn panel_mode(mut s: Shell, kind: SurfaceKind, mode: IpcMode, power_menu: b
     let _ = WlSys.flush(c_u64(s.display))
     if kind == .Control { s.refresh_hardware = true }
     if s.failure.is_empty() {
-        write_center_notes(s.opts, shell_has(s, .Control), shell_has(s, .Notif))
+        write_center_notes(s.opts, shell_has(s, .Control), shell_has(s, .Notif), shell_has(s, .Settings))
     }
 }
 
@@ -1404,9 +1488,55 @@ priv fn draw_host(
             WlSys.surface_set_opaque_rect(c_u64(compositor),c_u64(host.surface),area.0,area.1)
             host.opaque_rect = area
         }
+        // Steady-state radial circular reveal frames (Frames 1..25): zero UI rebuild,
+        // zero swapchain resize, single 2-triangle quad sampling two 1024x736 FBO textures!
+        if host.kind == .Settings && model.settings.theme_reveal_active && host.theme_reveal_live && host.theme_reveal_new_ready {
+            let k = output.scale.to_f32()
+            let cx = std.num.clamp(model.settings.theme_reveal_cx * k, 0.0, pw.to_f32())
+            let cy = std.num.clamp(model.settings.theme_reveal_cy * k, 0.0, ph.to_f32())
+            let ac = ink(model.settings.theme_reveal_accent, 1.0)
+            WlSys.surface_frame(c_u64(host.surface), c_u64(host.id))
+            if GlSys.theme_reveal_present(c_u64(host.renderer.gl_win), cx, cy, model.settings.theme_reveal_progress, ac.r, ac.g, ac.b) == 0 { return false }
+            host.presented = true
+            host.dirty = false
+            host.waiting = true
+            return true
+        }
+        // Reveal finished or cancelled: release FBO textures and replay cached full-Retina VBO.
+        if host.kind == .Settings && !model.settings.theme_reveal_active && host.theme_reveal_live {
+            if host.renderer.gl_win != 0 {
+                GlSys.theme_reveal_finish(c_u64(host.renderer.gl_win))
+            }
+            host.theme_reveal_live = false
+            host.theme_reveal_new_ready = false
+            host.theme_reveal_started = false
+        }
         let capture = panel_capture(mut host,mut painter,model,w,h,output.scale,Feedback { pressed,hovered:hover })
         let pose = panel_pose(host.kind,model,w.to_f32(),h.to_f32())
         let clear_bg: Option<u32> = if settings_opaque { .Some(model.theme.menu.background.rgb) } else { .None }
+        if host.kind == .Settings && model.settings.theme_reveal_active && host.theme_reveal_live {
+            let bg = ink(model.theme.menu.background.rgb, 1.0)
+            if GlSys.begin_frame(c_u64(host.renderer.gl_win), pw, ph, bg.r, bg.g, bg.b, 1.0) == 0 { return false }
+            if !surface_record(mut host.renderer, mut painter, pw, ph, model.icons) { return false }
+            if GlSys.theme_reveal_capture_new(c_u64(host.renderer.gl_win), bg.r, bg.g, bg.b) == 1 {
+                host.theme_reveal_new_ready = true
+                let k = output.scale.to_f32()
+                let cx = std.num.clamp(model.settings.theme_reveal_cx * k, 0.0, pw.to_f32())
+                let cy = std.num.clamp(model.settings.theme_reveal_cy * k, 0.0, ph.to_f32())
+                let ac = ink(model.settings.theme_reveal_accent, 1.0)
+                WlSys.surface_frame(c_u64(host.surface), c_u64(host.id))
+                if GlSys.theme_reveal_present(c_u64(host.renderer.gl_win), cx, cy, model.settings.theme_reveal_progress, ac.r, ac.g, ac.b) == 0 { return false }
+                host.presented = true
+                host.dirty = false
+                host.waiting = true
+                return true
+            }
+            GlSys.theme_reveal_finish(c_u64(host.renderer.gl_win))
+            host.theme_reveal_live = false
+            host.theme_reveal_new_ready = false
+            host.theme_reveal_started = false
+            capture = true
+        }
         WlSys.surface_frame(c_u64(host.surface),c_u64(host.id))
         if !surface_panel(mut host.renderer,mut painter,model.icons,pose,output.scale,capture,clear_bg) { return false }
         host.presented = true
@@ -1520,10 +1650,12 @@ priv fn shell_draw(mut s: Shell) -> bool needs { std.sys.Env, std.sys.Fs, OsSys,
     let defer_desktop = panel_moving(s.model) && (s.hosts.any { h =>
         (h.kind is .Control | .Notif) && !h.presented
     })
+    let defer_home = s.model.settings.theme_reveal_active && shell_has(s, .Settings)
     for priority in 0u32..3u32 {
         if priority == 2 && defer_desktop { break }
         for h in mut s.hosts {
             if draw_priority(h.kind) != priority || !h.dirty || h.waiting || h.awaiting_configure || (s.locked && h.kind != .Lock) { continue }
+            if defer_home && (h.kind is .Home | .Dock) { continue }
             let .Some(output) = output_for(s.outputs, h.output) else { continue }
             if h.kind == .Home {
                 home_prepare_layout(mut s.model, mut s.input, h.configured, output)
@@ -1537,12 +1669,21 @@ priv fn shell_draw(mut s: Shell) -> bool needs { std.sys.Env, std.sys.Fs, OsSys,
             }
             if h.kind == .Settings {
                 settings_bounds(mut s.model)
+                if s.model.settings.theme_reveal_active {
+                    s.model.settings.theme_reveal_progress = if h.theme_reveal_started {
+                        settings_theme_reveal_ease(OsSys.monotonic_ms(), s.model.settings.theme_reveal_start_ms)
+                    } else { 0.03 }
+                }
                 if !h.presented && h.configured.is_some() {
                     let _ = overlay_frame(mut s.model,.Settings,OsSys.monotonic_ms())
                 }
             }
             if !draw_host(mut h, output, s.display, s.compositor, s.opts.software, mut s.painter, s.model, s.input, s.wallpapers) {
                 return false
+            }
+            if h.kind == .Settings && s.model.settings.theme_reveal_active && h.theme_reveal_new_ready && !h.theme_reveal_started {
+                h.theme_reveal_started = true
+                s.model.settings.theme_reveal_start_ms = OsSys.monotonic_ms()
             }
             if priority < 2 && h.waiting {
                 if WlSys.flush(c_u64(s.display)) < 0 { return false }
@@ -2389,6 +2530,7 @@ pub fn osk_commit_text(mut s: Shell, mut worker: HwWorker, raw: str) -> bool
 }
 
 priv fn settings_select(mut s: Shell, page: SettingsPage, list: bool) needs { GlSys,OsSys,std.sys.Fs } {
+    if s.model.settings.theme_reveal_active { settings_theme_reveal_cancel(mut s) }
     if s.model.settings.page == .Bluetooth { stop_bt_scan(mut s) }
     s.model.settings.page = page
     s.model.settings.narrow_list = list
@@ -2553,9 +2695,16 @@ priv fn shell_action(mut s: Shell, mut worker: HwWorker, action: UiAction)
             let preview = s.model.settings.themes.get_cloned(index) ?? return
             let slug = preview.slug.clone()
             let next = theme_load_from_dir(preview.dir,theme_read_user_shell())
+            // Themes without a custom shell.toml inherit the rendered template's bar sizing
+            // (e.g. size-horizontal = 26 -> 32 px), avoiding a 32 -> 34 -> 32 resize mid-reveal.
+            if !(std.sys.Fs.exists("${preview.dir}/shell.toml") ?? false) {
+                next.bar.size_horizontal = s.model.theme.bar.size_horizontal
+                next.bar.size_vertical = s.model.theme.bar.size_vertical
+                next.bar.scale_with_font = s.model.theme.bar.scale_with_font
+            }
             let first_wall = wallpaper_first_in_dir(preview.dir)
             s.self_theme_slug = slug.clone()
-            s.self_theme_until_ms = OsSys.monotonic_ms() + 3500
+            s.self_theme_until_ms = OsSys.monotonic_ms() + 10000
             if !first_wall.is_empty() && wallpaper_configured(s) {
                 // Apply theme, tile highlight, glassy bar and Frame 0 of the 420 ms GPU reveal
                 // atomically in wallpaper_apply_pending() when the 512x384 preview is ready.
@@ -2568,6 +2717,9 @@ priv fn shell_action(mut s: Shell, mut worker: HwWorker, action: UiAction)
                 if !first_wall.is_empty() { s.model.settings.current_bg = first_wall.clone() }
                 s.model.settings.backgrounds_dirty = true
                 s.model.settings.revision += 1
+                if !theme_content_eq(s.model.theme, next) {
+                    settings_theme_reveal_begin(mut s, next.palette.accent)
+                }
                 let before = shell_layout(s)
                 let before_font_family = s.model.theme.font_spec.family.clone()
                 theme_replace(mut s.model.theme,move next)
@@ -2581,7 +2733,14 @@ priv fn shell_action(mut s: Shell, mut worker: HwWorker, action: UiAction)
                 }
                 shell_dirty(mut s,.Settings)
             }
-            shell_spawn(mut s,move ["omarchy-theme-set","--from-shell",move slug])
+            if !s.opts.self_test && shell_has(s, .Settings) && !shell_reduce_motion_active(s.model.low_power, s.model.labwc_style) {
+                // Defer spawning the heavy bash/python theme persistence script until after
+                // the 420 ms 60 FPS radial reveal completes so it cannot contend for CPU cores.
+                s.pending_theme_cmd = move slug
+                s.pending_theme_cmd_at = OsSys.monotonic_ms() + SETTINGS_THEME_REVEAL_MS + 80
+            } else {
+                shell_spawn(mut s,move ["omarchy-theme-set","--from-shell",move slug])
+            }
         },
         .SetBarBackground(mode) => shell_set_bar(mut s,mode),
         .ToggleBatteryPercentage => shell_percentage(mut s),
@@ -3279,8 +3438,8 @@ priv fn cancel_contacts(mut s: Shell, touch: bool) needs { OsSys } {
     for p in s.input.contacts {
         if p.finger.is_some() != touch { continue }
         let rm = shell_reduce_motion_active(s.model.low_power, s.model.labwc_style)
-        if p.drag == .Control { control_snap(mut s.model.control,p.kind != .Bar,0.0,OsSys.monotonic_ms(),rm) }
-        if p.drag == .Pull { center_snap(mut s.model.notes.center,p.kind != .Bar,0.0,OsSys.monotonic_ms(),rm) }
+        if p.drag == .Control { control_snap(mut s.model.control,!top_pull_contact(s, p),0.0,OsSys.monotonic_ms(),rm) }
+        if p.drag == .Pull { center_snap(mut s.model.notes.center,!top_pull_contact(s, p),0.0,OsSys.monotonic_ms(),rm) }
         if p.drag == .Swipe {
             s.model.notes.center.swipe = CardSwipe {}
             s.model.notes.swipe = CardSwipe {}
@@ -3460,7 +3619,8 @@ priv fn settings_origin(s: Shell,id: u64,x: f32) -> f32 {
     s.model.settings.scroll_y
 }
 
-priv fn settings_scroll(mut s: Shell, id: u64, x: f32, y: f32, offset: f32) {
+priv fn settings_scroll(mut s: Shell, id: u64, x: f32, y: f32, offset: f32) needs { GlSys } {
+    if s.model.settings.theme_reveal_active { settings_theme_reveal_cancel(mut s) }
     for h in mut s.hosts {
         if h.id != id || h.kind != .Settings { continue }
         let area = control_canvas(h,s.model)
@@ -3499,16 +3659,30 @@ priv fn shell_motion(mut s: Shell, mut worker: HwWorker, finger: Option<i32>, x:
             }
             break
         }
-        if p.kind == .Bar && dy >= 6.0 {
+        if top_pull_contact(s, p) && dy >= 6.0 && dy >= std.f32.abs(dx) * 0.75 {
             p.hit = .None
             p.cancelled = true
-            shell_dirty(mut s, .Bar)
+            shell_dirty(mut s, p.kind)
+        }
+        let settings_bottom_zone = p.kind == .Settings && p.start_y >= settings_surface_height(s, p.host) - 32.0
+        if settings_bottom_zone && dy <= -36.0 && -dy >= std.f32.abs(dx) * 1.1 {
+            p.hit = .None
+            p.cancelled = true
+            p.consumed = true
+            for contact in mut s.input.contacts {
+                if contact.finger == finger { contact = p }
+            }
+            close_panel_kind(mut s, .Settings)
+            return
         }
         if !p.cancelled && dx*dx+dy*dy > TAP_SLOP*TAP_SLOP {
             p.cancelled = true
             if p.kind != .Bar || p.hit.is_some() { shell_dirty(mut s,p.kind) }
         }
-        let settings_can_scroll = p.kind == .Settings && (s.model.settings.max_scroll > 0.0 || s.model.settings.nav_max_scroll > 0.0)
+        let settings_can_scroll = p.kind == .Settings && p.drag == .Idle
+            && !(top_pull_contact(s, p) && dy > 0.0)
+            && !(settings_bottom_zone && dy < 0.0)
+            && (s.model.settings.max_scroll > 0.0 || s.model.settings.nav_max_scroll > 0.0)
         if settings_can_scroll && std.f32.abs(dy) > TAP_SLOP && std.f32.abs(dy) >= std.f32.abs(dx)
             && !(p.hit is .Some(k) && (k.action is .Brightness | .Volume | .MicVolume | .Close)) {
             p.cancelled = true
@@ -3566,7 +3740,7 @@ priv fn shell_release(mut s: Shell, mut worker: HwWorker, finger: Option<i32>, c
             return
         }
         if p.kind == .Home && shell_home_up(mut s,p,OsSys.monotonic_ms()) { return }
-        if p.kind == .Settings && p.cancelled && p.stamp != 0 && std.f32.abs(p.vy) >= 80.0
+        if p.kind == .Settings && p.drag == .Idle && p.cancelled && p.stamp != 0 && std.f32.abs(p.vy) >= 80.0
             && !(p.hit is .Some(k) && (k.action is .Brightness | .Volume | .MicVolume | .Close)) {
             let vel = std.num.clamp(-p.vy, -3200.0, 3200.0)
             let is_nav = false
@@ -3592,7 +3766,14 @@ priv fn shell_release(mut s: Shell, mut worker: HwWorker, finger: Option<i32>, c
             } else {
                 rect_contains(hit.bounds, p.x, p.y)
             }
-            if release_ok { shell_action(mut s, mut worker, hit.action) }
+            if release_ok {
+                if hit.action is .SettingsTheme(_) {
+                    s.model.settings.theme_reveal_cx = hit.bounds.x + hit.bounds.w * 0.5
+                    s.model.settings.theme_reveal_cy = hit.bounds.y + hit.bounds.h * 0.5
+                    s.model.settings.theme_reveal_has_tap = true
+                }
+                shell_action(mut s, mut worker, hit.action)
+            }
         }
         flush_picker_lists(mut s)
         return
@@ -3965,7 +4146,12 @@ priv fn dispatch_shell_event(mut s: Shell, mut worker: HwWorker, ev: WlEvent)
         shell_swipe(mut s, outcome)
         shell_release(mut s, mut worker, .Some(ev.i0), consumed,ev.u1.to_u64())
     } else if kind == WL_EV_TOUCH_CANCEL {
+        let dismiss_settings = !s.locked && (s.input.contacts.any { p =>
+            p.finger.is_some() && p.kind == .Settings
+                && p.start_y >= settings_surface_height(s, p.host) - 32.0
+        })
         cancel_contacts(mut s, true)
+        if dismiss_settings { close_panel_kind(mut s, .Settings) }
     } else if kind == WL_EV_KB_ENTER {
         s.input.repeat_at = .None
         s.input.focus = surface_id(s, ev.handle.to_u64())
@@ -4023,6 +4209,9 @@ priv fn shell_command(mut s: Shell, mut worker: HwWorker, command: IpcCommand) -
             shell_home_effect(mut s,.LabwcOverview)
         },
         .OverviewChanged(opened) => {
+            if opened && shell_has(s, .Settings) {
+                close_panel_kind(mut s, .Settings)
+            }
             overview_changed(mut s.overview,opened,toplevel_count(s.toplevels),OsSys.monotonic_ms())
         },
         .WindowModeStatus => return window_mode_name(s.model.window_mode),
@@ -4152,6 +4341,7 @@ priv fn shell_command(mut s: Shell, mut worker: HwWorker, command: IpcCommand) -
             if s.change.theme is .Some(pending) && theme_content_eq(pending, candidate) {
                 return "ok"
             }
+            settings_theme_reveal_begin(mut s, candidate.palette.accent)
             let before = shell_layout(s)
             s.model.theme = move candidate
             if shell_has(s,.Settings) { settings_refresh(mut s.model.settings,s.background); thumb_reconcile(mut s) }
@@ -4344,6 +4534,17 @@ priv fn shell_tick(mut s: Shell, mut worker: HwWorker, devices: DeviceWorker, no
     discard_warm_expired(mut s,now)
     nightlight_tick(mut s, now)
     settings_scroll_tick(mut s, now)
+    if s.model.settings.theme_reveal_active
+        && now >= s.model.settings.theme_reveal_start_ms + SETTINGS_THEME_REVEAL_MS + 64 {
+        s.model.settings.theme_reveal_active = false
+        s.model.settings.theme_reveal_progress = 1.0
+        shell_dirty(mut s, .Settings)
+    }
+    if !s.pending_theme_cmd.is_empty() && !s.model.settings.theme_reveal_active && now >= s.pending_theme_cmd_at {
+        let slug = std.mem.take(mut s.pending_theme_cmd)
+        s.pending_theme_cmd_at = 0
+        shell_spawn(mut s, move ["omarchy-theme-set", "--from-shell", move slug])
+    }
     if s.locked && !s.model.require_pin && s.model.lock_drag.slide.active {
         let slide_end = s.model.lock_drag.slide.start_ms + s.model.lock_drag.slide.duration_ms
         if now >= slide_end {
@@ -4635,6 +4836,7 @@ priv fn shell_reload(mut s: Shell, changes: ReloadMask, force: bool = false)
                 s.model.theme.priority = candidate.priority
             }
         } else {
+            settings_theme_reveal_begin(mut s, candidate.palette.accent)
             s.model.theme = move candidate
             theme_changed = true
         }
@@ -4642,6 +4844,7 @@ priv fn shell_reload(mut s: Shell, changes: ReloadMask, force: bool = false)
         let candidate = s.model.theme.clone()
         theme_reload_user_shell(mut candidate, theme_read_user_shell())
         if force || !theme_content_eq(s.model.theme, candidate) {
+            settings_theme_reveal_begin(mut s, candidate.palette.accent)
             s.model.theme = move candidate
             theme_changed = true
         }
@@ -4661,6 +4864,9 @@ priv fn shell_reload(mut s: Shell, changes: ReloadMask, force: bool = false)
     }
     if theme_changed && shell_has(s,.Settings) {
         settings_refresh(mut s.model.settings,s.background)
+        if self_switch && !s.self_theme_slug.is_empty() {
+            s.model.settings.current_theme = s.self_theme_slug.clone()
+        }
         thumb_reconcile(mut s)
         shell_dirty(mut s,.Settings)
     } else if !theme_changed && shell_has(s,.Settings) && (changes.background || changes.user_shell) {
@@ -4758,8 +4964,12 @@ priv fn shell_deadline(s: Shell, now: u64, minute: u64) -> u64 {
     if std.f32.abs(s.nightlight_alpha - s.nightlight_target) > 0.0005 {
         deadline = std.num.min(deadline, now + 16)
     }
-    if shell_has(s, .Settings) && (std.f32.abs(s.model.settings.scroll_vel) >= 12.0 || std.f32.abs(s.model.settings.nav_scroll_vel) >= 12.0) {
+    if shell_has(s, .Settings) && (s.model.settings.theme_reveal_active
+        || std.f32.abs(s.model.settings.scroll_vel) >= 12.0 || std.f32.abs(s.model.settings.nav_scroll_vel) >= 12.0) {
         deadline = std.num.min(deadline, now + 16)
+    }
+    if !s.pending_theme_cmd.is_empty() && s.pending_theme_cmd_at != 0 {
+        deadline = std.num.min(deadline, s.pending_theme_cmd_at)
     }
     if s.locked && !s.model.require_pin && s.model.lock_drag.slide.active {
         let slide_end = s.model.lock_drag.slide.start_ms + s.model.lock_drag.slide.duration_ms + 16
@@ -5022,9 +5232,14 @@ priv fn shell_loop(mut s: Shell, mut worker: HwWorker, mut photos: WallpaperWork
 }
 
 priv fn shell_cleanup(mut s: Shell) needs { std.sys.Fs, WlSys, GlSys, OsSys, ImgSys } {
+    if !s.pending_theme_cmd.is_empty() {
+        let slug = std.mem.take(mut s.pending_theme_cmd)
+        s.pending_theme_cmd_at = 0
+        shell_spawn(mut s, move ["omarchy-theme-set", "--from-shell", move slug])
+    }
     osk_close_immediate(mut s)
     dictation_shutdown(mut s)
-    write_center_notes(s.opts, false, false)
+    write_center_notes(s.opts, false, false, false)
     drop_inhibitor(mut s)
     discard_warm(mut s.warm)
     while !s.hosts.is_empty() {
@@ -5068,7 +5283,7 @@ pub fn run_shell(opts: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.S
     let catalog = Catalog { apps: [], dock: [] }
     register_gl_shaders()
     dictation_reconcile_mute_sentinel()
-    write_center_notes(opts, false, false)
+    write_center_notes(opts, false, false, false)
     let model = model_new(move catalog)
     home_apply_today(mut model,config.today,config.weather_unit)
     let _ = today_read_date(mut model.today)

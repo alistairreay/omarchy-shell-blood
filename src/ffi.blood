@@ -414,6 +414,10 @@ pub shareable extern service GlSys {
     fn wall_present(win: std.ffi.CU64, progress: f32, slant: f32) -> i32 = "omarchy_gl_wall_present"
     fn wall_finish_transition(win: std.ffi.CU64) -> () = "omarchy_gl_wall_finish_transition"
     fn wall_destroy_textures(win: std.ffi.CU64) -> () = "omarchy_gl_wall_destroy_textures"
+    fn theme_reveal_capture_old(win: std.ffi.CU64, bg_r: f32, bg_g: f32, bg_b: f32) -> i32 = "omarchy_gl_theme_reveal_capture_old"
+    fn theme_reveal_capture_new(win: std.ffi.CU64, bg_r: f32, bg_g: f32, bg_b: f32) -> i32 = "omarchy_gl_theme_reveal_capture_new"
+    fn theme_reveal_present(win: std.ffi.CU64, cx: f32, cy: f32, progress: f32, ar: f32, ag: f32, ab: f32) -> i32 = "omarchy_gl_theme_reveal_present"
+    fn theme_reveal_finish(win: std.ffi.CU64) -> () = "omarchy_gl_theme_reveal_finish"
     fn draw_hex_glass(
         win: std.ffi.CU64, x: f32, y: f32, w: f32, h: f32,
         phase: f32, voice: f32, pulse: f32, dock_t: f32,

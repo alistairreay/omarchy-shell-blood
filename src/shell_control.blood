@@ -39,15 +39,18 @@ priv fn control_pull_span(s: Shell) -> f32 {
 
 priv fn control_motion(mut s: Shell, mut p: Press, dx: f32, dy: f32)
     needs { std.sys.Fs, WlSys, GlSys, OsSys } {
-    if p.hit is .Some(hit) && (hit.action is .Brightness | .Volume | .MicVolume | .Close) { return }
+    let from_top = top_pull_contact(s, p)
+    if !from_top && p.hit is .Some(hit) && (hit.action is .Brightness | .Volume | .MicVolume | .Close) { return }
     if p.drag == .Idle {
-        if std.f32.abs(dx) > std.f32.abs(dy) || s.model.control.pulling { return }
-        if p.kind == .Bar {
-            if dy < 9.0 { return }
+        if s.model.control.pulling { return }
+        if from_top {
+            if dy < 9.0 || dy < std.f32.abs(dx) * 0.75 { return }
+            p.hit = .None
+            p.cancelled = true
             panel_mode(mut s,.Control,.Open)
             p.origin = 0.0
         } else {
-            if dy >= -6.0 { return }
+            if std.f32.abs(dx) > std.f32.abs(dy) || dy >= -6.0 { return }
             p.origin = s.model.control.reveal.pos
         }
         p.drag = .Control

@@ -278,22 +278,23 @@ priv fn check_center_files() -> bool needs { std.sys.Env, std.sys.Fs, OsSys } {
     defer std.r#test.TempDir.close_quiet(move dir)
     let control = std.path.join(runtime, "omarchy-control-center-open")
     let notifications = std.path.join(runtime, "omarchy-notification-center-open")
+    let settings = std.path.join(runtime, "omarchy-settings-open")
     let opts = Options {
         runtime: move runtime, display_name: "", display_path: "", use_env_socket: false,
         socket_path: "", software: false, markers: false, self_test: true,
         exit_early: false, exit_code: 0,
     }
-    write_center_notes(opts, true, false)
-    if (std.sys.Fs.read_text(control) ?? "") != "1" || (std.sys.Fs.exists(notifications) ?? true) { return false }
-    write_center_notes(opts, false, true)
-    if (std.sys.Fs.exists(control) ?? true) || (std.sys.Fs.read_text(notifications) ?? "") != "1" { return false }
+    write_center_notes(opts, true, false, false)
+    if (std.sys.Fs.read_text(control) ?? "") != "1" || (std.sys.Fs.exists(notifications) ?? true) || (std.sys.Fs.exists(settings) ?? true) { return false }
+    write_center_notes(opts, false, true, true)
+    if (std.sys.Fs.exists(control) ?? true) || (std.sys.Fs.read_text(notifications) ?? "") != "1" || (std.sys.Fs.read_text(settings) ?? "") != "1" { return false }
     let before = std.sys.Fs.stat(notifications) ?? return false
     if !atomic_write_file(notifications, std.bytes.of_str("replacement")) { return false }
     let after = std.sys.Fs.stat(notifications) ?? return false
     if (after.mode & 0o777) != 0o644 || before.inode == after.inode
         || (std.sys.Fs.read_text(notifications) ?? "") != "replacement" { return false }
-    write_center_notes(opts, false, false)
-    !(std.sys.Fs.exists(control) ?? true) && !(std.sys.Fs.exists(notifications) ?? true)
+    write_center_notes(opts, false, false, false)
+    !(std.sys.Fs.exists(control) ?? true) && !(std.sys.Fs.exists(notifications) ?? true) && !(std.sys.Fs.exists(settings) ?? true)
 }
 
 priv fn check_hw_parsers() -> bool {
@@ -806,6 +807,7 @@ priv fn verify_suite() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std
     report_group(mut summary, "Wave 13.13 Stay Awake persistence, powerd idle-config sync, sleep inhibitor & inotify", check_wave13_13_stay_awake())
     report_group(mut summary, "Wave 13.14 UX polish: self-test isolation, top-locked bar, audio sort/tags, touch dock & hot-reload", check_wave13_14_ux_polish())
     report_group(mut summary, "Wave 14 Omarchy A shell: 37-agent filter, theme bg thumbs, Clock Panel, DNS switcher & dock dedup", check_wave14_shell_upgrade())
+    report_group(mut summary, "Wave 14.1 fixes: Settings top-bar swipe, bottom-edge Home/Overview dismiss & 420 ms radial theme reveal", check_wave14_1_fixes())
     let executable = wallpaper_readable("/proc/self/exe")
     if OsSys.stat_mtime_size(std.bytes.of_str(executable),mut size.slice_mut(0,2)) == 0 {
         let _ = try std.sys.Stdio.write_out("$executable ${size[1].to_i64()} bytes\n")
@@ -12235,5 +12237,173 @@ pub fn check_wave14_shell_upgrade() -> bool
             if p.glyph_quads.is_empty() { return false }
         }
         true
+    }
+}
+
+pub fn check_wave14_1_fixes() -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, OsSys, ImgSys, GlSys, WlSys } {
+    let tmp = std.r#test.TempDir.new_in("/tmp", "wave14-1-") ?? return false
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let root = tmp.path()
+    let env = verify_env(root) ?? return false
+    provide { std.sys.Env.Fixed(move env) } {
+        let s = verify_shell_new()
+        defer painter_destroy(mut s.painter)
+        defer dictation_shutdown(mut s)
+        s.opts.runtime = root.clone()
+        s.outputs.push(OutputInfo { name: 1, proxy: 0, scale: 2, width: 2048, height: 1536 })
+        s.model.home.w = 1024.0
+        s.model.home.h = 768.0
+        let worker = HwWorker { jobs: std.sync.Channel.new<HwJob>(0), samples: std.sync.Channel.new<HwSample>(0), thread: .None, sequence: 0 }
+        defer hw_worker_stop(move worker)
+
+        // 1. Settings open/close writes & cleans up $XDG_RUNTIME_DIR/omarchy-settings-open.
+        let settings_note = std.path.join(root, "omarchy-settings-open")
+        s.warm.push(verify_parked_host(10, .Settings))
+        shell_settings(mut s, .Open, "theme")
+        if !shell_has(s, .Settings) || (std.sys.Fs.read_text(settings_note) ?? "") != "1" { return false }
+
+        // 2. Bug 1: Top-strip downward swipe from Settings top-right (even starting on the X close button!)
+        // cancels .Close and pulls down Control Center ON TOP OF Settings without closing Settings.
+        let settings_id = 0u64
+        for h in mut s.hosts {
+            if h.kind == .Settings {
+                settings_id = h.id
+                h.configured = .Some((1024, 734))
+                ui_hit(mut h.hits, rect(970.0, 6.0, 44.0, 44.0), .Close)
+            }
+        }
+        s.warm.push(verify_parked_host(11, .Control))
+        shell_press(mut s, mut worker, settings_id, .Some(1), 990.0, 12.0, 1000)
+        shell_motion(mut s, mut worker, .Some(1), 990.0, 160.0, 1120)
+        if !shell_has(s, .Settings) || !shell_has(s, .Control) || !s.model.control.pulling { return false }
+        shell_release(mut s, mut worker, .Some(1), false, 1130)
+        if !shell_has(s, .Settings) || !shell_has(s, .Control) || s.model.control.reveal.target != 1.0 { return false }
+
+        // Tap outside Control Center dismisses CC and returns cleanly to Settings.
+        let cc_id = 0u64
+        for h in mut s.hosts {
+            if h.kind == .Control { cc_id = h.id; h.configured = .Some((1024, 768)) }
+        }
+        s.model.control.reveal = spring_start(SPRING_OPEN, 1.0, 1.0, 0.0)
+        shell_press(mut s, mut worker, cc_id, .Some(2), 100.0, 300.0, 2000)
+        shell_release(mut s, mut worker, .Some(2), false, 2040)
+        if !shell_has(s, .Settings) || s.model.control.reveal.target != 0.0 { return false }
+        close_panel_kind(mut s, .Control)
+
+        // Top-left downward swipe starting on Settings top strip opens Notification Center on top of Settings.
+        s.warm.push(verify_parked_host(12, .Notif))
+        shell_press(mut s, mut worker, settings_id, .Some(3), 240.0, 10.0, 3000)
+        shell_motion(mut s, mut worker, .Some(3), 240.0, 210.0, 3140)
+        if !shell_has(s, .Settings) || !shell_has(s, .Notif) || !s.model.notes.center.pulling { return false }
+        shell_release(mut s, mut worker, .Some(3), false, 3150)
+        if !shell_has(s, .Settings) || !shell_has(s, .Notif) || s.model.notes.center.reveal.target != 1.0 { return false }
+        close_panel_kind(mut s, .Notif)
+
+        // 3. Bug 2: Overview IPC ("opened" / "open" / "show") immediately closes Settings and clears omarchy-settings-open.
+        if !(parse_ipc_record("omarchy.overview\x1fopen") is .Some(.OverviewChanged(true)))
+            || !(parse_ipc_record("omarchy.overview\x1fshow") is .Some(.OverviewChanged(true)))
+            || !(parse_ipc_record("omarchy.overview\x1fhide") is .Some(.OverviewChanged(false))) { return false }
+        let _ = shell_command(mut s, mut worker, .OverviewChanged(true))
+        if shell_has(s, .Settings) || (std.sys.Fs.exists(settings_note) ?? true) { return false }
+        let _ = shell_command(mut s, mut worker, .OverviewChanged(false))
+
+        // Bottom-edge upward swipe on Settings (start_y >= h - 32, dy <= -36) closes Settings cleanly.
+        s.warm.push(verify_parked_host(13, .Settings))
+        shell_settings(mut s, .Open, "theme")
+        settings_id = 0
+        for h in mut s.hosts {
+            if h.kind == .Settings { settings_id = h.id; h.configured = .Some((1024, 734)) }
+        }
+        if !shell_has(s, .Settings) || (std.sys.Fs.read_text(settings_note) ?? "") != "1" { return false }
+        shell_press(mut s, mut worker, settings_id, .Some(4), 512.0, 724.0, 4000)
+        shell_motion(mut s, mut worker, .Some(4), 512.0, 670.0, 4090)
+        if shell_has(s, .Settings) || (std.sys.Fs.exists(settings_note) ?? true) { return false }
+
+        // 3c. Compositor touch-cancel on bottom-32px Settings contact (labwc claiming bottom-edge swipe) closes Settings!
+        s.hosts.push(verify_headless_host(17, .Settings))
+        s.hosts[s.hosts.len() - 1].configured = .Some((1024, 734))
+        write_center_notes(s.opts, false, false, true)
+        shell_press(mut s, mut worker, 17, .Some(5), 512.0, 725.0, 5000)
+        let ev_cancel = wl_event_zero()
+        ev_cancel.kind = WL_EV_TOUCH_CANCEL
+        dispatch_shell_event(mut s, mut worker, ev_cancel)
+        if shell_has(s, .Settings) || (std.sys.Fs.exists(settings_note) ?? true) { return false }
+
+        // 4. Bug 3: 420 ms radial circular theme-switch reveal curve, reduce_motion bypass & GL FBO trace.
+        let p0 = settings_theme_reveal_ease(1000, 1000)
+        let p_mid = settings_theme_reveal_ease(1180, 1000)
+        let p_end = settings_theme_reveal_ease(1420, 1000)
+        if p0 < 0.02 || p0 > 0.05 || p_mid < 0.45 || p_mid > 0.65 || p_end != 1.0 { return false }
+
+        // Trace headless GL FBO capture_old -> theme_replace -> capture_new -> present -> finish!
+        let win = GlSys.trace_window().to_u64()
+        if win == 0 { return false }
+        let h_gl = verify_headless_host(20, .Settings)
+        h_gl.scrim.handle = 1
+        h_gl.scrim.width = 1024
+        h_gl.scrim.height = 734
+        h_gl.scrim.mapped = true
+        h_gl.scrim.last_width = 1024
+        h_gl.scrim.last_height = 734
+        h_gl.configured = .Some((1024, 734))
+        h_gl.renderer.gl_win = win
+        h_gl.renderer.phys_w = 2048
+        h_gl.renderer.phys_h = 1468
+        s.model.theme = verify_theme(VERIFY_COLORS, "")
+        h_gl.scrim.last_rgb = s.model.theme.menu.scrim.rgb
+        h_gl.scrim.last_alpha_byte = (std.num.clamp(s.model.theme.menu.scrim.alpha, 0.0, 1.0) * 255.0 + 0.5).to_u32()
+        s.hosts.push(move h_gl)
+
+        // Initial draw populates cached panel VBO so capture_old has live geometry.
+        let out0 = s.outputs[0]
+        let idx = s.hosts.len() - 1
+        if !draw_host(mut s.hosts[idx], out0, 0, 0, true, mut s.painter, s.model, s.input, s.wallpapers) {
+            s.hosts[idx].scrim.handle = 0
+            remove_kind(mut s, .Settings)
+            let _ = GlSys.trace_window_end()
+            return false
+        }
+
+        // Reduce motion ON must skip circular reveal completely.
+        s.model.labwc_style.animations = false
+        settings_theme_reveal_begin(mut s, 0x4ea1f3)
+        if s.model.settings.theme_reveal_active {
+            s.hosts[idx].scrim.handle = 0
+            remove_kind(mut s, .Settings)
+            let _ = GlSys.trace_window_end()
+            return false
+        }
+
+        // Reduce motion OFF captures old frame and activates 420 ms circular reveal from tapped card center.
+        s.model.labwc_style.animations = true
+        s.model.settings.theme_reveal_cx = 760.0
+        s.model.settings.theme_reveal_cy = 240.0
+        s.model.settings.theme_reveal_has_tap = true
+        settings_theme_reveal_begin(mut s, 0x4ea1f3)
+        if !s.model.settings.theme_reveal_active || s.model.settings.theme_reveal_cx != 760.0 || s.model.settings.theme_reveal_cy != 240.0 {
+            s.hosts[idx].scrim.handle = 0
+            remove_kind(mut s, .Settings)
+            let _ = GlSys.trace_window_end()
+            return false
+        }
+
+        // Apply new light theme and render Frame 0 (capture_new + circular present), mid-frame (180ms), and settle (420ms).
+        s.model.theme = verify_theme(VERIFY_LATTE, "")
+        s.hosts[idx].scrim.last_rgb = s.model.theme.menu.scrim.rgb
+        s.hosts[idx].scrim.last_alpha_byte = (std.num.clamp(s.model.theme.menu.scrim.alpha, 0.0, 1.0) * 255.0 + 0.5).to_u32()
+        let ok = draw_host(mut s.hosts[idx], out0, 0, 0, true, mut s.painter, s.model, s.input, s.wallpapers)
+            && s.hosts[idx].theme_reveal_live && s.hosts[idx].theme_reveal_new_ready
+        let t0 = s.model.settings.theme_reveal_start_ms
+        ok = ok && overlay_frame(mut s.model, .Settings, t0 + 180) && s.model.settings.theme_reveal_active
+            && s.model.settings.theme_reveal_progress > 0.45 && s.model.settings.theme_reveal_progress < 0.65
+            && draw_host(mut s.hosts[idx], out0, 0, 0, true, mut s.painter, s.model, s.input, s.wallpapers)
+        ok = ok && overlay_frame(mut s.model, .Settings, t0 + SETTINGS_THEME_REVEAL_MS) && !s.model.settings.theme_reveal_active
+            && draw_host(mut s.hosts[idx], out0, 0, 0, true, mut s.painter, s.model, s.input, s.wallpapers)
+            && !s.hosts[idx].theme_reveal_live && !s.hosts[idx].theme_reveal_new_ready
+        s.hosts[idx].scrim.handle = 0
+        remove_kind(mut s, .Settings)
+        let _ = GlSys.trace_window_end()
+        ok
     }
 }

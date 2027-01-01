@@ -115,9 +115,10 @@ priv fn write_center_note(path: str, open: bool) needs { std.sys.Fs, OsSys } {
     }
 }
 
-pub fn write_center_notes(opts: Options, control: bool, notifications: bool) needs { std.sys.Fs, OsSys } {
+pub fn write_center_notes(opts: Options, control: bool, notifications: bool, settings: bool = false) needs { std.sys.Fs, OsSys } {
     write_center_note(std.path.join(opts.runtime, "omarchy-control-center-open"), control)
     write_center_note(std.path.join(opts.runtime, "omarchy-notification-center-open"), notifications)
+    write_center_note(std.path.join(opts.runtime, "omarchy-settings-open"), settings)
 }
 
 pub fn write_ready_markers(opts: Options, startup: bool) needs { std.sys.Env, std.sys.Fs, OsSys } {

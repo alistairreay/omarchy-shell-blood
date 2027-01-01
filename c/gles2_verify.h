@@ -359,11 +359,25 @@ static void trace_tex_delete(int n, const GLuint *ids)
         ++trace.thumb_deleted;
     }
 }
+static void trace_gen_fb(int n, GLuint *ids)
+{
+    for (int i = 0; i < n; ++i) ids[i] = 50 + (GLuint)i;
+}
+static void trace_del_fb(int n, const GLuint *ids) { (void)n; (void)ids; }
+static void trace_bind_fb(GLenum target, GLuint id) { (void)target; (void)id; }
+static void trace_fb_tex2d(GLenum target, GLenum att, GLenum textarget, GLuint tex, int level)
+{
+    (void)target; (void)att; (void)textarget; (void)tex; (void)level;
+}
+static GLenum trace_check_fb(GLenum target) { (void)target; return GL_FRAMEBUFFER_COMPLETE; }
 static void install_trace(void)
 {
     gl = (Graphics){
         .glTexParameteri = trace_param, .glPixelStorei = trace_store, .glActiveTexture = trace_uint,
         .glTexImage2D = trace_image, .glTexSubImage2D = trace_region,
+        .glGenFramebuffers = trace_gen_fb, .glDeleteFramebuffers = trace_del_fb,
+        .glBindFramebuffer = trace_bind_fb, .glFramebufferTexture2D = trace_fb_tex2d,
+        .glCheckFramebufferStatus = trace_check_fb,
         .glGetError = trace_error, .glViewport = trace_view, .glColorMask = trace_mask,
         .glClearColor = trace_color, .glClear = trace_uint, .glEnable = trace_enable,
         .glDisable = trace_disable, .glScissor = trace_scissor, .glUseProgram = trace_program, .glGenTextures = trace_tex_gen, .glDeleteTextures = trace_tex_delete,
@@ -415,6 +429,10 @@ uint64_t omarchy_gl_trace_window(void)
     w->shared->context = w->shared;
     w->shared->quad_ebo = 7;
     w->shared->atlas_filter = GL_NEAREST;
+    w->shared->reveal_prog = 20;
+    w->shared->reveal_quad_vbo = 21;
+    w->shared->reveal_u_size = 2;
+    w->shared->reveal_u_center = 2;
     for (int i = 0; i < PROGRAM_COUNT; ++i)
         w->shared->programs[i] = (Program){i+1,0,textured(i) ? 1 : -1,generation,2,3,4};
     return HANDLE(w);

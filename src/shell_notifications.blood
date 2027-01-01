@@ -230,9 +230,23 @@ priv fn center_dismiss(mut m: Model, id: u64) {
 }
 
 priv fn overlay_frame(mut m: Model, kind: SurfaceKind, now: u64) -> bool {
-    if kind == .Settings && m.settings.reveal.active {
-        let _ = ease_tick(mut m.settings.reveal,now)
-        return true
+    if kind == .Settings {
+        let dirty = false
+        if m.settings.reveal.active {
+            let _ = ease_tick(mut m.settings.reveal,now)
+            dirty = true
+        }
+        if m.settings.theme_reveal_active {
+            let elapsed = std.num.max(now, m.settings.theme_reveal_start_ms) - m.settings.theme_reveal_start_ms
+            if elapsed >= SETTINGS_THEME_REVEAL_MS {
+                m.settings.theme_reveal_active = false
+                m.settings.theme_reveal_progress = 1.0
+            } else {
+                m.settings.theme_reveal_progress = settings_theme_reveal_ease(now, m.settings.theme_reveal_start_ms)
+            }
+            dirty = true
+        }
+        return dirty
     }
     if kind == .Control {
         let elapsed = std.num.max(now,m.control.last)-m.control.last
@@ -440,13 +454,16 @@ priv fn note_motion(mut s: Shell, mut p: Press, x: f32, y: f32, stamp: u64)
         p.vy = (y-p.y)*rate
         p.stamp = stamp
     }
-    if p.kind == .Control || (p.kind == .Bar && !s.bottom && p.start_x >= s.model.home.w*(2.0/3.0)) {
+    let top_pull = top_pull_contact(s, p)
+    if p.kind == .Control || (top_pull && p.start_x >= s.model.home.w*(2.0/3.0)) {
         return control_motion(mut s,mut p,dx,dy)
     }
-    if p.kind == .Bar {
-        if s.bottom || p.start_x >= s.model.home.w*(2.0/3.0) || (dy <= 0.0 && p.drag == .Idle) { return }
+    if top_pull {
+        if p.start_x >= s.model.home.w*(2.0/3.0) || (dy <= 0.0 && p.drag == .Idle) { return }
         if p.drag == .Idle {
-            if std.f32.abs(dx) > dy || dy < 9.0 { return }
+            if dy < 9.0 || dy < std.f32.abs(dx) * 0.75 { return }
+            p.hit = .None
+            p.cancelled = true
             panel_mode(mut s,.Notif,.Open)
             p.drag = .Pull
             p.origin = 0.0
@@ -498,13 +515,26 @@ priv fn note_lift(mut s: Shell, p: Press, stamp: u64) -> bool needs { OsSys } {
     let vy = if fresh { p.vy } else { 0.0 }
     if p.drag == .Control {
         let span = control_pull_span(s)
-        let keep = vy > 400.0 || (vy > -400.0 && s.model.control.reveal.pos > 0.4)
+        let opening = top_pull_contact(s, p)
+        let keep = if opening {
+            vy > 240.0 || (vy > -300.0 && s.model.control.reveal.pos > 0.22)
+        } else {
+            vy > 400.0 || (vy > -400.0 && s.model.control.reveal.pos > 0.4)
+        }
         let rm = shell_reduce_motion_active(s.model.low_power, s.model.labwc_style)
         control_snap(mut s.model.control,keep,vy/span,now,rm)
         shell_dirty(mut s,.Control)
         return true
     }
-    if p.drag == .Pull { center_lift(mut s.model.notes.center,vy,s.model.home.h,now,shell_reduce_motion_active(s.model.low_power, s.model.labwc_style)) }
+    if p.drag == .Pull {
+        let rm = shell_reduce_motion_active(s.model.low_power, s.model.labwc_style)
+        if top_pull_contact(s, p) {
+            let keep = vy > 240.0 || (vy > -300.0 && s.model.notes.center.reveal.pos > 0.22)
+            center_snap(mut s.model.notes.center,keep,vy/std.f32.max(1.0,s.model.home.h),now,rm)
+        } else {
+            center_lift(mut s.model.notes.center,vy,s.model.home.h,now,rm)
+        }
+    }
     if p.drag == .Swipe {
         if p.kind == .Toast { swipe_release(mut s.model.notes.swipe,vx,vy,now) }
         else { swipe_release(mut s.model.notes.center.swipe,vx,0.0,now) }

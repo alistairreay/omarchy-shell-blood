@@ -195,8 +195,8 @@ pub fn parse_ipc_record(record: str) -> Option<IpcCommand> {
             _ => return .None,
         },
         "omarchy.overview" => match method {
-            "opened" => .OverviewChanged(true),
-            "closed" => .OverviewChanged(false),
+            "opened" | "open" | "show" => .OverviewChanged(true),
+            "closed" | "close" | "hide" => .OverviewChanged(false),
             _ => return .None,
         },
         "omarchy.osk" if method == "status" => .OskStatus,

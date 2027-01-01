@@ -69,6 +69,8 @@ priv fn settings_preview(slug: str, t: Theme, bg_path: str = "") -> ThemePreview
         swatches:[c.accent,c.red,c.green,c.yellow,c.blue,c.magenta,c.cyan],is_light:c.mode == .Light }
 }
 
+pub const SETTINGS_THEME_REVEAL_MS: u64 = 420
+
 pub struct SettingsState {
     pub page: SettingsPage = .Theme,
     pub narrow_list: bool = true,
@@ -91,6 +93,13 @@ pub struct SettingsState {
     priv memory: MonitorSample = MonitorSample {}, priv total: u64 = 0, priv avail: u64 = 0,
     priv revision: u64 = 0,
     priv reveal: EaseTrack = EaseTrack { value:1.0 },
+    pub theme_reveal_active: bool = false,
+    pub theme_reveal_start_ms: u64 = 0,
+    pub theme_reveal_progress: f32 = 0.0,
+    pub theme_reveal_cx: f32 = 0.0,
+    pub theme_reveal_cy: f32 = 0.0,
+    pub theme_reveal_accent: u32 = 0,
+    pub theme_reveal_has_tap: bool = false,
 }
 
 priv const SETTINGS_TZ_COUNT: u64 = 15
