@@ -88,6 +88,7 @@ priv struct Host {
     priv scrim: PanelScrim = PanelScrim {},
     priv power_menu: bool = false,
     priv clock_panel: bool = false,
+    priv omarchy_menu: bool = false,
     priv reply_level: u32 = 0,
     priv reply_kb: u32 = WL_KB_NONE,
     priv id: u64,
@@ -214,6 +215,8 @@ priv struct Shell {
     priv vk: VirtualKeyboard = vkbd_new(),
     priv dictation: DictationRuntime = dictation_runtime_new(),
     priv osk_auto_opened: bool = false,
+    priv haptic_checked: bool = false,
+    priv haptic_available: bool = false,
     priv commands: Vec<Vec<str>> = [],
     priv requests: Vec<DeviceRequest> = [],
     priv pending_wifi: Option<Vec<WifiNetwork>> = .None,
@@ -500,6 +503,16 @@ priv fn panel_dimensions(kind: SurfaceKind, model: Model) -> (u32,u32,u32) {
         return (if phone { w } else { std.num.min(w,cap) },h,WL_ANCHOR_TOP | WL_ANCHOR_BOTTOM)
     }
     if phone { return (w,h,WL_ANCHOR_TOP | WL_ANCHOR_LEFT | WL_ANCHOR_RIGHT) }
+    if model.omarchy_menu.open {
+        let want_w = std.num.min(w, if w >= h { 464u32 } else { 424u32 })
+        if model.osk.visible {
+            let reserve = theme_bar_height(model.theme) + osk_height(model).to_u32() + 12
+            let avail = if h > reserve + 180 { h - reserve } else { 180u32 }
+            return (want_w, avail, WL_ANCHOR_TOP)
+        }
+        let want_h = std.num.min(h, std.num.max(220u32, (h * 76) / 100 + 24))
+        return (want_w, want_h, 0)
+    }
     if model.clock_panel { return (std.num.min(w,540),std.num.min(h,468),0) }
     if model.power_menu { return (std.num.min(w,320),std.num.min(h,320),0) }
     (388,std.num.min(h,theme_bar_height(model.theme)+592),WL_ANCHOR_TOP | WL_ANCHOR_RIGHT)
@@ -604,7 +617,8 @@ priv fn open_panel_host(mut s: Shell, kind: SurfaceKind) needs { WlSys, GlSys, O
         let scale = output.scale.to_u32()
         if h.output == output.name && compact == (s.shm != 0 && s.viewporter != 0)
             && (!compact || (h.renderer.phys_w == w*scale && h.renderer.phys_h == height*scale))
-            && h.power_menu == s.model.power_menu && h.clock_panel == s.model.clock_panel && h.role is .Layer(proxy) {
+            && h.power_menu == s.model.power_menu && h.clock_panel == s.model.clock_panel
+            && h.omarchy_menu == s.model.omarchy_menu.open && h.role is .Layer(proxy) {
             h.reply_level = panel_layer_for(kind, s.model)
             configure_scrim(h.scrim,h.reply_level,kind,s.model)
             configure_layer(proxy,h.surface,kind,s.bottom,s.model,true,compact)
@@ -681,6 +695,7 @@ priv fn configure_layer(layer_proxy: u64, surface: u64, kind: SurfaceKind, at_bo
     }
     let kb = layer_keyboard(kind,model,false)
     let top: i32 = if kind == .Toast { height.to_i32() + 8 }
+        else if compact && kind == .Control && model.omarchy_menu.open && model.osk.visible { height.to_i32() + 4 }
         else if !compact && kind == .Settings && !at_bottom { height.to_i32() }
         else { 0 }
     if kind == .Launcher {
@@ -721,7 +736,8 @@ priv fn create_host(mut s: Shell, kind: SurfaceKind, index: u64) needs { WlSys }
     }
     let role: SurfaceRole = if session_role { .SessionLock(proxy) } else { .Layer(proxy) }
     s.hosts.push(move Host {
-        scrim, power_menu: s.model.power_menu, clock_panel: s.model.clock_panel, reply_level: panel_layer_for(kind, s.model),
+        scrim, power_menu: s.model.power_menu, clock_panel: s.model.clock_panel,
+        omarchy_menu: s.model.omarchy_menu.open, reply_level: panel_layer_for(kind, s.model),
         reply_kb: layer_keyboard(kind,s.model,false),
         id: s.serial, output: output.name, kind, surface, role, renderer: surface_renderer_new(),
     })
@@ -741,6 +757,19 @@ priv fn osk_visibility_changed(mut s: Shell) needs { WlSys, OsSys, std.sys.Fs } 
     }
     sync_launcher_position(s)
     sync_osd_position(s)
+    if s.model.omarchy_menu.open {
+        for h in mut s.hosts {
+            if h.kind == .Control && h.role is .Layer(proxy) && proxy != 0 {
+                let compact = h.scrim.handle != 0
+                if compact {
+                    let (cw, ch, _) = panel_dimensions(.Control, s.model)
+                    h.awaiting_configure = h.configured != .Some((cw, ch))
+                    h.hits.clear()
+                }
+                configure_layer(proxy, h.surface, .Control, s.bottom, s.model, true, compact)
+            }
+        }
+    }
     reply_layers(mut s)
     shell_dirty(mut s,.Control)
     shell_dirty(mut s,.Notif)
@@ -764,6 +793,8 @@ priv fn osk_open(mut s: Shell) needs { WlSys, OsSys, std.sys.Fs } {
     home_prepare_layout(mut s.model,mut s.input,.None,s.outputs[0])
     let pos = s.model.osk.reveal.pos
     s.model.osk = osk_state_default()
+    s.model.osk.theme = s.model.osk_theme
+    s.model.osk.layout = s.model.osk_layout
     s.model.osk.visible = true
     s.model.osk.reveal = spring_start_motion(s.model.osk.reveal,pos,1.0,0.0,shell_reduce_motion_active(s.model.low_power, s.model.labwc_style))
     s.model.osk.frame_ms = OsSys.monotonic_ms()
@@ -782,6 +813,8 @@ priv fn osk_finish_close(mut s: Shell) needs { WlSys, GlSys } {
     remove_kind(mut s,.Osk)
     vkbd_destroy(mut s.vk)
     s.model.osk = osk_state_default()
+    s.model.osk.theme = s.model.osk_theme
+    s.model.osk.layout = s.model.osk_layout
     s.model.dictation = dictation_view_default()
     s.osk_auto_opened = false
 }
@@ -906,6 +939,11 @@ priv fn close_panel_kind(mut s: Shell, kind: SurfaceKind) needs { std.sys.Fs, Os
     if kind == .Settings {
         s.power_poll_at = 0
         settings_theme_reveal_cancel(mut s)
+        if !s.pending_theme_cmd.is_empty() {
+            let slug = std.mem.take(mut s.pending_theme_cmd)
+            s.pending_theme_cmd_at = 0
+            shell_spawn(mut s, move ["omarchy-theme-set", "--from-shell", move slug])
+        }
         thumb_reset(mut s)
         s.model.settings.reveal = EaseTrack { value:1.0 }
         s.model.settings.nav_scroll_y = 0.0
@@ -923,6 +961,11 @@ priv fn close_panel_kind(mut s: Shell, kind: SurfaceKind) needs { std.sys.Fs, Os
         s.model.power_menu = false
         s.model.clock_panel = false
         s.model.clock_browsing = .None
+        s.model.omarchy_menu.open = false
+        s.model.omarchy_menu.query = ""
+        s.model.omarchy_menu.stack.clear()
+        s.model.omarchy_menu.scroll_y = 0.0
+        s.model.omarchy_menu.selected = 0
         s.model.control = ControlState {}
         if !settings_visible(s, .Wifi) { s.model.wifi_modal.reset_on_close() }
         if !settings_visible(s, .Bluetooth) { s.model.bt_modal.reset_on_close() }
@@ -953,13 +996,13 @@ priv fn close_all_panels(mut s: Shell) needs { std.sys.Fs, OsSys, WlSys, GlSys }
     }
 }
 
-priv fn panel_mode(mut s: Shell, kind: SurfaceKind, mode: IpcMode, power_menu: bool = false, clock_panel: bool = false)
+priv fn panel_mode(mut s: Shell, kind: SurfaceKind, mode: IpcMode, power_menu: bool = false, clock_panel: bool = false, omarchy_menu: bool = false)
     needs { std.sys.Fs, OsSys, WlSys, GlSys } {
     if s.locked || s.quit || s.outputs.is_empty() || !surface_kind_is_panel(kind) { return }
     if kind == .Launcher { return shell_search(mut s,mode) }
     if mode != .Close && home_keyboard(s.model.home) { shell_home_close(mut s) }
     if kind == .Control && mode != .Close && shell_has(s,kind)
-        && (s.model.power_menu != power_menu || s.model.clock_panel != clock_panel) {
+        && (s.model.power_menu != power_menu || s.model.clock_panel != clock_panel || s.model.omarchy_menu.open != omarchy_menu) {
         close_panel_kind(mut s, .Control)
     }
     if shell_has(s, kind) {
@@ -1010,9 +1053,10 @@ priv fn panel_mode(mut s: Shell, kind: SurfaceKind, mode: IpcMode, power_menu: b
     }
     s.model.power_menu = power_menu
     s.model.clock_panel = clock_panel
+    s.model.omarchy_menu.open = omarchy_menu
     open_panel_host(mut s,kind)
     let _ = WlSys.flush(c_u64(s.display))
-    if kind == .Control { s.refresh_hardware = true }
+    if kind == .Control && !omarchy_menu { s.refresh_hardware = true }
     if s.failure.is_empty() {
         write_center_notes(s.opts, shell_has(s, .Control), shell_has(s, .Notif), shell_has(s, .Settings))
     }
@@ -1250,7 +1294,9 @@ priv struct PanelKey {
     priv glyph_gen: u64, priv glyph_rev: u64, priv glyph_height: u32,
     priv icon_gen: u64, priv icon_rev: u64, priv shaders: u64, priv catalog: u64,
     priv feedback: Feedback, priv page: u64, priv control_view: ControlView,
-    priv confirm: u8, priv power_menu: bool, priv clock_panel: bool, priv clock_browse_y: i32, priv clock_browse_m: i32, priv shift: f32,
+    priv confirm: u8, priv power_menu: bool, priv clock_panel: bool, priv omarchy_menu: bool,
+    priv omarchy_menu_rev: u64, priv omarchy_menu_scroll: f32,
+    priv clock_browse_y: i32, priv clock_browse_m: i32, priv shift: f32,
     priv osk: bool, priv awake: bool, priv dnd: bool, priv window_mode: WindowMode,
     priv scroll: f32, priv reply_id: u64, priv stack: bool,
 }
@@ -1280,6 +1326,8 @@ priv fn panel_key(host: Host, m: Model, p: Painter, w: u32, h: u32, scale: i32, 
         icon_gen:icon_texture_generation(m.icons), icon_rev:m.icons.revision, shaders:GlSys.shader_generation().to_u64(), catalog:m.catalog_revision,
         feedback, page:m.page, control_view:m.control_view, confirm:m.control.confirm,
         power_menu:m.power_menu, clock_panel:m.clock_panel,
+        omarchy_menu:m.omarchy_menu.open, omarchy_menu_rev:m.omarchy_menu.revision,
+        omarchy_menu_scroll:m.omarchy_menu.scroll_y,
         clock_browse_y:if m.clock_browsing is .Some(b) { b.0 } else { 0 },
         clock_browse_m:if m.clock_browsing is .Some(b) { b.1 } else { 0 },
         shift:m.control.subpage_track.value, osk:m.osk.visible,
@@ -1296,7 +1344,9 @@ priv fn panel_same_layout(snapshot: PanelSnapshot, key: PanelKey, m: Model) -> b
         && old.separate_scrim == key.separate_scrim && old.output_w == key.output_w && old.output_h == key.output_h
         && old.shaders == key.shaders && old.glyph_gen == key.glyph_gen && old.glyph_height == key.glyph_height
         && old.icon_gen == key.icon_gen && old.control_view == key.control_view && old.confirm == key.confirm
-        && old.power_menu == key.power_menu && old.clock_panel == key.clock_panel && old.shift == key.shift && old.page == key.page
+        && old.power_menu == key.power_menu && old.clock_panel == key.clock_panel
+        && old.omarchy_menu == key.omarchy_menu && old.omarchy_menu_rev == key.omarchy_menu_rev
+        && old.omarchy_menu_scroll == key.omarchy_menu_scroll && old.shift == key.shift && old.page == key.page
         && old.settings_page == key.settings_page && old.settings_list == key.settings_list
         && old.settings_scroll == key.settings_scroll && old.scroll == key.scroll && old.reply_id == key.reply_id
         && old.stack == key.stack && old.osk == key.osk && snapshot.module == m.control_module
@@ -1448,7 +1498,7 @@ priv fn draw_osk(mut host: Host, display: u64, compositor: u64, software: bool,
     host.osk_dy = pose.dy
     WlSys.surface_frame(c_u64(host.surface),c_u64(host.id))
     if !surface_panel(mut host.renderer,mut p,m.icons,pose,scale,capture,
-        if moving { .None } else { .Some(theme_osk_background(m.theme)) }) { return false }
+        if moving { .None } else { .Some(osk_deck_background(m.theme, m.osk.theme)) }) { return false }
     host.presented = true
     host.dirty = false
     host.waiting = true
@@ -2313,12 +2363,320 @@ priv fn osk_pop_word(mut text: str) {
     text = prefix.to_owned()
 }
 
-priv fn osk_delete_word(mut s: Shell) needs { WlSys,OsSys } {
+// Zero-overhead optional feedbackd haptic hook: probes hardware once, then
+// returns immediately with zero syscalls or forks on non-vibrator devices (iPad 3).
+priv fn osk_haptic_tap(mut s: Shell) needs { std.sys.Env, std.sys.Fs, OsSys } {
+    if !s.haptic_checked {
+        s.haptic_checked = true
+        let forced = shell_env("OMARCHY_OSK_HAPTICS") == "1"
+        let has_vib = forced || (std.sys.Fs.exists("/sys/class/leds/vibrator") ?? false)
+        s.haptic_available = has_vib && menu_cmd_present("fbcli")
+    }
+    if !s.haptic_available || s.opts.self_test { return }
+    shell_spawn(mut s, move ["fbcli", "-E", "button-pressed"])
+}
+
+priv fn omarchy_menu_active(s: Shell) -> bool {
+    shell_has(s, .Control) && s.model.omarchy_menu.open && s.model.control.reveal.target > 0.0
+}
+
+priv fn omarchy_menu_card_height(s: Shell) -> f32 {
+    let oh = if s.model.home.h > 0.0 { s.model.home.h } else { 768.0 }
+    let bar = theme_bar_height(s.model.theme).to_f32()
+    let avail = std.f32.max(136.0, oh - bar - if s.model.osk.visible { osk_height(s.model) + 20.0 } else { 24.0 })
+    let cap_frac = if oh <= 800.0 { 0.74f32 } else { 0.68f32 }
+    let max_h = std.f32.min(oh * cap_frac, avail)
+    menu_modal_height(s.model.omarchy_menu.visible.len(), max_h)
+}
+
+priv fn omarchy_menu_sync(mut s: Shell) needs { std.sys.Fs, OsSys } {
+    omarchy_menu_refresh_visible(mut s.model.omarchy_menu, s.model.hw)
+    let card_h = omarchy_menu_card_height(s)
+    menu_sync_scroll(mut s.model.omarchy_menu, s.model.omarchy_menu.visible.len(), card_h)
+    shell_dirty(mut s, .Control)
+}
+
+priv fn shell_omarchy_menu(mut s: Shell, mode: IpcMode, raw_route: str)
+    needs { std.sys.Env, std.sys.Fs, OsSys, WlSys, GlSys } {
+    if s.locked || s.quit || s.outputs.is_empty() { return }
+    s.model.omarchy_menu.path_env = shell_env("PATH")
+    s.model.omarchy_menu.home_dir = shell_env("HOME")
+    s.model.omarchy_menu.xdg_state = shell_env("XDG_STATE_HOME")
+    if !s.model.omarchy_menu.loaded {
+        s.model.omarchy_menu.entries = load_omarchy_menu_entries()
+        s.model.omarchy_menu.loaded = true
+    }
+    let target = menu_resolve_route(s.model.omarchy_menu.entries, raw_route)
+    if mode == .Close {
+        if omarchy_menu_active(s) { control_close(mut s) }
+        return
+    }
+    if mode == .Toggle && omarchy_menu_active(s) && s.model.omarchy_menu.route == target {
+        control_close(mut s)
+        return
+    }
+    s.model.omarchy_menu.route = move target
+    s.model.omarchy_menu.stack.clear()
+    s.model.omarchy_menu.query = ""
+    s.model.omarchy_menu.selected = 0
+    s.model.omarchy_menu.scroll_y = 0.0
+    omarchy_menu_refresh_visible(mut s.model.omarchy_menu, s.model.hw)
+    let card_h = omarchy_menu_card_height(s)
+    menu_sync_scroll(mut s.model.omarchy_menu, s.model.omarchy_menu.visible.len(), card_h)
+    panel_mode(mut s, .Control, .Open, false, false, true)
+    s.model.control_view = .Main
+    s.model.control_module = ""
+    s.model.control.subpage_track = EaseTrack {}
+    control_clear_hits(mut s)
+    shell_dirty(mut s, .Control)
+}
+
+priv fn shell_omarchy_menu_back(mut s: Shell) needs { std.sys.Env, std.sys.Fs, OsSys } {
+    if !omarchy_menu_active(s) { return }
+    if !s.model.omarchy_menu.query.is_empty() {
+        s.model.omarchy_menu.query = ""
+        s.model.omarchy_menu.selected = 0
+        s.model.omarchy_menu.scroll_y = 0.0
+        omarchy_menu_sync(mut s)
+        return
+    }
+    if (try s.model.omarchy_menu.stack.pop()) is .Ok(prev) {
+        s.model.omarchy_menu.route = move prev
+        s.model.omarchy_menu.selected = 0
+        s.model.omarchy_menu.scroll_y = 0.0
+        omarchy_menu_sync(mut s)
+        return
+    }
+    if s.model.omarchy_menu.route != "root" {
+        let parent = menu_parent_id(s.model.omarchy_menu.route)
+        s.model.omarchy_menu.route = if parent.is_empty() { "root" } else { move parent }
+        s.model.omarchy_menu.selected = 0
+        s.model.omarchy_menu.scroll_y = 0.0
+        omarchy_menu_sync(mut s)
+        return
+    }
+    control_close(mut s)
+}
+
+priv fn shell_omarchy_menu_move(mut s: Shell, delta: i32) {
+    let n = s.model.omarchy_menu.visible.len()
+    if n == 0 { return }
+    let next = if delta < 0 {
+        if s.model.omarchy_menu.selected == 0 { n - 1 } else { s.model.omarchy_menu.selected - 1 }
+    } else {
+        (s.model.omarchy_menu.selected + 1) % n
+    }
+    s.model.omarchy_menu.selected = next
+    let card_h = omarchy_menu_card_height(s)
+    menu_sync_scroll(mut s.model.omarchy_menu, n, card_h)
+    s.model.omarchy_menu.revision += 1
+    shell_dirty(mut s, .Control)
+}
+
+priv fn shell_omarchy_menu_scroll(mut s: Shell, offset: f32) {
+    let card_h = omarchy_menu_card_height(s)
+    let list_h = std.f32.max(1.0, card_h - MENU_HEADER_H - MENU_PAD_BOTTOM)
+    let max_sc = std.f32.max(0.0, s.model.omarchy_menu.visible.len().to_f32() * MENU_ROW_H - list_h)
+    s.model.omarchy_menu.max_scroll = max_sc
+    let next = std.num.clamp(offset, 0.0, max_sc)
+    if next == s.model.omarchy_menu.scroll_y { return }
+    s.model.omarchy_menu.scroll_y = next
+    s.model.omarchy_menu.revision += 1
+    shell_dirty(mut s, .Control)
+}
+
+priv fn shell_omarchy_menu_type(mut s: Shell, ch: u32) needs { std.sys.Env, std.sys.Fs, OsSys } {
+    if ch == 0 {
+        if s.model.omarchy_menu.query.is_empty() {
+            shell_omarchy_menu_back(mut s)
+            return
+        }
+        pop_last_char(mut s.model.omarchy_menu.query)
+    } else if s.model.omarchy_menu.query.len() < 64 {
+        std.text.push_scalar(mut s.model.omarchy_menu.query, ch)
+    } else {
+        return
+    }
+    s.model.omarchy_menu.selected = 0
+    s.model.omarchy_menu.scroll_y = 0.0
+    omarchy_menu_sync(mut s)
+}
+
+priv fn menu_command_needs_terminal(cmd: str) -> bool {
+    let c = cmd.trim()
+    if c.is_empty() || c.starts_with("omarchy-launch-") || c.starts_with("omarchy-shell ")
+        || c.starts_with("omarchy-toggle-") || c.starts_with("omarchy-bar ")
+        || c.starts_with("omarchy-system") || c.starts_with("systemctl ")
+        || c.starts_with("foot ") || c.starts_with("uwsm-app ") {
+        return false
+    }
+    c.starts_with("omarchy-update") || c.starts_with("omarchy-install-")
+        || c.starts_with("omarchy-remove-") || c.starts_with("omarchy-setup-")
+        || c.starts_with("omarchy-refresh-") || c.starts_with("omarchy-restart-")
+        || c.starts_with("omarchy-channel-") || c.starts_with("omarchy-drive-")
+        || c.starts_with("omarchy-pkg-") || c == "passwd"
+}
+
+priv fn shell_omarchy_menu_activate(mut s: Shell, mut worker: HwWorker, entry_idx: u64)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, OsSys, WlSys, GlSys } {
+    let entry = s.model.omarchy_menu.entries.get_cloned(entry_idx) ?? return
+    match entry.kind {
+        .Submenu => {
+            s.model.omarchy_menu.stack.push(s.model.omarchy_menu.route.clone())
+            s.model.omarchy_menu.route = entry.id.clone()
+            s.model.omarchy_menu.query = ""
+            s.model.omarchy_menu.selected = 0
+            s.model.omarchy_menu.scroll_y = 0.0
+            omarchy_menu_sync(mut s)
+            return
+        },
+        .Link => {
+            let resolved = menu_resolve_route(s.model.omarchy_menu.entries, entry.target)
+            if resolved == "root" { s.model.omarchy_menu.stack.clear() }
+            else { s.model.omarchy_menu.stack.push(s.model.omarchy_menu.route.clone()) }
+            s.model.omarchy_menu.route = move resolved
+            s.model.omarchy_menu.query = ""
+            s.model.omarchy_menu.selected = 0
+            s.model.omarchy_menu.scroll_y = 0.0
+            omarchy_menu_sync(mut s)
+            return
+        },
+        .Provider => {
+            if entry.provider == "apps" {
+                close_panel_kind(mut s, .Control)
+                shell_search(mut s, .Open)
+                return
+            }
+            if entry.provider == "fonts" {
+                close_panel_kind(mut s, .Control)
+                shell_settings(mut s, .Open, "appearance")
+                return
+            }
+        },
+        .Action => (),
+    }
+    // Native shell fast paths for common Omarchy Menu items.
+    match entry.id {
+        "system.lock" => {
+            close_panel_kind(mut s, .Control)
+            shell_lock(mut s)
+            return
+        },
+        "system.about" => {
+            close_panel_kind(mut s, .Control)
+            shell_settings(mut s, .Open, "about")
+            return
+        },
+        "system.logout" | "system.reboot" | "system.shutdown" | "system.suspend" => {
+            let code = match entry.id {
+                "system.logout" => POWER_LOGOUT,
+                "system.reboot" => POWER_REBOOT,
+                "system.suspend" => POWER_SUSPEND,
+                _ => POWER_POWEROFF,
+            }
+            s.model.omarchy_menu.open = false
+            s.model.power_menu = true
+            s.model.control.confirm = code
+            control_clear_hits(mut s)
+            return
+        },
+        "appearance.theme" => {
+            close_panel_kind(mut s, .Control)
+            shell_settings(mut s, .Open, "theme")
+            return
+        },
+        "appearance.background" => {
+            close_panel_kind(mut s, .Control)
+            shell_settings(mut s, .Open, "background")
+            return
+        },
+        "appearance.icons" => {
+            close_panel_kind(mut s, .Control)
+            shell_settings(mut s, .Open, "appearance")
+            return
+        },
+        "appearance.top-bar.background.opaque" => {
+            close_panel_kind(mut s, .Control)
+            shell_set_bar(mut s, .Opaque)
+            return
+        },
+        "appearance.top-bar.background.glassy" => {
+            close_panel_kind(mut s, .Control)
+            shell_set_bar(mut s, .Glassy)
+            return
+        },
+        "appearance.top-bar.background.clear" => {
+            close_panel_kind(mut s, .Control)
+            shell_set_bar(mut s, .Transparent)
+            return
+        },
+        "setup.wifi" | "setup.network" => {
+            close_panel_kind(mut s, .Control)
+            shell_settings(mut s, .Open, "wifi")
+            return
+        },
+        "setup.bluetooth" => {
+            close_panel_kind(mut s, .Control)
+            shell_settings(mut s, .Open, "bluetooth")
+            return
+        },
+        "setup.audio" => {
+            close_panel_kind(mut s, .Control)
+            shell_settings(mut s, .Open, "sound")
+            return
+        },
+        "setup.monitors" | "setup.display" => {
+            close_panel_kind(mut s, .Control)
+            shell_settings(mut s, .Open, "display")
+            return
+        },
+        "setup.power" => {
+            close_panel_kind(mut s, .Control)
+            shell_settings(mut s, .Open, "power")
+            return
+        },
+        "setup.datetime" | "update.timezone" => {
+            close_panel_kind(mut s, .Control)
+            shell_settings(mut s, .Open, "datetime")
+            return
+        },
+        "learn.keybindings" => {
+            close_panel_kind(mut s, .Control)
+            shell_settings(mut s, .Open, "shortcuts")
+            return
+        },
+        "update.process.shell" => {
+            close_panel_kind(mut s, .Control)
+            shell_spawn(mut s, move ["omarchy-restart-shell"])
+            return
+        },
+        _ => (),
+    }
+    close_panel_kind(mut s, .Control)
+    let cmd = entry.action.trim()
+    if cmd.is_empty() { return }
+    if menu_command_needs_terminal(cmd) {
+        if menu_cmd_present("omarchy-launch-floating-terminal-with-presentation") {
+            shell_spawn(mut s, move ["bash", "-lc", "omarchy-launch-floating-terminal-with-presentation $cmd"])
+        } else {
+            shell_spawn(mut s, move ["foot", "-e", "bash", "-lc", "$cmd; read -n 1 -s -r -p 'Press any key to close...'"])
+        }
+    } else {
+        shell_spawn(mut s, move ["bash", "-lc", move cmd])
+    }
+}
+
+priv fn osk_delete_word(mut s: Shell) needs { std.sys.Fs, WlSys, OsSys } {
     s.model.osk.last_committed_char = 0
     s.model.osk.last_space_ms = .None
     if s.model.notes.reply_id != 0 {
         osk_pop_word(mut s.model.notes.reply)
         notif_dirty(mut s)
+    } else if omarchy_menu_active(s) {
+        osk_pop_word(mut s.model.omarchy_menu.query)
+        s.model.omarchy_menu.selected = 0
+        s.model.omarchy_menu.scroll_y = 0.0
+        omarchy_menu_sync(mut s)
     } else if password_focused(s) {
         osk_pop_word(mut s.model.wifi_modal.password)
         shell_dirty(mut s,.Control)
@@ -2336,6 +2694,7 @@ priv fn osk_delete_word(mut s: Shell) needs { WlSys,OsSys } {
 priv fn osk_key(mut s: Shell, mut worker: HwWorker, original: OskKey, held: u32 = 0, exact: bool = false)
     needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, OsSys, WlSys, GlSys } {
     if s.locked || !s.model.osk.visible { return }
+    osk_haptic_tap(mut s)
     let key = original
     match key {
         .Hide => return osk_person(mut s,.Close),
@@ -2359,6 +2718,17 @@ priv fn osk_key(mut s: Shell, mut worker: HwWorker, original: OskKey, held: u32 
                 return
             }
         },
+        .LayoutToggle => {
+            let next: OskLayout = if s.model.osk.layout == .Standard { .Terminal } else { .Standard }
+            s.model.osk_layout = next
+            s.model.osk.layout = next
+            s.model.osk.fn_active = false
+            s.model.osk.page_two = false
+            if !s.opts.self_test { let _ = persist_keyboard_layout(next) }
+            s.model.settings.revision += 1
+            shell_dirty(mut s, .Settings)
+            return osk_relayout(mut s)
+        },
         .More | .Fn | .NumberRow | .Split => {
             if key == .More { s.model.osk.page_two = !s.model.osk.page_two }
             if key == .Fn { s.model.osk.fn_active = !s.model.osk.fn_active }
@@ -2373,7 +2743,7 @@ priv fn osk_key(mut s: Shell, mut worker: HwWorker, original: OskKey, held: u32 
         },
         .Shift => {
             osk_tap_shift(mut s.model.osk, OsSys.monotonic_ms())
-            return shell_dirty(mut s, .Osk)
+            return osk_relayout(mut s)
         },
         .Layer(layer) => {
             osk_set_layer(mut s.model.osk, layer)
@@ -2381,18 +2751,21 @@ priv fn osk_key(mut s: Shell, mut worker: HwWorker, original: OskKey, held: u32 
         },
         _ => (),
     }
-    let mods = held | osk_mods(s.model.osk)
-    if exact { mods = mods & ~MOD_SHIFT }
-    if key is .Char(c) && c >= 97 && c <= 122 && (mods & MOD_SHIFT) != 0 { key = .Char(c-32) }
-    let allowed = (mods & (MOD_CTRL | MOD_ALT | MOD_SUPER)) == 0 && !password_focused(s)
+    let mods = osk_effective_mods(s.model.osk, key, held, exact)
+    let held_shift = ((held | s.model.osk.held) & MOD_SHIFT) != 0
+    if key is .Char(c) && !exact {
+        let shifted = osk_shift_char(c, s.model.osk.shift, held_shift)
+        if shifted != c { key = .Char(shifted) }
+    }
+    let allowed = (mods & (MOD_CTRL | MOD_ALT | MOD_SUPER)) == 0 && !password_focused(s) && !omarchy_menu_active(s)
     let sentence = osk_sentence(mut s.model.osk,key,allowed,OsSys.monotonic_ms())
-    if osk_consume_oneshot(mut s.model.osk) { shell_dirty(mut s,.Osk) }
+    if osk_consume_oneshot(mut s.model.osk) { osk_relayout(mut s) }
     if sentence {
         osk_output(mut s,mut worker,.Backspace,0)
         osk_output(mut s,mut worker,.Char(46),0)
         osk_output(mut s,mut worker,.Space,0)
         s.model.osk.shift = .OneShot
-        shell_dirty(mut s,.Osk)
+        osk_relayout(mut s)
         return
     }
     osk_output(mut s,mut worker,key,mods)
@@ -2400,8 +2773,35 @@ priv fn osk_key(mut s: Shell, mut worker: HwWorker, original: OskKey, held: u32 
 
 priv fn osk_output(mut s: Shell,mut worker: HwWorker,key: OskKey,mods: u32)
     needs { std.sys.Env,std.sys.Fs,std.sys.Stdio,OsSys,WlSys,GlSys } {
+    // Super chords always go directly to the compositor (e.g. Super+W, Super+Alt+Space, Super+1..5).
+    if (mods & MOD_SUPER) != 0 {
+        if key is .Char(ch) {
+            let _ = vkbd_emit_char(mut s.vk,ch,s.vk_manager,s.seat,mods)
+        } else if osk_special_code(key) is .Some(code) {
+            let _ = vkbd_emit_special(mut s.vk,code,s.vk_manager,s.seat,mods)
+        }
+        if s.display != 0 { let _ = WlSys.flush(c_u64(s.display)) }
+        return
+    }
     if key == .Esc && shell_has(s,.Settings) && !shell_has(s,.Control) && !shell_has(s,.Notif) {
         return close_panel_kind(mut s, .Settings)
+    }
+    if omarchy_menu_active(s) {
+        match key {
+            .Char(ch) => shell_omarchy_menu_type(mut s, ch),
+            .Space => shell_omarchy_menu_type(mut s, 32),
+            .Backspace => shell_omarchy_menu_type(mut s, 0),
+            .ArrowUp => shell_omarchy_menu_move(mut s, -1),
+            .ArrowDown => shell_omarchy_menu_move(mut s, 1),
+            .Enter => {
+                if s.model.omarchy_menu.visible.get_cloned(s.model.omarchy_menu.selected) is .Some(idx) {
+                    shell_omarchy_menu_activate(mut s, mut worker, idx)
+                }
+            },
+            .Esc => shell_omarchy_menu_back(mut s),
+            _ => (),
+        }
+        return
     }
     if key == .Esc && shell_has(s,.Control) && !password_focused(s) {
         if s.model.control.confirm != 0 { return shell_action(mut s,mut worker,.CancelPower) }
@@ -2479,8 +2879,11 @@ pub fn osk_commit_text(mut s: Shell, mut worker: HwWorker, raw: str) -> bool
     let launcher = shell_has(s, .Launcher) || s.model.home.search_open
     let password = password_focused(s)
     let replying = s.model.notes.reply_id != 0
+    let menu = omarchy_menu_active(s)
     let prev: u32 = if replying {
         str_last_scalar(s.model.notes.reply)
+    } else if menu {
+        str_last_scalar(s.model.omarchy_menu.query)
     } else if password {
         str_last_scalar(s.model.wifi_modal.password)
     } else if launcher {
@@ -2493,12 +2896,16 @@ pub fn osk_commit_text(mut s: Shell, mut worker: HwWorker, raw: str) -> bool
     s.model.osk.space_after_letter = false
     let committed = false
     let last_ch = prev
-    if launcher || password || replying {
+    if launcher || password || replying || menu {
         for cp in payload.chars() {
             let sc = cp.to_u64().to_u32()
             if sc < 32 { continue }
             if replying {
                 reply_type(mut s, sc)
+            } else if menu {
+                if s.model.omarchy_menu.query.len() < 64 {
+                    std.text.push_scalar(mut s.model.omarchy_menu.query, sc)
+                }
             } else if password {
                 s.model.wifi_modal.push_password_char(sc)
             } else if s.model.search.len() < 64 {
@@ -2507,7 +2914,11 @@ pub fn osk_commit_text(mut s: Shell, mut worker: HwWorker, raw: str) -> bool
             last_ch = sc
             committed = true
         }
-        if password { shell_dirty(mut s, .Control) }
+        if menu {
+            s.model.omarchy_menu.selected = 0
+            s.model.omarchy_menu.scroll_y = 0.0
+            omarchy_menu_sync(mut s)
+        } else if password { shell_dirty(mut s, .Control) }
         else if launcher && !replying {
             s.model.page = 0
             shell_dirty(mut s, .Launcher)
@@ -2770,6 +3181,34 @@ priv fn shell_action(mut s: Shell, mut worker: HwWorker, action: UiAction)
         },
         .SetDockSize(size) => shell_set_dock_size(mut s,size),
         .ToggleDockAutoHide => shell_toggle_dock_auto_hide(mut s),
+        .SetKeyboardTheme(theme) => {
+            s.model.osk_theme = theme
+            s.model.osk.theme = theme
+            if !s.opts.self_test { let _ = persist_keyboard_theme(theme) }
+            s.model.settings.revision += 1
+            shell_dirty(mut s, .Settings)
+            shell_dirty(mut s, .Osk)
+        },
+        .SetKeyboardLayout(layout) => {
+            s.model.osk_layout = layout
+            s.model.osk.layout = layout
+            s.model.osk.fn_active = false
+            s.model.osk.page_two = false
+            if !s.opts.self_test { let _ = persist_keyboard_layout(layout) }
+            s.model.settings.revision += 1
+            shell_dirty(mut s, .Settings)
+            if s.model.osk.visible { osk_relayout(mut s) }
+        },
+        .ToggleOmarchyMenu => shell_omarchy_menu(mut s, .Toggle, "root"),
+        .OmarchyMenuSelect(idx) => shell_omarchy_menu_activate(mut s, mut worker, idx),
+        .OmarchyMenuBack => shell_omarchy_menu_back(mut s),
+        .OmarchyMenuFocusSearch => if omarchy_menu_active(s) { osk_open_auto(mut s) },
+        .OmarchyMenuClearQuery => if omarchy_menu_active(s) {
+            s.model.omarchy_menu.query = ""
+            s.model.omarchy_menu.selected = 0
+            s.model.omarchy_menu.scroll_y = 0.0
+            omarchy_menu_sync(mut s)
+        },
         .WorkspaceSwitch(id) => shell_workspace_switch(mut s, mut worker, id),
         .WorkspaceCycle => shell_workspace_cycle(mut s, mut worker),
         .WorkspaceSetMode(mode) => shell_workspace_set_mode(mut s, mut worker, mode),
@@ -2875,7 +3314,7 @@ priv fn shell_action(mut s: Shell, mut worker: HwWorker, action: UiAction)
             control_close(mut s)
             hw_worker_update(mut worker,move HwChange.Power(move command))
         },
-        .PowerMenuRoot => shell_search(mut s,.Open),
+        .PowerMenuRoot => shell_omarchy_menu(mut s, .Open, "root"),
         .Keyboard => {
             control_close(mut s)
             osk_person(mut s,.Toggle)
@@ -3357,7 +3796,7 @@ priv fn osk_arrows(mut s: Shell,steps: i32,negative: u32,positive: u32) needs { 
     if s.display != 0 { let _ = WlSys.flush(c_u64(s.display)) }
 }
 
-priv fn osk_move(mut s: Shell,mut p: Press,x: f32,y: f32,stamp: u64) needs { WlSys,OsSys } {
+priv fn osk_move(mut s: Shell,mut p: Press,x: f32,y: f32,stamp: u64) needs { std.sys.Fs,WlSys,OsSys } {
     let dx = x-p.start_x
     let dy = y-p.start_y
     p.x = x
@@ -3418,7 +3857,7 @@ priv fn osk_move(mut s: Shell,mut p: Press,x: f32,y: f32,stamp: u64) needs { WlS
     }
 }
 
-priv fn osk_motion(mut s: Shell,i: u64,x: f32,y: f32,stamp: u64) needs { WlSys,OsSys } {
+priv fn osk_motion(mut s: Shell,i: u64,x: f32,y: f32,stamp: u64) needs { std.sys.Fs,WlSys,OsSys } {
     let before = s.input.contacts[i]
     if before.consumed { return }
     let p = before
@@ -3595,7 +4034,9 @@ priv fn shell_press(mut s: Shell, mut worker: HwWorker, host: u64, finger: Optio
             s.model.settings.nav_scroll_vel = 0.0
             s.model.settings.scroll_last_ms = 0
         }
-        let origin = if kind == .Settings { settings_origin(s,host,x) } else { 0.0f32 }
+        let origin = if kind == .Settings { settings_origin(s,host,x) }
+            else if kind == .Control && s.model.omarchy_menu.open { s.model.omarchy_menu.scroll_y }
+            else { 0.0f32 }
         if control_outside && (s.model.control.reveal.target == 1.0 || s.model.control.reveal.pos > 0.0) {
             control_close(mut s)
         }
@@ -3696,7 +4137,13 @@ priv fn shell_motion(mut s: Shell, mut worker: HwWorker, finger: Option<i32>, x:
             }
             settings_scroll(mut s,p.host,p.start_x,p.start_y,p.origin-dy)
         }
-        note_motion(mut s,mut p,x,y,stamp)
+        let menu_can_scroll = p.kind == .Control && s.model.omarchy_menu.open && p.drag == .Idle
+            && s.model.omarchy_menu.max_scroll > 0.0
+        if menu_can_scroll && std.f32.abs(dy) > TAP_SLOP && std.f32.abs(dy) >= std.f32.abs(dx) {
+            p.cancelled = true
+            shell_omarchy_menu_scroll(mut s, p.origin - dy)
+        }
+        if !menu_can_scroll { note_motion(mut s,mut p,x,y,stamp) }
         p.x = x
         p.y = y
         hit = p.hit
@@ -3821,9 +4268,10 @@ priv fn keyboard_event(mut s: Shell, mut worker: HwWorker, ev: WlEvent, now: u64
     if down && ev.i0 == 0 && s.input.repeat_rate > 0 && s.input.focus != 0 {
         for h in s.hosts {
             if h.id != s.input.focus { continue }
-            let field = h.kind == .Launcher || (h.kind == .Home && s.model.home.search_open) || (h.kind == .Control && password_focused(s))
+            let field = h.kind == .Launcher || (h.kind == .Home && s.model.home.search_open)
+                || (h.kind == .Control && (password_focused(s) || s.model.omarchy_menu.open))
             if (s.locked && h.kind == .Lock && s.model.require_pin && (key == KEY_BACKSPACE || key == 111))
-                || (field && (key == KEY_BACKSPACE || keyboard_char(s.input, key, ev.tag.to_u64()).is_some()))
+                || (field && (key == KEY_BACKSPACE || key == KEY_UP || key == KEY_DOWN || keyboard_char(s.input, key, ev.tag.to_u64()).is_some()))
                 || (surface_kind_is_panel(h.kind) && (key == 104 || key == 109)) {
                 s.input.repeat_at = .Some(now + s.input.repeat_delay)
                 s.input.repeat_key = key
@@ -3897,6 +4345,22 @@ priv fn shell_key(mut s: Shell, mut worker: HwWorker, key: u32, down: bool, tran
             return
         }
         if !surface_kind_is_panel(kind) { return }
+        if kind == .Control && s.model.omarchy_menu.open {
+            if key == KEY_ESC { return shell_omarchy_menu_back(mut s) }
+            if key == KEY_UP { return shell_omarchy_menu_move(mut s, -1) }
+            if key == KEY_DOWN { return shell_omarchy_menu_move(mut s, 1) }
+            if key == KEY_ENTER || key == 96 {
+                if s.model.omarchy_menu.visible.get_cloned(s.model.omarchy_menu.selected) is .Some(idx) {
+                    shell_omarchy_menu_activate(mut s, mut worker, idx)
+                }
+                return
+            }
+            if key == KEY_BACKSPACE { return shell_omarchy_menu_type(mut s, 0) }
+            if keyboard_char(s.input, key, translated) is .Some(ch) {
+                shell_omarchy_menu_type(mut s, ch)
+            }
+            return
+        }
         if kind == .Control && password_focused(s) {
             if key == KEY_ESC { return shell_action(mut s, mut worker, .WifiCancelPassword) }
             if key == KEY_ENTER || key == 96 { return shell_action(mut s, mut worker, .WifiSubmitPassword) }
@@ -3999,6 +4463,12 @@ priv fn flush_touch_frame(mut s: Shell, mut worker: HwWorker)
     for i in 0..s.input.motions.len() {
         let ev = s.input.motions[i]
         let outcome = gesture_motion(mut s.gestures, ev.i0, ev.f0, ev.f1, ev.u0.to_u64())
+        if outcome is .CloseOsk {
+            let block_dismiss = s.input.contacts.any { p =>
+                p.finger == .Some(ev.i0) && p.kind == .Osk && (p.trackpad || p.selected.is_some())
+            }
+            if block_dismiss { outcome = .None }
+        }
         shell_motion(mut s, mut worker, .Some(ev.i0), ev.f0, ev.f1,ev.u0.to_u64())
         if !(outcome is .None | .LockDrag { .. }) {
             shell_release(mut s, mut worker, .Some(ev.i0), true)
@@ -4075,7 +4545,10 @@ priv fn dispatch_shell_event(mut s: Shell, mut worker: HwWorker, ev: WlEvent)
     } else if kind == WL_EV_PTR_LEAVE {
         shell_cursor(mut s,.None)
     } else if kind == WL_EV_PTR_AXIS && ev.u1 == 0 && ev.u2 == 0 {
-        if !s.locked && s.input.cursor is .Some(c) && shell_has(s,.Settings) {
+        if !s.locked && s.input.cursor is .Some(c) && omarchy_menu_active(s)
+            && (s.hosts.any { h => h.id == c.0 && h.kind == .Control }) {
+            shell_omarchy_menu_scroll(mut s, s.model.omarchy_menu.scroll_y + ev.f0 * 3.0)
+        } else if !s.locked && s.input.cursor is .Some(c) && shell_has(s,.Settings) {
             let offset = settings_origin(s,c.0,c.1)+ev.f0*3.0
             settings_scroll(mut s,c.0,c.1,c.2,offset)
         } else if !s.locked && on_today(s.model.home) && !home_keyboard(s.model.home)
@@ -4104,6 +4577,16 @@ priv fn dispatch_shell_event(mut s: Shell, mut worker: HwWorker, ev: WlEvent)
             shell_release(mut s, mut worker, .None, true)
         }
         shell_swipe(mut s, outcome)
+    } else if kind == WL_EV_PTR_BUTTON && ev.u0 == 0x111 && ev.u1 == 1 {
+        // Right-click on the top-left Bar Omarchy logo opens terminal.
+        if !s.locked && s.input.cursor is .Some(c) && c.1 < 44.0
+            && (s.hosts.any { h => h.id == c.0 && h.kind == .Bar }) {
+            if menu_cmd_present("omarchy-foot-fast") {
+                shell_spawn(mut s, move ["uwsm-app", "-a", "foot", "--", "/usr/local/bin/omarchy-foot-fast", "--launcher"])
+            } else {
+                shell_spawn(mut s, move ["foot"])
+            }
+        }
     } else if kind == WL_EV_PTR_BUTTON && ev.u0 == 0x110 {
         if ev.u1 == 1 {
             if s.input.cursor is .Some(c) {
@@ -4275,6 +4758,7 @@ priv fn shell_command(mut s: Shell, mut worker: HwWorker, command: IpcCommand) -
         .Media(method) => return media_command(mut s.model,method),
         .ControlPage { module,mode } => control_route(mut s,module,mode),
         .SettingsOpen { page } => { shell_settings(mut s,.Open,page); return "" },
+        .OmarchyMenu { mode, menu } => { shell_omarchy_menu(mut s, mode, menu); return "" },
         .PowerMenu => if !s.locked {
             control_route(mut s,"power",.Open,true)
         },
@@ -4909,6 +5393,12 @@ priv fn shell_reload(mut s: Shell, changes: ReloadMask, force: bool = false)
         s.model.theme.bar_background_mode = config.bar_background
         s.model.home.dock_size = config.dock_size
         s.model.home.dock_auto_hide = config.dock_auto_hide
+        s.model.osk_theme = config.keyboard_theme
+        s.model.osk_layout = config.keyboard_layout
+        s.model.osk.theme = config.keyboard_theme
+        s.model.osk.layout = config.keyboard_layout
+        s.model.omarchy_menu.loaded = false
+        shell_dirty(mut s, .Osk)
         let _ = shell_sync_dock_auto_hide(mut s, OsSys.monotonic_ms())
         if s.pins != config.dock && !s.save_pins && s.saving_seq == 0 {
             s.pins = config.dock.clone()
@@ -5293,6 +5783,10 @@ pub fn run_shell(opts: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.S
     model.desktop_layout = load_desktop_layout()
     model.home.dock_size = config.dock_size
     model.home.dock_auto_hide = config.dock_auto_hide
+    model.osk_theme = config.keyboard_theme
+    model.osk_layout = config.keyboard_layout
+    model.osk.theme = config.keyboard_theme
+    model.osk.layout = config.keyboard_layout
     model.home.trash_count = trash_item_count()
     model.bar_bottom = config.bottom
     model.battery_percentage = config.battery_percentage

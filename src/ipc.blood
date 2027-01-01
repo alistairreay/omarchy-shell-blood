@@ -3,7 +3,7 @@ namespace omarchy_shell
 priv const IPC_LIMIT: u64 = 65536
 priv const IPC_CLIENTS: u64 = 32
 priv const IPC_TIMEOUT_MS: u64 = 3000
-priv const IPC_PLUGINS: str = "[\"omarchy.bar\",\"omarchy.dock\",\"omarchy.controlcenter\",\"omarchy.notificationcenter\",\"omarchy.lock\",\"omarchy.notifications\",\"omarchy.osk\",\"omarchy.theme\",\"omarchy.home\",\"omarchy.overview\",\"omarchy.settings\"]"
+priv const IPC_PLUGINS: str = "[\"omarchy.bar\",\"omarchy.dock\",\"omarchy.menu\",\"omarchy.controlcenter\",\"omarchy.notificationcenter\",\"omarchy.lock\",\"omarchy.notifications\",\"omarchy.osk\",\"omarchy.theme\",\"omarchy.home\",\"omarchy.overview\",\"omarchy.settings\"]"
 
 @derive(Copy, Eq)
 pub enum IpcMode { Open, Close, Toggle }
@@ -32,6 +32,7 @@ pub enum IpcCommand {
     Media { method: str },
     ControlPage { module: str, mode: IpcMode },
     SettingsOpen { page: str },
+    OmarchyMenu { mode: IpcMode, menu: str },
     PowerMenu,
     ClockPanel { mode: IpcMode },
     Perf { reset: bool },
@@ -63,13 +64,30 @@ pub enum IpcCommand {
 
 priv fn ipc_target(name: str) -> Option<SurfaceKind> {
     match name {
-        "omarchy.menu" | "omarchy.dock" => .Some(.Launcher),
+        "omarchy.dock" => .Some(.Launcher),
         "omarchy.notificationcenter" => .Some(.Notif),
         "omarchy.settings" => .Some(.Settings),
         "omarchy.controlcenter" | "omarchy.audio" | "omarchy.bluetooth"
         | "omarchy.monitor" | "omarchy.network" | "omarchy.power" => .Some(.Control),
         _ => .None,
     }
+}
+
+pub fn ipc_menu_route(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed == "{}" { return "root" }
+    if trimmed.starts_with("{") {
+        if (try std.json.Value.parse(trimmed)) is .Ok(v) && v.is_object() {
+            for key in ["menu", "route", "target", "id"] {
+                if v.get_view(key) is .Some(val) && val.as_str() is .Some(s) {
+                    let route = s.trim()
+                    if !route.is_empty() { return move route }
+                }
+            }
+        }
+        return "root"
+    }
+    move trimmed
 }
 
 priv fn ipc_field(record: str, mut offset: u64) -> Option<str> {
@@ -113,6 +131,10 @@ pub fn parse_ipc_record(record: str) -> Option<IpcCommand> {
                 let name = ipc_field(record, mut offset)?
                 if name == "omarchy.osk" { .Osk(.Toggle) }
                 else if name == "omarchy.clock" { .ClockPanel(.Toggle) }
+                else if name == "omarchy.menu" {
+                    let payload = ipc_field(record, mut offset) ?? ""
+                    .OmarchyMenu { mode: .Toggle, menu: ipc_menu_route(payload) }
+                }
                 else {
                     let kind = ipc_target(name)?
                     if kind == .Control && name != "omarchy.controlcenter" {
@@ -122,8 +144,14 @@ pub fn parse_ipc_record(record: str) -> Option<IpcCommand> {
             },
             "summon" => {
                 let name = ipc_field(record, mut offset)?
-                if name != "omarchy.osd" { return .None }
-                .Osd { payload: ipc_field(record, mut offset)? }
+                if name == "omarchy.menu" {
+                    let payload = ipc_field(record, mut offset) ?? ""
+                    .OmarchyMenu { mode: .Open, menu: ipc_menu_route(payload) }
+                } else if name == "omarchy.osd" {
+                    .Osd { payload: ipc_field(record, mut offset)? }
+                } else {
+                    return .None
+                }
             },
             _ => return .None,
         },
@@ -183,6 +211,12 @@ pub fn parse_ipc_record(record: str) -> Option<IpcCommand> {
             "open" => .ClockPanel(.Open),
             "close" => .ClockPanel(.Close),
             "toggle" => .ClockPanel(.Toggle),
+            _ => return .None,
+        },
+        "omarchy.menu" => match method {
+            "toggle" => .OmarchyMenu { mode: .Toggle, menu: ipc_menu_route(ipc_field(record, mut offset) ?? "") },
+            "open" | "show" | "summon" => .OmarchyMenu { mode: .Open, menu: ipc_menu_route(ipc_field(record, mut offset) ?? "") },
+            "close" | "hide" => .OmarchyMenu { mode: .Close, menu: "root" },
             _ => return .None,
         },
         "omarchy.home" => match method {

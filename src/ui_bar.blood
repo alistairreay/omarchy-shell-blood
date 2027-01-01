@@ -244,7 +244,7 @@ pub fn ui_bar_draw(mut p: Painter, m: Model, pressed: Option<UiAction>, mut hits
         let edge = if m.bar_bottom { 0.0f32 } else { h - pixel }
         painter_rect_rgba(mut p, rect(0.0, edge, w, pixel), 0.0, g.text, 0.14)
     }
-    bar_target(mut p,mut hits,rect(0.0,0.0,44.0,h),.Toggle(.Launcher),pressed,g)
+    bar_target(mut p,mut hits,rect(0.0,0.0,44.0,h),.ToggleOmarchyMenu,pressed,g)
     if clear_mode {
         p.opacity = 0.42
         ui_omarchy_logo(mut p,15.0,y-7.5*s+1.0,15.0*s,shadow_rgb)

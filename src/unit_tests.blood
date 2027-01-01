@@ -1085,3 +1085,8 @@ test "Wave 14.1: Settings top-bar swipe, bottom-edge Home/Overview dismiss & 420
     let ok = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, OsSys, ImgSys, GlSys, WlSys } { check_wave14_1_fixes() }
     assert ok
 }
+
+test "Wave 14.2: decoupled OSK themes, Super key, 5-row Terminal, CapsLock isolation, swipe-dismiss & Omarchy Menu" {
+    let ok = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, OsSys, ImgSys, GlSys, WlSys } { check_wave14_2_osk_and_menu() }
+    assert ok
+}

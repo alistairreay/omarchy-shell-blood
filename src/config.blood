@@ -170,6 +170,62 @@ pub fn dock_size_scale(size: DockSize) -> f32 {
     match size { .Compact => 0.80, .Standard => 1.00, .Large => 1.18 }
 }
 
+@derive(Copy, Eq)
+pub enum OskTheme { Auto, Light, Dark, OledBlack }
+
+pub fn osk_theme_as_str(theme: OskTheme) -> str {
+    match theme {
+        .Auto => "auto",
+        .Light => "light",
+        .Dark => "dark",
+        .OledBlack => "oled",
+    }
+}
+
+pub fn osk_theme_label(theme: OskTheme) -> str {
+    match theme {
+        .Auto => "Auto",
+        .Light => "Light",
+        .Dark => "Dark",
+        .OledBlack => "OLED Black",
+    }
+}
+
+pub fn osk_theme_parse(raw: str) -> Option<OskTheme> {
+    match std.text.lower(raw.trim()) {
+        "auto" => .Some(.Auto),
+        "light" => .Some(.Light),
+        "dark" => .Some(.Dark),
+        "oled" | "oled-black" | "oled_black" | "oled black" | "black" => .Some(.OledBlack),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum OskLayout { Standard, Terminal }
+
+pub fn osk_layout_as_str(layout: OskLayout) -> str {
+    match layout {
+        .Standard => "standard",
+        .Terminal => "terminal",
+    }
+}
+
+pub fn osk_layout_label(layout: OskLayout) -> str {
+    match layout {
+        .Standard => "Standard",
+        .Terminal => "Terminal",
+    }
+}
+
+pub fn osk_layout_parse(raw: str) -> Option<OskLayout> {
+    match std.text.lower(raw.trim()) {
+        "standard" | "default" | "tablet" => .Some(.Standard),
+        "terminal" | "compact" | "pc" => .Some(.Terminal),
+        _ => .None,
+    }
+}
+
 pub struct ShellConfig {
     pub bottom: bool,
     pub clock24: bool = true, pub blank: u32 = 0, pub lock: u32 = 300,
@@ -177,6 +233,8 @@ pub struct ShellConfig {
     pub dock: Vec<str>,
     pub dock_size: DockSize = .Standard,
     pub dock_auto_hide: bool = false,
+    pub keyboard_theme: OskTheme = .Auto,
+    pub keyboard_layout: OskLayout = .Standard,
     pub today: Vec<str>,
     pub weather_unit: str,
     pub require_pin: bool,
@@ -253,6 +311,14 @@ priv fn shell_config_from_value(data: std.json.Value, standard: std.json.Value) 
     let ah_home: Option<bool> = if home.get_view("dockAutoHide") is .Some(v) { v.as_bool() } else { .None }
     let ah_fall: Option<bool> = if fallback.get_view("dockAutoHide") is .Some(v) { v.as_bool() } else { .None }
     let dock_auto_hide = ah_home ?? (ah_fall ?? false)
+    let kbd = data.get("keyboard") ?? std.json.Value.Null
+    let kbd_fall = fallback.get("keyboard") ?? (standard.get("keyboard") ?? std.json.Value.Null)
+    let keyboard_theme = osk_theme_parse(today_string(kbd, "theme"))
+        ?? (osk_theme_parse(today_string(data, "keyboard_theme"))
+        ?? (osk_theme_parse(today_string(kbd_fall, "theme")) ?? OskTheme.Auto))
+    let keyboard_layout = osk_layout_parse(today_string(kbd, "layout"))
+        ?? (osk_layout_parse(today_string(data, "keyboard_layout"))
+        ?? (osk_layout_parse(today_string(kbd_fall, "layout")) ?? OskLayout.Standard))
     let require_pin = config_pin(data) ?? (config_pin(standard) ?? true)
     let bar_background = config_background(data) ?? (config_background(standard) ?? BarBackgroundMode.Opaque)
     let today = today_ids(home.get("today") ?? (fallback.get("today") ?? std.json.Value.Null))
@@ -261,7 +327,7 @@ priv fn shell_config_from_value(data: std.json.Value, standard: std.json.Value) 
     let lock = config_idle(data,"lock") ?? (config_idle(standard,"lock") ?? 300)
     let blank = config_idle(data,"blank") ?? (config_idle(standard,"blank") ?? 0)
     if lock > 0 && blank >= lock { blank = 0 }
-    ShellConfig { bottom, clock24, blank, lock, battery_percentage, dock: move dock, dock_size, dock_auto_hide, today: move today, weather_unit: move unit, require_pin, bar_background }
+    ShellConfig { bottom, clock24, blank, lock, battery_percentage, dock: move dock, dock_size, dock_auto_hide, keyboard_theme, keyboard_layout, today: move today, weather_unit: move unit, require_pin, bar_background }
 }
 
 pub fn parse_shell_config_json(text: str) -> ShellConfig {
@@ -426,6 +492,14 @@ pub fn persist_dock_size(size: DockSize) -> bool needs { std.sys.Env, std.sys.Fs
 
 pub fn persist_dock_auto_hide(on: bool) -> bool needs { std.sys.Env, std.sys.Fs, OsSys } {
     persist_setting("home", "dockAutoHide", move std.json.Value.Bool(on))
+}
+
+pub fn persist_keyboard_theme(theme: OskTheme) -> bool needs { std.sys.Env, std.sys.Fs, OsSys } {
+    persist_setting("keyboard", "theme", move std.json.Value.Str(osk_theme_as_str(theme)))
+}
+
+pub fn persist_keyboard_layout(layout: OskLayout) -> bool needs { std.sys.Env, std.sys.Fs, OsSys } {
+    persist_setting("keyboard", "layout", move std.json.Value.Str(osk_layout_as_str(layout)))
 }
 
 

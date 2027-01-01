@@ -70,6 +70,13 @@ pub enum UiAction {
     OpenSettingsPage { page: SettingsPage },
     SetDockSize { size: DockSize },
     ToggleDockAutoHide,
+    SetKeyboardTheme { theme: OskTheme },
+    SetKeyboardLayout { layout: OskLayout },
+    ToggleOmarchyMenu,
+    OmarchyMenuSelect { index: u64 },
+    OmarchyMenuBack,
+    OmarchyMenuFocusSearch,
+    OmarchyMenuClearQuery,
     ToggleAudioReceiver,
     LowPower,
     LowPowerCapBrightness,
@@ -183,9 +190,12 @@ pub struct Model {
     pub power_menu: bool = false,
     pub clock_panel: bool = false,
     pub clock_browsing: Option<(i32, i32)> = .None,
+    pub omarchy_menu: OmarchyMenuState = omarchy_menu_state_default(),
     pub search: str,
     pub page: u64,
     pub osd: str,
+    pub osk_theme: OskTheme = .Auto,
+    pub osk_layout: OskLayout = .Standard,
     pub osk: OskState,
     pub dictation: DictationView = dictation_view_default(),
     pub require_pin: bool = true,
@@ -706,7 +716,7 @@ pub fn ui_battery(mut p: Painter, g: Ground, hw: Hardware, x: f32, y: f32, s: f3
 }
 
 // Disjoint runs of the even-odd logo. painter_rect snaps shared edges in physical pixels.
-pub fn ui_omarchy_logo(mut p: Painter, x: f32, y: f32, size: f32, rgb: u32) {
+pub fn ui_omarchy_logo(mut p: Painter, x: f32, y: f32, size: f32, rgb: u32, stroke: bool = false) {
     let u = size / 15.0
     let runs: Vec<(u8, u8, u8, u8)> = [
         (0,0,15,1), (0,1,1,13), (14,1,1,13), (0,14,8,1), (9,14,6,1),
@@ -714,7 +724,7 @@ pub fn ui_omarchy_logo(mut p: Painter, x: f32, y: f32, size: f32, rgb: u32) {
         (12,3,1,9), (2,12,11,1), (7,13,1,1),
     ]
     for r in runs {
-        painter_rect(mut p, rect(x + r.0.to_f32()*u, y + r.1.to_f32()*u, r.2.to_f32()*u, r.3.to_f32()*u), 0.0, rgb)
+        painter_rect_rgba(mut p, rect(x + r.0.to_f32()*u, y + r.1.to_f32()*u, r.2.to_f32()*u, r.3.to_f32()*u), 0.0, rgb, 1.0, stroke)
     }
 }
 

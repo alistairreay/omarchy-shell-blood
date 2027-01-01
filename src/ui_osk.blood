@@ -30,7 +30,7 @@ pub enum ShiftMode { Off, OneShot, CapsLock }
 pub enum OskKey {
     Char { ch: u32 }, Shift, Ctrl, Alt, Home, End, Delete, Backspace, Enter, Space, Tab, Esc,
     Super, PageUp, PageDown, Insert, Function { n: u32 }, Undo, Cut, Copy, Paste,
-    NumberRow, Split, Fn, More, Literal { ch: u32 },
+    NumberRow, Split, Fn, More, LayoutToggle, Literal { ch: u32 },
     ArrowLeft, ArrowRight, ArrowUp, ArrowDown, Layer { layer: OskLayer }, Hide,
     Mic, DictateCancel, DictateDone,
 }
@@ -41,6 +41,9 @@ pub struct OskState {
     pub reveal: Spring = Spring { stiffness:260.0, damping_ratio:0.90 },
     pub close_by: u64 = 0,
     pub frame_ms: u64 = 0,
+    pub theme: OskTheme = .Auto,
+    pub layout: OskLayout = .Standard,
+    pub corner_inset: f32 = 0.0,
     pub layer: OskLayer,
     pub shift: ShiftMode,
     pub number_row: bool = false,
@@ -65,6 +68,67 @@ pub struct OskState {
 
 pub fn osk_state_default() -> OskState {
     OskState { visible: false, layer: .Alpha, shift: .Off, last_shift_tap: .None, last_repeat: .None }
+}
+
+// Rounded-screen safe horizontal inset for the bottom row (orchard-corner.h parity).
+// Returns 0.0 on square displays like iPad 3; smoothly clears rounded corners when > 0.
+pub fn osk_corner_inset(corner_radius: f32) -> f32 {
+    if corner_radius <= 0.0 { return 0.0 }
+    std.f32.min(corner_radius * 0.55, 36.0)
+}
+
+// Caps Lock punctuation isolation (orchard-shift.h parity):
+// - CapsLock shifts ONLY alphabetic a-z; digits & punctuation stay unshifted.
+// - OneShot Shift or physically held Shift shifts letters, digits, and punctuation.
+pub fn osk_shift_char(ch: u32, shift: ShiftMode, held_shift: bool) -> u32 {
+    let alpha_upper = held_shift || shift != .Off
+    if ch >= 97 && ch <= 122 {
+        return if alpha_upper { ch - 32 } else { ch }
+    }
+    if !(held_shift || shift == .OneShot) { return ch }
+    match ch {
+        49 => 33,  // 1 -> !
+        50 => 64,  // 2 -> @
+        51 => 35,  // 3 -> #
+        52 => 36,  // 4 -> $
+        53 => 37,  // 5 -> %
+        54 => 94,  // 6 -> ^
+        55 => 38,  // 7 -> &
+        56 => 42,  // 8 -> *
+        57 => 40,  // 9 -> (
+        48 => 41,  // 0 -> )
+        45 => 95,  // - -> _
+        61 => 43,  // = -> +
+        91 => 123, // [ -> {
+        93 => 125, // ] -> }
+        92 => 124, // \ -> |
+        59 => 58,  // ; -> :
+        39 => 34,  // ' -> "
+        44 => 60,  // , -> <
+        46 => 62,  // . -> >
+        47 => 63,  // / -> ?
+        96 => 126, // ` -> ~
+        _ => ch,
+    }
+}
+
+pub fn osk_key_is_alpha(key: OskKey) -> bool {
+    match key {
+        .Char(ch) | .Literal(ch) => (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122),
+        _ => false,
+    }
+}
+
+pub fn osk_effective_mods(s: OskState, key: OskKey, held: u32, exact: bool) -> u32 {
+    let base = held | s.held | s.sticky | s.locked
+    let shift_bit: u32 = match s.shift {
+        .Off => 0,
+        .OneShot => MOD_SHIFT,
+        .CapsLock => if osk_key_is_alpha(key) { MOD_SHIFT } else { 0 },
+    }
+    let mods = base | shift_bit
+    if exact { mods = mods & ~MOD_SHIFT }
+    mods
 }
 
 pub fn osk_tap_shift(mut s: OskState, now_ms: u64) {
@@ -135,8 +199,14 @@ pub fn osk_should_repeat(s: OskState, now_ms: u64) -> bool {
 
 pub fn osk_reset(mut s: OskState) {
     let visible = s.visible
+    let theme = s.theme
+    let layout = s.layout
+    let corner_inset = s.corner_inset
     s = osk_state_default()
     s.visible = visible
+    s.theme = theme
+    s.layout = layout
+    s.corner_inset = corner_inset
 }
 
 priv fn osk_cell(unit: f32, deck: f32, row: u64, x: f32, span: f32) -> Rect {
@@ -267,16 +337,16 @@ priv fn osk_strip_keys(s: OskState) -> Vec<OskKey> {
         return [.Super,.Undo,.Cut,.Copy,.Paste,.Home,.End,.PageUp,.PageDown,.NumberRow,.Split,.Fn,.More]
     }
     [.Esc,.Tab,.Ctrl,.Alt,.ArrowLeft,.ArrowUp,.ArrowDown,.ArrowRight,
-        .Literal(47),.Literal(45),.Literal(124),.Literal(126),.More]
+        .Literal(47),.Literal(45),.Literal(124),.LayoutToggle,.More]
 }
 
-priv fn osk_grid_row(layer: OskLayer, row: u64, upper: bool) -> Vec<OskKey> {
+priv fn osk_grid_row(layer: OskLayer, row: u64, shift: ShiftMode, held_shift: bool) -> Vec<OskKey> {
     let side: OskKey = match layer {
         .Alpha => .Shift, .Numbers => .Layer(.Symbols), .Symbols => .Layer(.Numbers),
     }
     if row == 4 {
-        if layer == .Alpha { return [.Layer(.Numbers),.Mic,.Space,.Layer(.Numbers),.Hide] }
-        return [.Layer(.Alpha),.Mic,.Space,.Layer(.Alpha),.Hide]
+        if layer == .Alpha { return [.Layer(.Numbers),.Super,.Mic,.Space,.Layer(.Numbers),.Hide] }
+        return [.Layer(.Alpha),.Super,.Mic,.Space,.Layer(.Alpha),.Hide]
     }
     let line = match layer {
         .Alpha => if row == 1 { "qwertyuiop" } else if row == 2 { "asdfghjkl" } else { "zxcvbnm,." },
@@ -287,7 +357,12 @@ priv fn osk_grid_row(layer: OskLayer, row: u64, upper: bool) -> Vec<OskKey> {
     if row == 3 { keys.push(side) }
     for cp in line.chars() {
         let ch = cp.to_u64().to_u32()
-        keys.push(.Char(if upper && ch >= 97 && ch <= 122 { ch-32 } else { ch }))
+        // On Alpha row, only shift letters (CapsLock & Shift both uppercase a-z,
+        // keeping ',' and '.' stable on Standard Alpha).
+        let out_ch = if layer == .Alpha {
+            if (held_shift || shift != .Off) && ch >= 97 && ch <= 122 { ch - 32 } else { ch }
+        } else { ch }
+        keys.push(.Char(out_ch))
     }
     if row == 1 { keys.push(.Backspace) }
     else if row == 2 { keys.push(.Enter) }
@@ -312,7 +387,14 @@ priv fn osk_span(mut out: Vec<(Rect,OskKey)>, keys: Vec<OskKey>, start: u64, end
                 1 => 80.0f32/928.0,
                 2 => 80.0f32/900.0,
                 3 => (if i == 0 { 104.0f32 } else { 80.0f32 })/928.0,
-                _ => (if i == 2 { 552.0f32 } else if i == 1 { 104.0f32 } else { 112.0f32 })/976.0,
+                _ => match i {
+                    0 => 104.0f32/968.0,
+                    1 => 72.0f32/968.0,
+                    2 => 72.0f32/968.0,
+                    3 => 512.0f32/968.0,
+                    4 => 104.0f32/968.0,
+                    _ => 104.0f32/968.0,
+                },
             }
             width = available*factor
         }
@@ -320,6 +402,87 @@ priv fn osk_span(mut out: Vec<(Rect,OskKey)>, keys: Vec<OskKey>, start: u64, end
         out.push((rect(x,bounds.y,width,bounds.h),keys[i]))
         x += width+gap
     }
+}
+
+// 5-row Compact PC / Terminal layout matching Omarchy A (19b_onscreen_keyboard.png).
+priv fn osk_terminal_row_span(mut out: Vec<(Rect, OskKey)>, keys: Vec<OskKey>, weights: Vec<f32>,
+    bounds: Rect, gap: f32) {
+    let count = keys.len()
+    if count == 0 { return }
+    let available = bounds.w - gap * (count - 1).to_f32()
+    let sum = 0.0f32
+    for wt in weights { sum += wt }
+    let x = bounds.x
+    for i in 0..count {
+        let width = if i + 1 == count { bounds.x + bounds.w - x } else { available * (weights[i] / sum) }
+        out.push((rect(x, bounds.y, width, bounds.h), keys[i]))
+        x += width + gap
+    }
+}
+
+priv fn osk_terminal_rects(w: f32, h: f32, state: OskState) -> Vec<(Rect, OskKey)> {
+    let out = Vec.with_capacity<(Rect, OskKey)>(64)
+    let gap = std.num.clamp(w / 144.0, 5.0, 7.0)
+    let pad_y = 6.0f32
+    let row_h = (h - 2.0 * pad_y - 4.0 * gap) / 5.0
+    let held_shift = (state.held & MOD_SHIFT) != 0
+    let shift = state.shift
+    let inset = osk_corner_inset(state.corner_inset)
+
+    // Row 0 (14 keys): Esc 1 2 3 4 5 6 7 8 9 0 - = Backspace  (or F1..F12 Del Hide when Fn active)
+    let r0: Vec<OskKey> = []
+    let w0: Vec<f32> = []
+    if state.fn_active {
+        for n in 1u32..=12u32 { r0.push(.Function(n)); w0.push(1.0) }
+        r0.push(.Delete); w0.push(1.0)
+        r0.push(.Hide); w0.push(1.0)
+    } else {
+        r0.push(.Esc); w0.push(1.22)
+        for cp in osk_scalars("1234567890-=") {
+            r0.push(.Char(osk_shift_char(cp, shift, held_shift)))
+            w0.push(0.963)
+        }
+        r0.push(.Backspace); w0.push(1.22)
+    }
+    osk_terminal_row_span(mut out, r0, w0, rect(gap, pad_y, w - 2.0 * gap, row_h), gap)
+
+    // Row 1 (13 keys): Tab q w e r t y u i o p ; \  (or Std + nav keys when Fn active)
+    let r1: Vec<OskKey> = []
+    let w1: Vec<f32> = [1.5, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.5]
+    if state.fn_active {
+        r1 = [.LayoutToggle, .Home, .End, .PageUp, .PageDown, .Insert, .Undo, .Cut, .Copy, .Paste,
+            .Char(59), .Char(92), .Delete]
+    } else {
+        r1.push(.Tab)
+        for cp in osk_scalars("qwertyuiop;\\") {
+            r1.push(.Char(osk_shift_char(cp, shift, held_shift)))
+        }
+    }
+    osk_terminal_row_span(mut out, r1, w1, rect(gap, pad_y + (row_h + gap), w - 2.0 * gap, row_h), gap)
+
+    // Row 2 (13 keys): [ ] a s d f g h j k l ' Enter
+    let r2: Vec<OskKey> = []
+    let w2: Vec<f32> = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 2.0]
+    for cp in osk_scalars("[]asdfghjkl'") {
+        r2.push(.Char(osk_shift_char(cp, shift, held_shift)))
+    }
+    r2.push(.Enter)
+    osk_terminal_row_span(mut out, r2, w2, rect(gap, pad_y + 2.0 * (row_h + gap), w - 2.0 * gap, row_h), gap)
+
+    // Row 3 (13 keys): Shift z x c v b n m , . / ` Up
+    let r3: Vec<OskKey> = [.Shift]
+    let w3: Vec<f32> = [2.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+    for cp in osk_scalars("zxcvbnm,./`") {
+        r3.push(.Char(osk_shift_char(cp, shift, held_shift)))
+    }
+    r3.push(.ArrowUp)
+    osk_terminal_row_span(mut out, r3, w3, rect(gap, pad_y + 3.0 * (row_h + gap), w - 2.0 * gap, row_h), gap)
+
+    // Row 4 (8 keys): Fn Ctrl Alt Super [space] Left Down Right
+    let r4: Vec<OskKey> = [.Fn, .Ctrl, .Alt, .Super, .Space, .ArrowLeft, .ArrowDown, .ArrowRight]
+    let w4: Vec<f32> = [1.0, 1.0, 1.0, 1.0, 7.0, 1.0, 1.0, 1.0]
+    osk_terminal_row_span(mut out, r4, w4, rect(gap + inset, pad_y + 4.0 * (row_h + gap), w - 2.0 * (gap + inset), row_h), gap)
+    move out
 }
 
 pub fn osk_dictation_rects(w: f32, h: f32, phase: DictationPhase) -> (Rect, Rect, Option<Rect>) {
@@ -341,6 +504,9 @@ pub fn osk_dictation_rects(w: f32, h: f32, phase: DictationPhase) -> (Rect, Rect
 
 pub fn osk_key_rects(w: f32, h: f32, state: OskState) -> Vec<(Rect,OskKey)> {
     if w < 534.0 { return osk_phone(w,h,state) }
+    if state.layout == .Terminal && state.dictation == .Idle {
+        return osk_terminal_rects(w, h, state)
+    }
     let out = Vec.with_capacity<(Rect,OskKey)>(64)
     let strip = osk_strip(h)
     let gap = w/128.0
@@ -355,24 +521,35 @@ pub fn osk_key_rects(w: f32, h: f32, state: OskState) -> Vec<(Rect,OskKey)> {
     let pad = if state.number_row { 5.0f32 } else if strip == 40.0 { 7.0f32 } else { 9.0f32 }
     let dy = if state.number_row { 6.0f32 } else { 10.0f32 }
     let height = (h-strip-2.0*pad+dy)/(5-top).to_f32()-dy
-    let upper = (osk_mods(state) & MOD_SHIFT) != 0
+    let held_shift = (state.held & MOD_SHIFT) != 0
+    let corner = osk_corner_inset(state.corner_inset)
     for row in top..5u64 {
         let y = strip+pad+(row-top).to_f32()*(height+dy)
         let keys: Vec<OskKey> = []
         if row == 0 {
-            for cp in osk_scalars("1234567890-=") { keys.push(.Literal(cp)) }
+            for cp in osk_scalars("1234567890-=") {
+                keys.push(.Literal(osk_shift_char(cp, state.shift, held_shift)))
+            }
         } else {
-            keys = osk_grid_row(state.layer,row,upper)
+            keys = osk_grid_row(state.layer,row,state.shift,held_shift)
         }
+        let row_corner = if row == 4 { corner } else { 0.0f32 }
         if osk_split_gap(w,state) is .Some((left,right)) {
-            let cut = if row == 4 { 3u64 } else if row == 0 { 6u64 } else { 5u64 }
-            osk_span(mut out,keys,0,cut,rect(gap,y,left-gap,height),gap,row,true)
-            // Share the spacebar across both thumbs. Each symbol occurs once.
-            let begin = if row == 4 { cut-1 } else { cut }
-            osk_span(mut out,keys,begin,keys.len(),rect(right,y,w-gap-right,height),gap,row,true)
+            if row == 4 {
+                let next_layer: OskLayer = if state.layer == .Alpha { .Numbers } else { .Alpha }
+                let left_keys: Vec<OskKey> = [.Layer(next_layer), .Super, .Space]
+                let right_keys: Vec<OskKey> = [.Space, .Mic, .Hide]
+                osk_span(mut out,left_keys,0,3,rect(gap+row_corner,y,left-gap-row_corner,height),gap,row,true)
+                osk_span(mut out,right_keys,0,3,rect(right,y,w-gap-row_corner-right,height),gap,row,true)
+            } else {
+                let cut = if row == 0 { 6u64 } else { 5u64 }
+                osk_span(mut out,keys,0,cut,rect(gap,y,left-gap,height),gap,row,true)
+                osk_span(mut out,keys,cut,keys.len(),rect(right,y,w-gap-right,height),gap,row,true)
+            }
         } else {
-            let inset = if row == 2 { 4.5*gap } else { 0.0f32 }
-            osk_span(mut out,keys,0,keys.len(),rect(gap+inset,y,w-2.0*gap-inset,height),gap,row,false)
+            let inset = if row == 2 { 4.5*gap } else { row_corner }
+            let right_inset = if row == 4 { row_corner } else { 0.0f32 }
+            osk_span(mut out,keys,0,keys.len(),rect(gap+inset,y,w-2.0*gap-inset-right_inset,height),gap,row,false)
         }
     }
     move out
@@ -434,6 +611,7 @@ priv fn osk_mods(s: OskState) -> u32 {
 priv fn osk_active(s: OskState,key: OskKey) -> bool {
     match key {
         .More => s.page_two, .Fn => s.fn_active, .Split => s.split, .NumberRow => s.number_row,
+        .LayoutToggle => s.layout == .Terminal,
         .Mic => s.dictation is .Listening | .Transcribing,
         _ => (osk_mods(s) & osk_modifier(key)) != 0,
     }
@@ -443,20 +621,127 @@ priv fn osk_locked(s: OskState,key: OskKey) -> bool {
     (key == .Shift && s.shift == .CapsLock) || (s.locked & osk_modifier(key)) != 0
 }
 
-priv fn osk_key_colors(t: Theme, key: OskKey, s: OskState, down: bool) -> (u32,u32,u32) {
-    let c = t.palette
-    let cap = if c.mode == .Light { mix_rgb(theme_card_rgb(t),0xffffff,0.85) }
-        else { mix_rgb(theme_card_rgb(t),c.foreground,0.11) }
-    let muted = mix_rgb(theme_osk_background(t),cap,0.55)
-    let fill = if down { mix_rgb(cap,c.accent,0.75) }
-        else if osk_locked(s,key) { c.cyan }
-        else if key == .Mic && s.dictation == .Listening { c.accent }
-        else if key == .Mic && s.dictation == .Transcribing { mix_rgb(cap,c.accent,0.38) }
-        else if osk_active(s,key) { mix_rgb(muted,c.accent,0.34) }
-        else if key == .Enter || key == .DictateDone { mix_rgb(cap,c.accent,0.24) }
-        else if key is .Char(_) | .Space { cap }
-        else { muted }
-    (fill,c.accent,theme_text_on(t,c.foreground,fill))
+// Decoupled keyboard theme palettes: immune to desktop theme neon/wallpaper hues.
+@derive(Copy, Eq)
+pub struct OskPalette {
+    pub deck: u32,
+    pub cap: u32,
+    pub mod_cap: u32,
+    pub cap_border: u32,
+    pub lip: u32,
+    pub down_cap: u32,
+    pub active_cap: u32,
+    pub active_border: u32,
+    pub locked_cap: u32,
+    pub locked_ink: u32,
+    pub enter_cap: u32,
+    pub enter_ink: u32,
+    pub ink: u32,
+    pub popover_bg: u32,
+    pub popover_sel: u32,
+    pub popover_sel_ink: u32,
+    pub draw_lip: bool,
+}
+
+pub fn osk_resolve_theme(t: Theme, choice: OskTheme) -> OskTheme {
+    match choice {
+        .Auto => if t.palette.mode == .Light { .Light } else { .Dark },
+        other => other,
+    }
+}
+
+pub fn osk_palette(t: Theme, choice: OskTheme) -> OskPalette {
+    match osk_resolve_theme(t, choice) {
+        .Light => OskPalette {
+            deck: 0xd4d7dd,
+            cap: 0xffffff,
+            mod_cap: 0xbcc2cc,
+            cap_border: 0xb0b7c3,
+            lip: 0x9aa2b0,
+            down_cap: 0xaab2c0,
+            active_cap: 0xd8e4fa,
+            active_border: 0x2563eb,
+            locked_cap: 0x1e293b,
+            locked_ink: 0xffffff,
+            enter_cap: 0x1d4ed8,
+            enter_ink: 0xffffff,
+            ink: 0x14161a,
+            popover_bg: 0xf3f5f8,
+            popover_sel: 0x1d4ed8,
+            popover_sel_ink: 0xffffff,
+            draw_lip: true,
+        },
+        .OledBlack => OskPalette {
+            deck: 0x000000,
+            cap: 0x121316,
+            mod_cap: 0x0b0c0e,
+            cap_border: 0x2a2c32,
+            lip: 0x000000,
+            down_cap: 0x282b33,
+            active_cap: 0x16243a,
+            active_border: 0x60a5fa,
+            locked_cap: 0xe5e7eb,
+            locked_ink: 0x000000,
+            enter_cap: 0x1a2536,
+            enter_ink: 0xffffff,
+            ink: 0xffffff,
+            popover_bg: 0x0e0f12,
+            popover_sel: 0x1f3556,
+            popover_sel_ink: 0xffffff,
+            draw_lip: false,
+        },
+        _ => OskPalette {
+            deck: 0x181a1f,
+            cap: 0x2c2f36,
+            mod_cap: 0x21242a,
+            cap_border: 0x3b3f49,
+            lip: 0x0c0d10,
+            down_cap: 0x464b56,
+            active_cap: 0x273a5c,
+            active_border: 0x60a5fa,
+            locked_cap: 0xe5e9f0,
+            locked_ink: 0x14161a,
+            enter_cap: 0x2c3e58,
+            enter_ink: 0xf2f4f8,
+            ink: 0xf2f4f8,
+            popover_bg: 0x23262d,
+            popover_sel: 0x2c3e58,
+            popover_sel_ink: 0xffffff,
+            draw_lip: true,
+        },
+    }
+}
+
+pub fn osk_deck_background(t: Theme, choice: OskTheme) -> u32 {
+    osk_palette(t, choice).deck
+}
+
+pub fn osk_key_colors(t: Theme, key: OskKey, s: OskState, down: bool) -> (u32,u32,u32) {
+    let pal = osk_palette(t, s.theme)
+    let is_regular = key is .Char(_) | .Space
+    if down {
+        return (pal.down_cap, pal.active_border, pal.ink)
+    }
+    if osk_locked(s, key) {
+        return (pal.locked_cap, pal.active_border, pal.locked_ink)
+    }
+    if key == .Mic && s.dictation == .Listening {
+        return (pal.enter_cap, pal.active_border, pal.enter_ink)
+    }
+    if key == .Mic && s.dictation == .Transcribing {
+        return (pal.active_cap, pal.active_border, pal.ink)
+    }
+    if osk_active(s, key) {
+        return (pal.active_cap, pal.active_border, pal.ink)
+    }
+    if key == .Enter || key == .DictateDone {
+        if s.layout == .Terminal && key == .Enter {
+            return (pal.mod_cap, pal.cap_border, pal.ink)
+        }
+        return (pal.enter_cap, pal.cap_border, pal.enter_ink)
+    }
+    let fill = if is_regular { pal.cap } else { pal.mod_cap }
+    (fill, pal.cap_border, pal.ink)
 }
 
 pub fn osk_flick_char(key: OskKey) -> Option<u32> {
@@ -503,17 +788,18 @@ priv struct OskEffects {
     priv bars: Vec<(Rect,u32,u64)> = [],
 }
 
-priv fn osk_draw_bar(mut p: Painter,t: Theme,r: Rect,ch: u32,selected: u64) needs { GlSys } {
+priv fn osk_draw_bar(mut p: Painter,t: Theme,s: OskState,r: Rect,ch: u32,selected: u64) needs { GlSys } {
+    let pal = osk_palette(t, s.theme)
     let chars = osk_alternates(ch)
     let b = osk_popover(r,p.w,p.h,chars.len())
     let width = b.w/chars.len().to_f32()
-    let bg = theme_elevated_rgb(t)
-    painter_rect(mut p,b,osk_radius(b),bg)
+    painter_rect(mut p,b,osk_radius(b),pal.cap_border)
+    painter_rect(mut p,rect_inset(b,1.0),std.f32.max(0.0,osk_radius(b)-1.0),pal.popover_bg)
     let cell = rect(b.x+selected.to_f32()*width,b.y,width,b.h)
-    painter_rect(mut p,rect_inset(cell,2.0),OSK_KEY_RADIUS,t.palette.accent)
+    painter_rect(mut p,rect_inset(cell,2.0),OSK_KEY_RADIUS,pal.popover_sel)
     for i in 0..chars.len() {
         let box = rect(b.x+i.to_f32()*width,b.y,width,b.h)
-        osk_legend(mut p,box,chars[i],20.0,if i == selected { theme_on_accent(t) } else { theme_ink_on(t,bg) })
+        osk_legend(mut p,box,chars[i],20.0,if i == selected { pal.popover_sel_ink } else { pal.ink })
     }
 }
 
@@ -533,17 +819,16 @@ priv fn osk_arrow(mut p: Painter, x: f32, y: f32, dx: f32, dy: f32, ink: u32) {
 }
 
 priv fn osk_draw_cap(mut p: Painter,t: Theme,r: Rect,key: OskKey,s: OskState,down: bool,fade: bool) -> u32 {
+    let pal = osk_palette(t, s.theme)
     let (fill,edge,ink) = osk_key_colors(t,key,s,down)
     let radius = osk_radius(r)
-    let lip = mix_rgb(theme_osk_background(t),0,0.36)
-    painter_rect(mut p,rect(r.x,r.y+1.0,r.w,r.h),radius,lip)
-    // Inset fill keeps even the accented outline in the single fill batch.
-    if osk_active(s,key) || down {
-        painter_rect(mut p,r,radius,edge)
-        painter_rect(mut p,rect_inset(r,1.0),radius,fill)
-    } else {
-        painter_rect(mut p,r,radius,fill)
+    if pal.draw_lip {
+        painter_rect(mut p,rect(r.x,r.y+1.0,r.w,r.h),radius,pal.lip)
     }
+    // Nested inset fill draws crisp 1 px hairline borders on every keycap
+    // while staying inside the single RoundedFill batch (<= 3 GPU batches).
+    painter_rect(mut p,r,radius,edge)
+    painter_rect(mut p,rect_inset(r,1.0),std.f32.max(0.0,radius-1.0),fill)
     let x = r.x + r.w * 0.5
     let y = r.y + r.h * 0.5
     let opacity = p.opacity
@@ -569,10 +854,12 @@ priv fn osk_draw_ink(mut p: Painter,r: Rect,key: OskKey,s: OskState,ink: u32,fli
     let x = r.x+r.w*0.5
     let y = r.y+r.h*0.5
     let word = std.f32.min(15.0,r.w*0.29)
+    let term = s.layout == .Terminal
     match key {
         .Char(ch) => {
-            let size = if p.w >= 840.0 { 24.0f32 } else { 20.0f32 }
-            if s.layer == .Alpha && osk_flick_char(key) is .Some(alt) {
+            let size = if term { if p.w >= 840.0 { 20.0f32 } else { 18.0f32 } }
+                else if p.w >= 840.0 { 24.0f32 } else { 20.0f32 }
+            if !term && s.layer == .Alpha && osk_flick_char(key) is .Some(alt) {
                 if flick { return osk_legend(mut p,r,alt,size+4.0,ink) }
                 let small = if p.w >= 840.0 { 11.0f32 } else { 10.0f32 }
                 let corner = rect(r.x+r.w-17.0,r.y+1.0,14.0,small+4.0)
@@ -586,10 +873,17 @@ priv fn osk_draw_ink(mut p: Painter,r: Rect,key: OskKey,s: OskState,ink: u32,fli
         .Literal(ch) => osk_legend(mut p,r,ch,18.0,ink),
         .Function(n) => painter_center_baseline(mut p,r,"F$n",word,ink),
         .More => (),
-        .Space | .Ctrl | .Alt | .Super | .Home | .End | .Delete | .Tab | .Esc | .PageUp | .PageDown |
+        .Super => {
+            let sz = std.num.clamp(std.f32.min(r.w, r.h) * 0.36, 15.0, 20.0)
+            ui_omarchy_logo(mut p, x - sz * 0.5, y - sz * 0.5, sz, ink, true)
+        },
+        .LayoutToggle => {
+            painter_center_baseline(mut p, r, if term { "Std" } else { "PC" }, word, ink)
+        },
+        .Space | .Ctrl | .Alt | .Home | .End | .Delete | .Tab | .Esc | .PageUp | .PageDown |
         .Insert | .Undo | .Cut | .Copy | .Paste | .NumberRow | .Split | .Fn => {
             let label = match key {
-                .Space => "space", .Ctrl => "Ctrl", .Alt => "Alt", .Super => "Super", .Home => "Home",
+                .Space => "space", .Ctrl => "Ctrl", .Alt => "Alt", .Home => "Home",
                 .End => "End", .Delete => "Del", .Tab => "Tab", .Esc => "Esc", .PageUp => "PgUp",
                 .PageDown => "PgDn", .Insert => "Ins", .Undo => "Undo", .Cut => "Cut", .Copy => "Copy",
                 .Paste => "Paste", .NumberRow => "123#", .Split => "Split", _ => "Fn",
@@ -609,6 +903,8 @@ priv fn osk_draw_ink(mut p: Painter,r: Rect,key: OskKey,s: OskState,ink: u32,fli
         .Shift => {
             if s.shift == .CapsLock {
                 painter_center_baseline(mut p, r, "CAPS", word, ink)
+            } else if term {
+                painter_center_baseline(mut p, r, "Shift", word, ink)
             } else {
                 painter_rect_rgba(mut p,rect(x-4.0,y-0.5,8.0,8.0),0.0,ink,1.0,true)
                 painter_triangle(mut p, x - 9.0, y, x + 9.0, y, x, y - 9.0, ink)
@@ -624,10 +920,14 @@ priv fn osk_draw_ink(mut p: Painter,r: Rect,key: OskKey,s: OskState,ink: u32,fli
             painter_line(mut p, x + 6.0, y - 3.0, x, y + 3.0, 1.6, ink)
         },
         .Enter => {
-            painter_line(mut p, x + 9.0, y - 7.0, x + 9.0, y + 2.0, 2.0, ink)
-            painter_line(mut p, x + 9.0, y + 2.0, x - 9.0, y + 2.0, 2.0, ink)
-            for d in [-5.0f32, 5.0f32] {
-                painter_line(mut p, x - 4.0, y + 2.0 + d, x - 9.0, y + 2.0, 2.0, ink)
+            if term {
+                painter_center_baseline(mut p, r, "Enter", word, ink)
+            } else {
+                painter_line(mut p, x + 9.0, y - 7.0, x + 9.0, y + 2.0, 2.0, ink)
+                painter_line(mut p, x + 9.0, y + 2.0, x - 9.0, y + 2.0, 2.0, ink)
+                for d in [-5.0f32, 5.0f32] {
+                    painter_line(mut p, x - 4.0, y + 2.0 + d, x - 9.0, y + 2.0, 2.0, ink)
+                }
             }
         },
         .Hide => {
@@ -673,13 +973,9 @@ priv fn osk_draw_ink(mut p: Painter,r: Rect,key: OskKey,s: OskState,ink: u32,fli
     }
 }
 
-priv fn osk_dictation_pill_colors(t: Theme) -> (u32, u32) {
-    let c = t.palette
-    let cap = if c.mode == .Light { mix_rgb(theme_card_rgb(t), 0xffffff, 0.88) }
-        else { mix_rgb(theme_osk_background(t), c.background, 0.55) }
-    let fill = if c.mode == .Light { mix_rgb(theme_osk_background(t), cap, 0.72) }
-        else { mix_rgb(cap, 0x05060a, 0.35) }
-    (fill, theme_text_on(t, c.foreground, fill))
+priv fn osk_dictation_pill_colors(t: Theme, choice: OskTheme) -> (u32, u32) {
+    let pal = osk_palette(t, choice)
+    (pal.mod_cap, pal.ink)
 }
 
 priv fn osk_dictation_tail_fit(mut p: Painter, text: str, max_w: f32, size: f32) -> str needs { GlSys } {
@@ -714,16 +1010,17 @@ priv fn osk_dictation_scope_box(pill: Rect, reveal: f32) -> (f32, f32) {
 }
 
 // Blood-Hex Liquid Glass capsule + dual-helix phosphor dot-scope (uses ONLY RoundedFill rects to keep <= 3 GPU batches).
-priv fn osk_draw_dictation_pill_cap(mut p: Painter, t: Theme, d: DictationView, phase: DictationPhase, fade: bool) {
+priv fn osk_draw_dictation_pill_cap(mut p: Painter, t: Theme, s: OskState, d: DictationView, phase: DictationPhase, fade: bool) {
     let (_, base_pill, _) = osk_dictation_rects(p.w, p.h, phase)
     if base_pill.w <= 24.0 { return }
     let open = if phase == .Listening { std.num.clamp(d.capsule_open, 0.18, 1.0) } else { 1.0f32 }
     let pw_vis = base_pill.h + (base_pill.w - base_pill.h) * open
     let pill = rect(base_pill.x + (base_pill.w - pw_vis) * 0.5, base_pill.y, pw_vis, base_pill.h)
-    let (fill, ink) = osk_dictation_pill_colors(t)
+    let pal = osk_palette(t, s.theme)
+    let (fill, ink) = osk_dictation_pill_colors(t, s.theme)
     let radius = pill.h * 0.5
     let c = t.palette
-    let accent = c.accent
+    let accent = pal.active_border
     let cyan = c.cyan
     let voice = std.num.clamp(d.voice_level, 0.0, 1.0)
     let syl = std.num.clamp(d.syllable_pulse, 0.0, 1.0)
@@ -736,10 +1033,11 @@ priv fn osk_draw_dictation_pill_cap(mut p: Painter, t: Theme, d: DictationView, 
     }
 
     // Layered Blood-Hex Liquid Glass housing (base dark glass fill + real GLES2 orb_wrap_optics overlay)
-    let shadow = mix_rgb(theme_osk_background(t), 0x000000, 0.45)
-    painter_rect(mut p, rect(pill.x, pill.y + 1.5, pill.w, pill.h), radius, shadow)
+    if pal.draw_lip {
+        painter_rect(mut p, rect(pill.x, pill.y + 1.5, pill.w, pill.h), radius, pal.lip)
+    }
 
-    let rim_idle = if c.mode == .Light { mix_rgb(fill, 0x000000, 0.14) } else { mix_rgb(fill, 0xffffff, 0.14) }
+    let rim_idle = pal.cap_border
     let rim_glow = if phase == .Listening {
         mix_rgb(rim_idle, accent, 0.22 + 0.45 * voice)
     } else if phase == .Transcribing {
@@ -819,10 +1117,10 @@ priv fn osk_draw_dictation_pill_cap(mut p: Painter, t: Theme, d: DictationView, 
     p.opacity = opacity
 }
 
-priv fn osk_draw_dictation_pill_ink(mut p: Painter, t: Theme, d: DictationView, phase: DictationPhase) needs { GlSys } {
+priv fn osk_draw_dictation_pill_ink(mut p: Painter, t: Theme, s: OskState, d: DictationView, phase: DictationPhase) needs { GlSys } {
     let (_, pill, _) = osk_dictation_rects(p.w, p.h, phase)
     if pill.w <= 24.0 { return }
-    let (fill, ink) = osk_dictation_pill_colors(t)
+    let (fill, ink) = osk_dictation_pill_colors(t, s.theme)
     if phase == .Listening {
         if !d.preview_text.is_empty() {
             let rev = std.num.clamp(d.preview_reveal, 0.25, 1.0)
@@ -860,7 +1158,7 @@ priv fn osk_draw_dictation_pill_ink(mut p: Painter, t: Theme, d: DictationView, 
 pub fn ui_osk_draw(mut p: Painter, m: Model, pressed_hits: Vec<Hit>, mut hits: Vec<Hit>, effects: OskEffects = OskEffects {}) needs { GlSys } {
     let t: view Theme = m.theme
     let s = m.osk
-    painter_rect(mut p,rect(0.0,0.0,p.w,p.h),0.0,theme_osk_background(t))
+    painter_rect(mut p,rect(0.0,0.0,p.w,p.h),0.0,osk_deck_background(t, s.theme))
     p.stroke_ink = true
     let keys = osk_key_rects(p.w,p.h,s)
     // Record all fills before ink. This avoids the painter's backwards
@@ -874,12 +1172,12 @@ pub fn ui_osk_draw(mut p: Painter, m: Model, pressed_hits: Vec<Hit>, mut hits: V
         ui_hit(mut hits,cell,.OskKey(key))
     }
     if s.dictation != .Idle && p.w >= 534.0 {
-        osk_draw_dictation_pill_cap(mut p, t, m.dictation, s.dictation, effects.fade)
+        osk_draw_dictation_pill_cap(mut p, t, s, m.dictation, s.dictation, effects.fade)
     }
     let bars: Vec<Rect> = []
     for bar in effects.bars {
         bars.push(osk_popover(bar.0,p.w,p.h,osk_alternates(bar.1).len()))
-        osk_draw_bar(mut p,t,bar.0,bar.1,bar.2)
+        osk_draw_bar(mut p,t,s,bar.0,bar.1,bar.2)
     }
     let opacity = p.opacity
     if effects.fade { p.opacity *= 0.15 }
@@ -890,7 +1188,7 @@ pub fn ui_osk_draw(mut p: Painter, m: Model, pressed_hits: Vec<Hit>, mut hits: V
         osk_draw_ink(mut p,r,key,s,inks[i],effects.flicks.contains(cell))
     }
     if s.dictation != .Idle && p.w >= 534.0 {
-        osk_draw_dictation_pill_ink(mut p, t, m.dictation, s.dictation)
+        osk_draw_dictation_pill_ink(mut p, t, s, m.dictation, s.dictation)
     }
     p.opacity = opacity
 }

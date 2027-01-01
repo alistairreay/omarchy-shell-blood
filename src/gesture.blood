@@ -12,7 +12,11 @@ priv const PANEL_DISMISS_DIST: f32 = 48.0
 priv const PANEL_FLICK_DIST: f32 = 28.0
 priv const PANEL_FLICK_VELOCITY: f32 = 0.35
 priv const OSK_GRIP: f32 = 44.0
+priv const OSK_BOTTOM_GRIP: f32 = 240.0
 priv const OSK_DISMISS_DIST: f32 = 48.0
+priv const OSK_BOTTOM_DISMISS_DIST: f32 = 52.0
+priv const OSK_DECK_DISMISS_DIST: f32 = 85.0
+priv const OSK_DISMISS_RATIO: f32 = 1.4
 priv const OSK_FLICK_DIST: f32 = 28.0
 priv const OSK_FLICK_VELOCITY: f32 = 0.40
 priv const LOCK_FLICK_DIST: f32 = 40.0
@@ -109,10 +113,25 @@ priv fn gesture_swipe(s: GestureSlot, flick: bool, ms: u64) -> GestureOutcome {
         // Only the grip is in deck coordinates. Distances and velocity
         // stay in surface coordinates as the spring moves under the hand.
         let grip_y = if s.surface is .OskReveal(offset) { s.start.y-offset } else { s.start.y }
-        if grip_y < 0.0 || grip_y > OSK_GRIP { return .None }
-        if flick {
-            if dy >= OSK_FLICK_DIST && v >= OSK_FLICK_VELOCITY { return .CloseOsk }
-        } else if dy >= OSK_DISMISS_DIST { return .CloseOsk }
+        if grip_y < 0.0 { return .None }
+        let abs_dx = std.f32.abs(s.last.x - s.start.x)
+        // Top utility strip: quick dismiss on short pull or downward flick.
+        if grip_y <= OSK_GRIP {
+            if flick {
+                if dy >= OSK_FLICK_DIST && v >= OSK_FLICK_VELOCITY { return .CloseOsk }
+            } else if dy >= OSK_DISMISS_DIST { return .CloseOsk }
+            return .None
+        }
+        // Bottom spacebar row: no letter flick alternates live here, so a crisp
+        // downward drag cleanly dismisses while horizontal scrubbing stays safe.
+        if grip_y >= OSK_BOTTOM_GRIP {
+            if dy >= OSK_BOTTOM_DISMISS_DIST && dy > abs_dx * OSK_DISMISS_RATIO { return .CloseOsk }
+            return .None
+        }
+        // Main letter deck: require a clear long downward drag (>= 85 px and steep
+        // vertical angle) so short iPadOS letter flick alternates (~25-65 px) NEVER
+        // accidentally dismiss the keyboard.
+        if dy >= OSK_DECK_DISMISS_DIST && dy > abs_dx * OSK_DISMISS_RATIO { return .CloseOsk }
         return .None
     }
     let action: GestureOutcome = match s.surface {

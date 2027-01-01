@@ -221,7 +221,7 @@ priv fn settings_height(m: Model,pane: Rect) -> f32 {
     let rows = match a.page {
         .Theme => (172.0 + 12.0) * ((a.themes.len()+cols-1)/cols).to_f32(),
         .Background => 58.0 + (wallpaper_height(b,cols)+12.0)*((a.backgrounds.len()+cols-1)/cols).to_f32(),
-        .Appearance => 1272.0 + (icon_h + 12.0)*((a.icons.len()+cols-1)/cols).to_f32(),
+        .Appearance => 1452.0 + (icon_h + 12.0)*((a.icons.len()+cols-1)/cols).to_f32(),
         .Display => if b.w < 332.0 { 548.0 } else { 498.0 },
         .Power => 980.0,
         .Wifi => 272.0+56.0*m.wifi_modal.networks.len().to_f32(),
@@ -533,7 +533,31 @@ priv fn settings_appearance(mut p: Painter,m: Model,mut hits: Vec<Hit>,pane: Rec
     }
     b.y += 56.0
 
-    // 2. WINDOWS (grouped card + crisp hairlines)
+    // 2. KEYBOARD (Decoupled Keyboard Themes & Optional 5-Row Terminal Layout)
+    if intersects(rect(b.x,b.y,b.w,28.0),pane) { settings_section(mut p,m,b,"Keyboard") }
+    b.y += 28.0
+    if intersects(rect(b.x,b.y,b.w,20.0),pane) { settings_sublabel(mut p,m,b,"Keyboard Theme") }
+    b.y += 20.0
+    let kbd_themes: Vec<OskTheme> = [.Auto, .Light, .Dark, .OledBlack]
+    for i in 0..4 {
+        let cell = settings_segment(b,4,i)
+        if intersects(cell,pane) {
+            page_choice(mut p,m,mut hits,cell,.SetKeyboardTheme(kbd_themes[i]),osk_theme_label(kbd_themes[i]),m.osk_theme == kbd_themes[i])
+        }
+    }
+    b.y += 50.0
+    if intersects(rect(b.x,b.y,b.w,20.0),pane) { settings_sublabel(mut p,m,b,"Keyboard Layout") }
+    b.y += 20.0
+    let kbd_layouts: Vec<OskLayout> = [.Standard, .Terminal]
+    for i in 0..2 {
+        let cell = settings_segment(b,2,i)
+        if intersects(cell,pane) {
+            page_choice(mut p,m,mut hits,cell,.SetKeyboardLayout(kbd_layouts[i]),osk_layout_label(kbd_layouts[i]),m.osk_layout == kbd_layouts[i])
+        }
+    }
+    b.y += 56.0
+
+    // 3. WINDOWS (grouped card + crisp hairlines)
     if intersects(rect(b.x,b.y,b.w,28.0),pane) { settings_section(mut p,m,b,"Windows") }
     b.y += 28.0
     let win_grp = rect(b.x, b.y, b.w, 184.0)

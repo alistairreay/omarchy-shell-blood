@@ -122,7 +122,18 @@ priv fn control_layout_at(m: Model, w: f32, h: f32, reveal: f32, compact: bool) 
     let side_gap = if spacing.gaps_configured { std.f32.min(gap,std.f32.max(0.0,w-width)) } else { 10.0 }
     let x = if phone { 0.0f32 } else { w-width-side_gap }
     let top = r*span-height*grow
-    if m.clock_panel {
+    if m.omarchy_menu.open {
+        let want_w = if ow >= oh { 440.0f32 } else { 400.0f32 }
+        width = std.f32.min(want_w, w - 16.0)
+        let cap_frac = if oh <= 800.0 { 0.74f32 } else { 0.68f32 }
+        let max_h = std.f32.min(oh * cap_frac, std.f32.min(h - 16.0, available - 16.0))
+        let rows_n = omarchy_menu_visible_pure(m.omarchy_menu).len()
+        height = menu_modal_height(rows_n, max_h)
+        x = (w - width) * 0.5
+        let cy = if m.osk.visible { 8.0f32 } else { std.f32.max(8.0, (h - height) * 0.5) }
+        span = cy + height
+        top = r * span - height * grow
+    } else if m.clock_panel {
         width = std.f32.min(520.0, w - 24.0)
         height = std.f32.min(446.0, oh - 48.0)
         x = (w - width) * 0.5
@@ -152,6 +163,7 @@ priv fn control_slide(mut m: Model, page: str, now: u64) {
     m.control.confirm = 0
     m.power_menu = false
     m.clock_panel = false
+    m.omarchy_menu.open = false
     m.page = 0
     let from = m.control.subpage_track.value
     if enter && m.control.page != page {
@@ -353,7 +365,8 @@ priv fn control_page_draw(mut p: Painter, m: Model, mut hits: Vec<Hit>, l: Contr
     let d = p.batches.len()
     let local: Vec<Hit> = []
     painter_push_clip(mut p,rect(-offset,0.0,p.w,p.h))
-    if m.clock_panel { ui_clock_panel_draw(mut p,m,mut local) }
+    if m.omarchy_menu.open { ui_omarchy_menu_draw(mut p,m,mut local) }
+    else if m.clock_panel { ui_clock_panel_draw(mut p,m,mut local) }
     else if m.control.confirm != 0 || m.power_menu { ui_power_draw(mut p,m,mut local) }
     else if sub { ui_subpage_draw(mut p,m,mut local) }
     else { control_main(mut p,m,mut local) }
@@ -396,14 +409,16 @@ pub fn ui_control_draw(mut p: Painter, m: Model, mut hits: Vec<Hit>) needs { GlS
     let scrim = m.theme.menu.scrim
     let reveal = std.num.clamp(pos,0.0,1.0)
     if !p.separate_scrim { painter_rect_rgba(mut p,screen,0.0,scrim.rgb,scrim.alpha*reveal) }
-    let look = ui_panel_theme(.Control,m.theme)
+    let look = if m.omarchy_menu.open { m.theme.menu } else { ui_panel_theme(.Control,m.theme) }
     let opacity = p.opacity
     p.opacity *= std.f32.min(1.0,reveal*4.0)
-    let width = if m.power_menu || m.clock_panel { std.f32.max(1.0, m.theme.popup_control_width) } else if l.phone { 0.0 } else { look.border_width }
+    let width = if m.omarchy_menu.open { std.f32.max(1.5, look.border_width) }
+        else if m.power_menu || m.clock_panel { std.f32.max(1.0, m.theme.popup_control_width) }
+        else if l.phone { 0.0 } else { look.border_width }
     ui_sheet(mut p,m.theme,l.card,8.0,look.background,look.border,width)
     p.w = l.width
     p.h = l.height
-    let shift = if m.power_menu || m.clock_panel || m.control.confirm != 0 { 0.0f32 } else { m.control.subpage_track.value }
+    let shift = if m.omarchy_menu.open || m.power_menu || m.clock_panel || m.control.confirm != 0 { 0.0f32 } else { m.control.subpage_track.value }
     if shift < 1.0 { control_page_draw(mut p,m,mut hits,l,-shift*p.w,false) }
     if shift > 0.0 { control_page_draw(mut p,m,mut hits,l,(1.0-shift)*p.w,true) }
     p.w = screen.w

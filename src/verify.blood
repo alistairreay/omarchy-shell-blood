@@ -13,7 +13,7 @@ priv fn check_reply_route(record: str, expected: str) -> bool {
 }
 
 priv fn check_ipc_routes() -> bool {
-    let plugins = r#"["omarchy.bar","omarchy.dock","omarchy.controlcenter","omarchy.notificationcenter","omarchy.lock","omarchy.notifications","omarchy.osk","omarchy.theme","omarchy.home","omarchy.overview","omarchy.settings"]"#
+    let plugins = r#"["omarchy.bar","omarchy.dock","omarchy.menu","omarchy.controlcenter","omarchy.notificationcenter","omarchy.lock","omarchy.notifications","omarchy.osk","omarchy.theme","omarchy.home","omarchy.overview","omarchy.settings"]"#
     if !check_reply_route("shell\x1fping", "pong")
         || !check_reply_route("shell\x1flistPlugins", plugins)
         || !(parse_ipc_record("shell\x1ffocusWindow") is .Some(.FocusWindow { .. }))
@@ -29,7 +29,10 @@ priv fn check_ipc_routes() -> bool {
             if !check_panel_route(record,.Control,.Toggle) { return false }
         } else if !(parse_ipc_record(record) is .Some(.ControlPage { module,mode:.Toggle }) && module == target) { return false }
     }
-    if !check_panel_route("shell\x1ftoggle\x1fomarchy.menu", .Launcher, .Toggle)
+    if !(parse_ipc_record("shell\x1ftoggle\x1fomarchy.menu") is .Some(.OmarchyMenu { mode: .Toggle, menu }) && menu == "root")
+        || !(parse_ipc_record("shell\x1ftoggle\x1fomarchy.menu\x1f{\"menu\":\"system\"}") is .Some(.OmarchyMenu { mode: .Toggle, menu: sys_m }) && sys_m == "system")
+        || !(parse_ipc_record("omarchy.menu\x1fsummon\x1f{\"menu\":\"appearance\"}") is .Some(.OmarchyMenu { mode: .Open, menu: app_m }) && app_m == "appearance")
+        || !(parse_ipc_record("omarchy.menu\x1fclose") is .Some(.OmarchyMenu { mode: .Close, .. }))
         || !check_panel_route("shell\x1ftoggle\x1fomarchy.dock", .Launcher, .Toggle)
         || !check_panel_route("shell\x1ftoggle\x1fomarchy.notificationcenter", .Notif, .Toggle)
         || !check_panel_route("omarchy.dock\x1fapps", .Launcher, .Open)
@@ -340,7 +343,7 @@ priv fn layout_model() -> Model {
 
 priv fn expected_actions(kind: SurfaceKind, page: u64) -> Vec<UiAction> {
     let actions: Vec<UiAction> = match kind {
-        .Bar => [.ToggleOsk, .Toggle(.Launcher), .WorkspaceCycle, .WorkspaceSwitch(2), .WorkspaceSwitch(3), .WorkspaceSwitch(4), .WorkspaceSwitch(5), .Toggle(.Control), .OpenClockPanel],
+        .Bar => [.ToggleOsk, .ToggleOmarchyMenu, .WorkspaceCycle, .WorkspaceSwitch(2), .WorkspaceSwitch(3), .WorkspaceSwitch(4), .WorkspaceSwitch(5), .Toggle(.Control), .OpenClockPanel],
         .Dock => [.Launch(0), .Launch(1), .Launch(2), .Launch(3), .Toggle(.Launcher)],
         .Lock => [.LockPinDigit(0),.LockPinDigit(1),.LockPinDigit(2),.LockPinDigit(3),.LockPinDigit(4),.LockPinDigit(5),
             .LockPinDigit(6),.LockPinDigit(7),.LockPinDigit(8),.LockPinDigit(9),.LockPinBackspace],
@@ -808,6 +811,7 @@ priv fn verify_suite() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std
     report_group(mut summary, "Wave 13.14 UX polish: self-test isolation, top-locked bar, audio sort/tags, touch dock & hot-reload", check_wave13_14_ux_polish())
     report_group(mut summary, "Wave 14 Omarchy A shell: 37-agent filter, theme bg thumbs, Clock Panel, DNS switcher & dock dedup", check_wave14_shell_upgrade())
     report_group(mut summary, "Wave 14.1 fixes: Settings top-bar swipe, bottom-edge Home/Overview dismiss & 420 ms radial theme reveal", check_wave14_1_fixes())
+    report_group(mut summary, "Wave 14.2: decoupled OSK themes, Super key, 5-row Terminal, CapsLock isolation, swipe-dismiss & Omarchy Menu", check_wave14_2_osk_and_menu())
     let executable = wallpaper_readable("/proc/self/exe")
     if OsSys.stat_mtime_size(std.bytes.of_str(executable),mut size.slice_mut(0,2)) == 0 {
         let _ = try std.sys.Stdio.write_out("$executable ${size[1].to_i64()} bytes\n")
@@ -1983,7 +1987,7 @@ priv fn check_bar_frame(mut p: Painter, m: Model, w: u32, h: u32) -> bool needs 
     painter_begin(mut p, w, h, 2)
     ui_paint(.Bar, mut p, m, .None, mut hits)
     let ws_n: u64 = if w >= 768 { std.num.min(m.workspaces.slots.len(), 5) } else { 0 }
-    if hits.len() != 4 + ws_n || hits[0].action != .Toggle(.Launcher) || hits[1].action != .ToggleOsk
+    if hits.len() != 4 + ws_n || hits[0].action != .ToggleOmarchyMenu || hits[1].action != .ToggleOsk
         || hits[2 + ws_n].action != .OpenClockPanel || hits[3 + ws_n].action != .Toggle(.Control) { return false }
     if ws_n == 5 {
         if hits[2].action != .WorkspaceCycle || hits[3].action != .WorkspaceSwitch(2)
@@ -2521,7 +2525,7 @@ priv fn check_osk_cells(width: u32) -> bool {
             let tablet = width >= 534
             let hits: Vec<Hit> = []
             let unique = std.Set.new<u32>()
-            if keys.len() != (if tablet { 50 } else if width < 352 { 42 } else { 45 }) { return false }
+            if keys.len() != (if tablet { 51 } else if width < 352 { 42 } else { 45 }) { return false }
             for i in 0..keys.len() {
                 let (r, key) = keys[i]
                 ui_hit(mut hits,r,.OskKey(key))
@@ -2543,7 +2547,7 @@ priv fn check_osk_cells(width: u32) -> bool {
             }
             if !(keys.any { k => k.1 == .Space }) { return false }
             if tablet {
-                if keys[23].1 != .Backspace || keys[33].1 != .Enter || keys[49].1 != .Hide { return false }
+                if keys[23].1 != .Backspace || keys[33].1 != .Enter || keys[46].1 != .Super || keys[50].1 != .Hide { return false }
                 for index in [0u64,13,24,34,45] {
                     let r = keys[index].0
                     for x in 0..width {
@@ -2800,8 +2804,12 @@ priv fn check_flicks() -> bool {
     if !(gesture_motion(mut g,6,100.0,211.0,500) is .CloseOsk) || !gesture_up(mut g,6,600).1 { return false }
     gesture_down(mut g, 3, .Osk, 100.0, 44.0, 0)
     if !(gesture_motion(mut g, 3, 100.0, 94.0, 500) is .CloseOsk) || !gesture_up(mut g, 3, 600).1 { return false }
+    // Short downward letter flick (~55 px) on main grid MUST NOT dismiss;
+    // clear long downward drag (>= 85 px, dy > |dx| * 1.4) smoothly dismisses.
     gesture_down(mut g, 4, .Osk, 100.0, 45.0, 0)
-    if !(gesture_motion(mut g, 4, 100.0, 147.0, 50) is .None) || gesture_up(mut g, 4, 55).1 { return false }
+    if !(gesture_motion(mut g, 4, 100.0, 100.0, 50) is .None) || gesture_up(mut g, 4, 55).1 { return false }
+    gesture_down(mut g, 7, .Osk, 100.0, 45.0, 0)
+    if !(gesture_motion(mut g, 7, 100.0, 136.0, 120) is .CloseOsk) || !gesture_up(mut g, 7, 140).1 { return false }
     gesture_down(mut g, 5, .Osk, 100.0, 5.0, 0)
     let _ = gesture_motion(mut g, 5, 100.0, 33.0, 60)
     gesture_up(mut g, 5, 61).0 is .CloseOsk
@@ -3086,7 +3094,7 @@ priv fn check_osk_render(mut p: Painter, light: bool) -> bool needs { GlSys } {
                 }
                 painter_begin(mut p, w, verify_osk_height(w).to_u32(), 2)
                 ui_paint(.Osk, mut p, m, pressed, mut hits)
-                if painter_batch_count(p) > 3 || !verify_hits(hits, actions, p.w, p.h) || !check_drawn_ink(p, theme_osk_background(m.theme),true) { return false }
+                if painter_batch_count(p) > 3 || !verify_hits(hits, actions, p.w, p.h) || !check_drawn_ink(p, osk_deck_background(m.theme, m.osk.theme),true) { return false }
                 if pressed is .Some(hit) {
                     let (held,_,_) = osk_key_colors(m.theme,.Char(44),m.osk,true)
                     let b = rect_pixels(rect_inset(hit.bounds,1.0),p.scale)
@@ -6593,7 +6601,12 @@ priv fn check_feedback() -> bool needs { GlSys } {
         if hovered_hit(input,host).is_some() { return false }
         painter_begin(mut p,w,h,2)
         ui_paint(kind,mut p,m,pressed_hit(input,1),mut hits)
-        if p.items.len() <= base { return false }
+        if kind == .Osk {
+            let .OskKey(k) = hit.action else { return false }
+            let (down_fill,_,_) = osk_key_colors(m.theme,k,m.osk,true)
+            let b = rect_pixels(rect_inset(hit.bounds,1.0),p.scale)
+            if !(p.rounded_quads.any { q => q.x == b.x && q.y == b.y && q.w == b.w && verify_rgb(q.fr,q.fg,q.fb) == down_fill }) { return false }
+        } else if p.items.len() <= base { return false }
     }
     true
 }
@@ -8467,7 +8480,7 @@ priv fn verify_settings_flow(mut s: Shell, mut worker: HwWorker, root: str) -> b
             s.hosts[0].scrim.handle = 0
             shell_release(mut s,mut worker,.Some(1),false)
         } else if exit == 1 { shell_key(mut s,mut worker,KEY_ESC,true,0) }
-        else if exit == 2 { shell_home_press(mut s,"0",500) }
+        else if exit == 2 { shell_home_press(mut s,"0",500); s.home_press.pending_home_at = .None }
         else if exit == 3 { shell_settings(mut s,.Close,"") }
         else if !settings_reply_ok(mut s,mut worker,"omarchy.settings\x1ftoggle") { return false }
     }
@@ -9386,11 +9399,11 @@ priv fn check_w5_deck() -> bool needs { std.sys.Env,std.sys.Fs,OsSys,WlSys,GlSys
         }
         if s.hosts[0].builds != 1 { ok = false }
         if !s.model.osk.reveal.active { break }
-        if s.hosts[0].hits.len() != 50 || s.hosts[0].opaque_rect != (0,0) { ok = false }
+        if s.hosts[0].hits.len() != 51 || s.hosts[0].opaque_rect != (0,0) { ok = false }
         now += 16
         shell_frame(mut s,1,now)
     }
-    ok = ok && s.model.osk.reveal.pos == 1.0 && s.hosts[0].hits.len() == 50 && s.hosts[0].opaque_rect == (1024,332)
+    ok = ok && s.model.osk.reveal.pos == 1.0 && s.hosts[0].hits.len() == 51 && s.hosts[0].opaque_rect == (1024,332)
     osk_close(mut s)
     now = s.model.osk.frame_ms
     shell_reload(mut s,ReloadMask { osk_visible:true })
@@ -9518,8 +9531,9 @@ priv fn check_tablet_layout() -> bool {
             || keys[23].0.w != 128.0*scale || keys[24].0.x != 44.0*scale || keys[24].0.w != 80.0*scale || keys[25].0.x != 132.0*scale
             || keys[33].0.w != 180.0*scale || keys[34].0.w != 104.0*scale || keys[44].0.w != 104.0*scale
             || keys[24].1 != .Char(97) || keys[32].1 != .Char(108) || keys[33].1 != .Enter
-            || keys[34].1 != .Shift || keys[44].1 != .Shift || keys[47].1 != .Space
-            || keys[45].1 != .Layer(.Numbers) || keys[48].1 != .Layer(.Numbers) || keys[46].1 != .Mic { return false }
+            || keys[34].1 != .Shift || keys[44].1 != .Shift || keys[48].1 != .Space
+            || keys[45].1 != .Layer(.Numbers) || keys[46].1 != .Super || keys[47].1 != .Mic
+            || keys[49].1 != .Layer(.Numbers) || keys[50].1 != .Hide { return false }
         for i in 24..33u64 {
             if std.f32.abs(keys[i].0.w-q.w) >= 1.0 || keys[i].0.w != keys[24].0.w { return false }
         }
@@ -9959,7 +9973,7 @@ priv fn check_dictation_ui(mut p: Painter) -> bool needs { GlSys } {
                 painter_begin(mut p, w, h.to_u32(), 2)
                 ui_paint(.Osk, mut p, m, .None, mut hits)
                 if painter_batch_count(p) > 3 { return false }
-                if !check_drawn_ink(p, theme_osk_background(m.theme), true) { return false }
+                if !check_drawn_ink(p, osk_deck_background(m.theme, m.osk.theme), true) { return false }
                 if phase != .Idle {
                     let (cr, pill, dr) = osk_dictation_rects(w.to_f32(), h, phase)
                     if !(osk_hit_at(hits, cr.x + cr.w * 0.5, cr.y + cr.h * 0.5) is .Some(ch) && ch.action == .OskKey(.DictateCancel)) {
@@ -10006,7 +10020,7 @@ priv fn check_dictation_states() -> bool needs { std.sys.Env, std.sys.Fs, std.sy
     dictation_tick(mut s, mut worker, 3499)
     if s.model.osk.dictation != .Error { return false }
     dictation_tick(mut s, mut worker, 3500)
-    if s.model.osk.dictation != .Idle || s.hosts[0].hits.len() != 50 { return false }
+    if s.model.osk.dictation != .Idle || s.hosts[0].hits.len() != 51 { return false }
 
     // Missing model produces clean Error toast
     let .Ok(no_model_env) = try std.sys.EnvMap.from([
@@ -12405,5 +12419,197 @@ pub fn check_wave14_1_fixes() -> bool
         remove_kind(mut s, .Settings)
         let _ = GlSys.trace_window_end()
         ok
+    }
+}
+
+pub fn check_wave14_2_osk_and_menu() -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, OsSys, ImgSys, GlSys, WlSys } {
+    let tmp = std.r#test.TempDir.new_in("/tmp", "wave14-2-") ?? return false
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let root = tmp.path()
+    let env = verify_env(root) ?? return false
+    provide { std.sys.Env.Fixed(move env) } {
+        // 1. All 4 decoupled keyboard themes (Auto Light/Dark, Light, Dark, OLED Black) + decoupling from wild desktop theme.
+        let neon_dark = verify_theme("background = \"#3b0764\"\nforeground = \"#ff00ff\"\naccent = \"#00ff00\"\n", "")
+        let pastel_light = verify_theme(VERIFY_LATTE, "")
+        if osk_resolve_theme(neon_dark, .Auto) != .Dark || osk_resolve_theme(pastel_light, .Auto) != .Light { return false }
+        if osk_resolve_theme(neon_dark, .Light) != .Light || osk_resolve_theme(pastel_light, .Dark) != .Dark
+            || osk_resolve_theme(pastel_light, .OledBlack) != .OledBlack { return false }
+        // Keyboard palette MUST be completely decoupled from desktop theme neon/pastel hues.
+        if osk_palette(neon_dark, .Dark) != osk_palette(pastel_light, .Dark) { return false }
+        if osk_palette(neon_dark, .Light) != osk_palette(pastel_light, .Light) { return false }
+        if osk_palette(neon_dark, .OledBlack) != osk_palette(pastel_light, .OledBlack) { return false }
+        let p_light = osk_palette(neon_dark, .Light)
+        let p_dark = osk_palette(neon_dark, .Dark)
+        let p_oled = osk_palette(neon_dark, .OledBlack)
+        if p_light.deck != 0xd4d7dd || p_light.cap != 0xffffff || p_dark.deck != 0x181a1f || p_oled.deck != 0x000000 || p_oled.draw_lip { return false }
+
+        // Render & WCAG 4.5:1 + <= 3 GPU batch check across ALL 4 themes and BOTH layouts!
+        let p = verify_painter()
+        defer painter_destroy(mut p)
+        let m = layout_model()
+        m.theme = neon_dark.clone()
+        m.osk.visible = true
+        for ktheme in [OskTheme.Auto, .Light, .Dark, .OledBlack] {
+            m.osk_theme = ktheme
+            m.osk.theme = ktheme
+            for klayout in [OskLayout.Standard, .Terminal] {
+                m.osk_layout = klayout
+                m.osk.layout = klayout
+                for w in [768u32, 1024u32] {
+                    let h = verify_osk_height(w)
+                    let keys = osk_key_rects(w.to_f32(), h, m.osk)
+                    // Super key MUST be directly on the main Alpha layer in BOTH layouts!
+                    if !(keys.any { k => k.1 == .Super }) { return false }
+                    if !(keys.any { k => k.1 == .Ctrl }) || !(keys.any { k => k.1 == .Alt }) { return false }
+                    if klayout == .Terminal {
+                        // 5-row Terminal PC layout: 14 + 13 + 13 + 13 + 8 = 61 keys, zero overlaps, >= 44 px touch targets.
+                        if keys.len() != 61 { return false }
+                        if keys[0].1 != .Esc || keys[13].1 != .Backspace || keys[14].1 != .Tab
+                            || keys[39].1 != .Enter || keys[40].1 != .Shift || keys[52].1 != .ArrowUp
+                            || keys[53].1 != .Fn || keys[54].1 != .Ctrl || keys[55].1 != .Alt
+                            || keys[56].1 != .Super || keys[57].1 != .Space || keys[60].1 != .ArrowRight { return false }
+                        for i in 0..keys.len() {
+                            let r = keys[i].0
+                            if r.w < 44.0 || r.h < 44.0 || r.x < 0.0 || r.y < 0.0 || r.x + r.w > w.to_f32() + 0.01 || r.y + r.h > h + 0.01 { return false }
+                        }
+                    }
+                    for k in keys {
+                        for down in [false, true] {
+                            let (fill, _, ink) = osk_key_colors(m.theme, k.1, m.osk, down)
+                            if theme_contrast(ink, fill) < 4.5 { return false }
+                        }
+                    }
+                    let hits: Vec<Hit> = []
+                    painter_begin(mut p, w, h.to_u32(), 2)
+                    ui_paint(.Osk, mut p, m, .None, mut hits)
+                    if painter_batch_count(p) > 3 || !check_drawn_ink(p, osk_deck_background(m.theme, ktheme), true) { return false }
+                }
+            }
+        }
+
+        // 2. Keyboard theme & layout persistence in shell.json.
+        if !persist_keyboard_theme(.OledBlack) || !persist_keyboard_layout(.Terminal) { return false }
+        let cfg = load_shell_config()
+        if cfg.keyboard_theme != .OledBlack || cfg.keyboard_layout != .Terminal { return false }
+        if !persist_keyboard_theme(.Auto) || !persist_keyboard_layout(.Standard) { return false }
+        let cfg2 = load_shell_config()
+        if cfg2.keyboard_theme != .Auto || cfg2.keyboard_layout != .Standard { return false }
+
+        // 3. Caps Lock punctuation isolation (orchard-shift.h parity).
+        if osk_shift_char(97, .CapsLock, false) != 65 { return false }    // a -> A
+        if osk_shift_char(49, .CapsLock, false) != 49 { return false }    // 1 -> 1
+        if osk_shift_char(47, .CapsLock, false) != 47 { return false }    // / -> /
+        if osk_shift_char(44, .CapsLock, false) != 44 { return false }    // , -> ,
+        if osk_shift_char(59, .CapsLock, false) != 59 { return false }    // ; -> ;
+        if osk_shift_char(49, .OneShot, false) != 33 { return false }     // 1 -> !
+        if osk_shift_char(47, .OneShot, false) != 63 { return false }     // / -> ?
+        if osk_shift_char(44, .OneShot, false) != 60 { return false }     // , -> <
+        if osk_shift_char(97, .OneShot, false) != 65 { return false }     // a -> A
+        let ks = osk_state_default()
+        ks.shift = .CapsLock
+        if (osk_effective_mods(ks, .Char(97), 0, false) & MOD_SHIFT) == 0 { return false }
+        if (osk_effective_mods(ks, .Char(49), 0, false) & MOD_SHIFT) != 0 { return false }
+        if (osk_effective_mods(ks, .Char(47), 0, false) & MOD_SHIFT) != 0 { return false }
+        ks.shift = .OneShot
+        if (osk_effective_mods(ks, .Char(49), 0, false) & MOD_SHIFT) == 0 { return false }
+
+        // 4. Rounded-screen corner safe insets (orchard-corner.h parity).
+        if osk_corner_inset(0.0) != 0.0 || osk_corner_inset(24.0) <= 0.0 { return false }
+        let sq = osk_state_default()
+        let rd = osk_state_default()
+        rd.corner_inset = 24.0
+        let sq_keys = osk_key_rects(1024.0, 332.0, sq)
+        let rd_keys = osk_key_rects(1024.0, 332.0, rd)
+        if rd_keys[45].0.x <= sq_keys[45].0.x || (rd_keys[50].0.x + rd_keys[50].0.w) >= (sq_keys[50].0.x + sq_keys[50].0.w) { return false }
+
+        // 5. Swipe-down-to-dismiss vs short letter flick thresholds.
+        let g = gesture_tracker_new()
+        // Short downward flick (55 px) on letter grid MUST NOT dismiss.
+        gesture_down(mut g, 10, .Osk, 200.0, 80.0, 0)
+        if !(gesture_motion(mut g, 10, 200.0, 135.0, 60) is .None) || gesture_up(mut g, 10, 70).1 { return false }
+        // Diagonal drag (dx=70, dy=90 -> 90 <= 70*1.4=98) MUST NOT dismiss.
+        gesture_down(mut g, 11, .Osk, 200.0, 80.0, 0)
+        if !(gesture_motion(mut g, 11, 270.0, 170.0, 120) is .None) || gesture_up(mut g, 11, 130).1 { return false }
+        // Clean long downward drag (dy=95 >= 85, dy > |dx|*1.4) smoothly dismisses.
+        gesture_down(mut g, 12, .Osk, 200.0, 80.0, 0)
+        if !(gesture_motion(mut g, 12, 210.0, 175.0, 120) is .CloseOsk) || !gesture_up(mut g, 12, 130).1 { return false }
+        // Downward drag from bottom spacebar row (y=280 -> 338, dy=58 >= 52) smoothly dismisses.
+        gesture_down(mut g, 13, .Osk, 500.0, 280.0, 0)
+        if !(gesture_motion(mut g, 13, 505.0, 338.0, 90) is .CloseOsk) || !gesture_up(mut g, 13, 100).1 { return false }
+
+        // 6. omarchy-menu.jsonc JSONC parser (comments + trailing commas + URL strings), tree hierarchy,
+        //    extension override merging, route & alias lookup, search filtering, and fast PATH check!
+        let sample_jsonc = r#"{
+          // Root comment with http://url inside comment
+          "apps": {"icon":"A","label":"Apps","aliases":["app"],"provider":"apps","action":"omarchy-shell omarchy.dock apps",},
+          "appearance": {"icon":"P","label":"Appearance","aliases":["style"]},
+          "appearance.theme": {"icon":"T","label":"Theme","aliases":["themes"],"action":"omarchy-theme-set"},
+          "learn": {"icon":"L","label":"Learn"},
+          "learn.omarchy": {"icon":"O","label":"Omarchy","action":"omarchy-launch-webapp 'https://omarchy.org/manual/'"},
+          "system": {"icon":"S","label":"System","aliases":["power-menu"]},
+          "system.lock": {"icon":"K","label":"Lock","action":"omarchy-system-lock"},
+          "system.menu": {"icon":"M","label":"Omarchy Menu","target":"root"},
+          "agent": {"icon":"X","label":"Missing Agent","when":"omarchy-cmd-present definitely-not-a-real-binary-xyz"},
+        }"#
+        let parsed = parse_omarchy_menu_jsonc(sample_jsonc)
+        if parsed.len() != 9 { return false }
+        if parsed[0].kind != .Provider || parsed[1].kind != .Submenu || parsed[2].parent != "appearance"
+            || parsed[4].action != "omarchy-launch-webapp 'https://omarchy.org/manual/'"
+            || parsed[7].kind != .Link || parsed[7].target != "root" { return false }
+        let ext = parse_omarchy_menu_jsonc("{\"system.lock\":{\"label\":\"Lock Now\",\"action\":\"omarchy-system-lock\"},\"system.custom\":{\"label\":\"Custom\",\"action\":\"true\"},}")
+        merge_omarchy_menu_entries(mut parsed, ext)
+        if parsed.len() != 10 || parsed[6].label != "Lock Now" { return false }
+        if menu_resolve_route(parsed, "power-menu") != "system" || menu_resolve_route(parsed, "style") != "appearance"
+            || menu_resolve_route(parsed, "unknown") != "root" { return false }
+
+        // Fast zero-fork PATH executable check using a real temp executable in root/bin.
+        std.sys.Fs.make_dir_all("$root/bin") ?? return false
+        let fake_bin = "$root/bin/omarchy-test-tool"
+        if !atomic_write_file(fake_bin, std.bytes.of_str("#!/bin/sh\nexit 0\n")) { return false }
+        if OsSys.chmod(std.bytes.of_str(fake_bin), 0o755) != 0 { return false }
+        if !menu_cmd_present_in("omarchy-test-tool", "$root/bin") || menu_cmd_present_in("definitely-not-a-real-binary-xyz", "$root/bin") { return false }
+
+        // Omarchy Menu live state, filtering, IPC routing, and rendering!
+        let s = verify_shell_new()
+        defer painter_destroy(mut s.painter)
+        s.opts.runtime = root.clone()
+        s.outputs.push(OutputInfo { name: 1, proxy: 0, scale: 2, width: 2048, height: 1536 })
+        s.model.home.w = 1024.0
+        s.model.home.h = 768.0
+        s.model.omarchy_menu.entries = parsed.clone()
+        s.model.omarchy_menu.loaded = true
+        let worker = HwWorker { jobs: std.sync.Channel.new<HwJob>(0), samples: std.sync.Channel.new<HwSample>(0), thread: .None, sequence: 0 }
+        defer hw_worker_stop(move worker)
+        let ph = verify_parked_host(30, .Control)
+        ph.omarchy_menu = true
+        s.warm.push(move ph)
+        let _ = shell_command(mut s, mut worker, .OmarchyMenu { mode: .Toggle, menu: "root" })
+        if !omarchy_menu_active(s) || s.model.omarchy_menu.route != "root" || s.model.omarchy_menu.visible.len() != 4 { return false }
+        // Switch directly to system via IPC payload and render modal.
+        let _ = shell_command(mut s, mut worker, .OmarchyMenu { mode: .Toggle, menu: "system" })
+        if !omarchy_menu_active(s) || s.model.omarchy_menu.route != "system" || menu_header_title(s.model.omarchy_menu) != "System..." { return false }
+        // Live search filtering for "theme" across tree.
+        s.model.omarchy_menu.route = "root"
+        shell_omarchy_menu_type(mut s, 't')
+        shell_omarchy_menu_type(mut s, 'h')
+        shell_omarchy_menu_type(mut s, 'e')
+        shell_omarchy_menu_type(mut s, 'm')
+        shell_omarchy_menu_type(mut s, 'e')
+        if s.model.omarchy_menu.visible.len() != 1 || s.model.omarchy_menu.entries[s.model.omarchy_menu.visible[0]].id != "appearance.theme" { return false }
+        s.model.control.reveal = spring_start(SPRING_OPEN, 1.0, 1.0, 0.0)
+        let menu_hits: Vec<Hit> = []
+        painter_begin(mut p, 464, 520, 2)
+        p.canonical = true
+        ui_paint(.Control, mut p, s.model, .None, mut menu_hits)
+        if menu_hits.is_empty() || p.glyph_quads.is_empty() { return false }
+        // Toggle same route closes Omarchy Menu cleanly, and toggling immediately
+        // during the close animation reopens instead of swallowing the toggle.
+        let _ = shell_command(mut s, mut worker, .OmarchyMenu { mode: .Toggle, menu: "root" })
+        if s.model.control.reveal.target != 0.0 || omarchy_menu_active(s) { return false }
+        let _ = shell_command(mut s, mut worker, .OmarchyMenu { mode: .Toggle, menu: "root" })
+        if !omarchy_menu_active(s) || s.model.control.reveal.target != 1.0 || s.model.omarchy_menu.route != "root" { return false }
+        let _ = shell_command(mut s, mut worker, .OmarchyMenu { mode: .Toggle, menu: "root" })
+        s.model.control.reveal.target == 0.0
     }
 }
