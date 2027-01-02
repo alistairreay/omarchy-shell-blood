@@ -9108,7 +9108,7 @@ priv fn verify_thumb_lifetime(mut s: Shell,mut worker: SettingsThumbWorker,win: 
         }
         if GlSys.thumb_count(c_u64(win)) != 2 || !s.model.settings.uploaded.contains(0)
             || GlSys.upload_thumb(c_u64(win),0,pixels,THUMB_W,THUMB_H) != 1 || GlSys.thumb_count(c_u64(win)) != 2
-            || GlSys.upload_thumb(c_u64(win),64,pixels,THUMB_W,THUMB_H) != 0 { return false }
+            || GlSys.upload_thumb(c_u64(win),THUMB_SLOTS.to_u32(),pixels,THUMB_W,THUMB_H) != 0 { return false }
         let hits: Vec<Hit> = []
         painter_begin(mut s.painter,820,650,2)
         ui_paint(.Settings,mut s.painter,s.model,.None,mut hits)
@@ -10222,11 +10222,13 @@ priv fn check_wave12_thumb_cache_and_dedup() -> bool needs { std.sys.Env, std.sy
     if got_hex != expected_hex { return false }
 
     // 2. Cache miss writes valid atomic Q=85 JPEG to usr_cache/<key>.jpg (no .tmp leftovers)
-    let pixels = Vec.filled<u8>(THUMB_BYTES, 0)
+    // Cache-key/API probes stay at legacy 320x240 (the shim is size-agnostic).
+    let lb: u64 = 307200
+    let pixels = Vec.filled<u8>(lb, 0)
     let sb = std.bytes.of_str(sys_cache)
     let ub = std.bytes.of_str(usr_cache)
-    let n = ImgSys.decode_thumb_rgba_in(std.bytes.of_str(w1), 320, 240, sb, ub, mut pixels.slice_mut(0, THUMB_BYTES))
-    if n != THUMB_BYTES.to_i32() || pixels[2] < 190 || pixels[3] != 255 { return false }
+    let n = ImgSys.decode_thumb_rgba_in(std.bytes.of_str(w1), 320, 240, sb, ub, mut pixels.slice_mut(0, lb))
+    if n != lb.to_i32() || pixels[2] < 190 || pixels[3] != 255 { return false }
     let usr_jpg = "$usr_cache/$got_hex.jpg"
     let jpg_bytes = std.sys.Fs.read(usr_jpg) ?? return false
     if jpg_bytes.len() < 128 || jpg_bytes[0] != 255 || jpg_bytes[1] != 216 { return false }
@@ -10248,33 +10250,37 @@ priv fn check_wave12_thumb_cache_and_dedup() -> bool needs { std.sys.Env, std.sy
         || ImgSys.thumb_cache_key(std.bytes.of_str(w_grn), 320, 240, mut gk.slice_mut(0, 64)) != 64 { return false }
     let rhex = std.text.from_utf8_slice(rk.view_of()) ?? return false
     let ghex = std.text.from_utf8_slice(gk.view_of()) ?? return false
-    if ImgSys.decode_thumb_rgba_in(std.bytes.of_str(w_red), 320, 240, sb, ub, mut pixels.slice_mut(0, THUMB_BYTES)) != THUMB_BYTES.to_i32()
-        || ImgSys.decode_thumb_rgba_in(std.bytes.of_str(w_grn), 320, 240, sb, ub, mut pixels.slice_mut(0, THUMB_BYTES)) != THUMB_BYTES.to_i32() { return false }
+    if ImgSys.decode_thumb_rgba_in(std.bytes.of_str(w_red), 320, 240, sb, ub, mut pixels.slice_mut(0, lb)) != lb.to_i32()
+        || ImgSys.decode_thumb_rgba_in(std.bytes.of_str(w_grn), 320, 240, sb, ub, mut pixels.slice_mut(0, lb)) != lb.to_i32() { return false }
     let red_jpg = std.sys.Fs.read("$usr_cache/$rhex.jpg") ?? return false
     let grn_jpg = std.sys.Fs.read("$usr_cache/$ghex.jpg") ?? return false
 
     // 2a. User cache hit: overwrite usr_cache/<key>.jpg with red -> blue w1 decodes as red!
     if !atomic_write_file(usr_jpg, red_jpg.view_of()) { return false }
-    if ImgSys.decode_thumb_rgba_in(std.bytes.of_str(w1), 320, 240, sb, ub, mut pixels.slice_mut(0, THUMB_BYTES)) != THUMB_BYTES.to_i32()
+    if ImgSys.decode_thumb_rgba_in(std.bytes.of_str(w1), 320, 240, sb, ub, mut pixels.slice_mut(0, lb)) != lb.to_i32()
         || pixels[0] < 180 || pixels[2] > 60 { return false }
 
     // 2b. System slug__basename fallback hit overrides user cache: sys_cache/retro-82__0-neon.png.jpg -> green!
     let slug_jpg = "$sys_cache/retro-82__0-neon.png.jpg"
     if !atomic_write_file(slug_jpg, grn_jpg.view_of()) { return false }
-    if ImgSys.decode_thumb_rgba_in(std.bytes.of_str(w1), 320, 240, sb, ub, mut pixels.slice_mut(0, THUMB_BYTES)) != THUMB_BYTES.to_i32()
+    if ImgSys.decode_thumb_rgba_in(std.bytes.of_str(w1), 320, 240, sb, ub, mut pixels.slice_mut(0, lb)) != lb.to_i32()
         || pixels[1] < 180 || pixels[0] > 60 { return false }
 
     // 2c. System exact SHA256 key hit takes top priority over slug__basename: sys_cache/<key>.jpg -> red!
     if !atomic_write_file("$sys_cache/$got_hex.jpg", red_jpg.view_of()) { return false }
-    if ImgSys.decode_thumb_rgba_in(std.bytes.of_str(w1), 320, 240, sb, ub, mut pixels.slice_mut(0, THUMB_BYTES)) != THUMB_BYTES.to_i32()
+    if ImgSys.decode_thumb_rgba_in(std.bytes.of_str(w1), 320, 240, sb, ub, mut pixels.slice_mut(0, lb)) != lb.to_i32()
         || pixels[0] < 180 || pixels[1] > 60 { return false }
 
-    // 3. Verify GlSys.upload_thumb accepts 320x240 and rejects >320x240
+    // 3. Verify GlSys.upload_thumb accepts 320x240 and full-Retina 640x480, rejects >640x480
     let win = GlSys.trace_window().to_u64()
     if win == 0 { return false }
+    let retina = Vec.filled<u8>(THUMB_BYTES, 0)
+    let over_w = Vec.filled<u8>(1230720, 0)
+    let over_h = Vec.filled<u8>(1231360, 0)
     let gl_ok = GlSys.upload_thumb(c_u64(win), 0, pixels, 320, 240) == 1
-        && GlSys.upload_thumb(c_u64(win), 1, pixels, 321, 240) == 0
-        && GlSys.upload_thumb(c_u64(win), 1, pixels, 320, 241) == 0
+        && GlSys.upload_thumb(c_u64(win), 1, retina, THUMB_W, THUMB_H) == 1
+        && GlSys.upload_thumb(c_u64(win), 2, over_w, 641, 480) == 0
+        && GlSys.upload_thumb(c_u64(win), 2, over_h, 640, 481) == 0
     GlSys.destroy_thumbs(c_u64(win))
     GlSys.destroy_window(c_u64(win))
     let _ = GlSys.trace_thumb_end()

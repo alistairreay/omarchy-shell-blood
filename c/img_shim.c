@@ -720,7 +720,9 @@ static int turbo_decode_ex(Image *im, const byte *data, size_t n, u32 tw, u32 th
                     }
                 }
             }
-            flags = TJFLAG_FASTDCT;
+            /* Thumbnails (RGBA) use the accurate IDCT for crisp Retina previews;
+             * full-screen wallpaper decodes keep the fast path. */
+            flags = want_rgba ? 0 : TJFLAG_FASTDCT;
         }
         int pf = want_rgba ? TJPF_RGBA : TJPF_BGRA;
         if (direct_out && (u32)dw == tw && (u32)dh == th) {
@@ -779,8 +781,11 @@ static int webp_decode_ex(Image *im, const byte *data, size_t n, u32 tw, u32 th,
                 cfg.options.use_scaling = 1;
                 cfg.options.scaled_width = (int)cw;
                 cfg.options.scaled_height = (int)ch;
-                cfg.options.bypass_filtering = fast_thumb ? 1 : 0;
-                cfg.options.no_fancy_upsampling = fast_thumb ? 1 : 0;
+                /* Retina thumbnails: keep the in-loop deblocking filter and fancy
+                 * chroma upsampling on so downscaled previews never look blocky. */
+                (void)fast_thumb;
+                cfg.options.bypass_filtering = 0;
+                cfg.options.no_fancy_upsampling = 0;
                 cfg.options.use_threads = 1;
                 int st = g_webp.decode_cfg(data, n, &cfg);
                 g_webp.free_dec_buf(&cfg.output);
@@ -1007,9 +1012,49 @@ static void gif_decode(Image *im, byte *data, size_t n)
     }
 }
 
+/* Alpha-weighted box (area) downscale for thumbnails: every source pixel under a
+ * destination pixel contributes by coverage, so large wallpapers shrink without
+ * aliasing or blockiness and transparent icon edges keep clean colour. */
+static int thumb_scale_area(const Image *im, byte *dst, u32 w, u32 h, double step)
+{
+    Box *cols = calloc(w, sizeof(Box));
+    if (!cols) return 0;
+    for (u32 x = 0; x < w; x++) cols[x] = box(x, im->w, w, step);
+    for (u32 y = 0; y < h; y++) {
+        Box r = box(y, im->h, h, step);
+        for (u32 x = 0; x < w; x++, dst += 4) {
+            Box c = cols[x];
+            float sums[3] = {0}, alpha = 0, total = 0;
+            for (u32 j = r.lo; j <= r.hi; j++) {
+                const byte *p = im->rgba + 4 * ((size_t)j * im->w + c.lo);
+                float vy = j == r.lo ? r.first : j == r.hi ? r.last : 1;
+                for (u32 k = c.lo; k <= c.hi; k++, p += 4) {
+                    float area = vy * (k == c.lo ? c.first : k == c.hi ? c.last : 1);
+                    float wa = area * p[3];
+                    sums[0] += p[0] * wa;
+                    sums[1] += p[1] * wa;
+                    sums[2] += p[2] * wa;
+                    alpha += wa;
+                    total += area;
+                }
+            }
+            float inv = alpha > 0 ? 1.0f / alpha : 0;
+            for (int i = 0; i < 3; i++) {
+                float v = sums[i] * inv + 0.5f;
+                dst[im->bgra ? 2 - i : i] = (byte)(v > 255 ? 255 : v);
+            }
+            float a = total > 0 ? alpha / total + 0.5f : 0;
+            dst[3] = (byte)(a > 255 ? 255 : a);
+        }
+    }
+    free(cols);
+    return 1;
+}
+
 static void thumb_scale(const Image *im, byte *dst, u32 w, u32 h)
 {
     const double step = fmin((double)im->w / w, (double)im->h / h);
+    if (step > 1.0 && thumb_scale_area(im, dst, w, h, step)) return;
     for (u32 y = 0; y < h; y++) {
         Sample r = sample(y, im->h, h, step);
         const byte *a = im->rgba + 4 * im->w * r.lo;
@@ -1154,10 +1199,16 @@ static int try_load_cached_thumb_jpg(const char *cache_path, u32 w, u32 h, byte 
         Image im = {0};
         if (jpeg_decode_ex(&im, data, n, w, h, 1, out)) {
             if (im.rgba) {
-                thumb_scale(&im, out, w, h);
+                /* Never upscale a smaller (e.g. legacy 320x240) cached JPEG into a
+                 * Retina thumbnail; fall through to a fresh full-quality decode. */
+                if (im.w >= w && im.h >= h) {
+                    thumb_scale(&im, out, w, h);
+                    ok = 1;
+                }
                 free(im.rgba);
+            } else {
+                ok = 1;
             }
-            ok = 1;
         }
     }
     free(data);
@@ -1302,7 +1353,9 @@ static int decode_image_ex(const byte *path, size_t len, u32 w, u32 h, byte *thu
                 free(name);
                 return 0;
             }
-            if (w == 320 && h == 240) {
+            {
+                /* Prebuilt slug__basename JPEGs are size-agnostic; ones smaller than
+                 * w x h are rejected by try_load_cached_thumb_jpg. */
                 char slug[128], base[256];
                 if (extract_theme_slug_basename(real, slug, sizeof(slug), base, sizeof(base))) {
                     cn = snprintf(cand, sizeof(cand), "%s/%s__%s.jpg", sys_dir, slug, base);

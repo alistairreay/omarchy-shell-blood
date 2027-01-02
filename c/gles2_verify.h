@@ -431,7 +431,10 @@ uint64_t omarchy_gl_trace_window(void)
     w->shared->atlas_filter = GL_NEAREST;
     w->shared->reveal_prog = 20;
     w->shared->reveal_quad_vbo = 21;
+    w->shared->reveal_blit_prog = 22;
+    w->shared->reveal_mesh_ibo = 23;
     w->shared->reveal_u_size = 2;
+    w->shared->reveal_blit_u_inv = 2;
     w->shared->reveal_u_center = 2;
     for (int i = 0; i < PROGRAM_COUNT; ++i)
         w->shared->programs[i] = (Program){i+1,0,textured(i) ? 1 : -1,generation,2,3,4};

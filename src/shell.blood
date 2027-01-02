@@ -1539,7 +1539,7 @@ priv fn draw_host(
             host.opaque_rect = area
         }
         // Steady-state radial circular reveal frames (Frames 1..25): zero UI rebuild,
-        // zero swapchain resize, single 2-triangle quad sampling two 1024x736 FBO textures!
+        // zero swapchain resize, 3-region mesh sampling two full-Retina 1:1 FBO snapshots.
         if host.kind == .Settings && model.settings.theme_reveal_active && host.theme_reveal_live && host.theme_reveal_new_ready {
             let k = output.scale.to_f32()
             let cx = std.num.clamp(model.settings.theme_reveal_cx * k, 0.0, pw.to_f32())
