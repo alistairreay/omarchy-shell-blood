@@ -984,7 +984,7 @@ priv fn wallpaper_update(mut s: Shell, mut photos: WallpaperWorker)
         }
         let tick_now = OsSys.monotonic_ms()
         if !settings_revealing {
-            if !wall.frame_due && wall.gl_win != 0 && wall.gpu_active && tick_now >= wall.last_tick + 32 {
+            if !wall.frame_due && wall.gl_win != 0 && wall.gpu_active && tick_now >= wall.last_tick + 16 {
                 wall.frame_due = true
             }
             if wall.frame_due { wallpaper_tick(mut wall,s.shm,s.compositor,tick_now) }
