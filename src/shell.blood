@@ -1689,7 +1689,9 @@ priv fn shell_cursor(mut s: Shell, cursor: Option<(u64,f32,f32)>) {
             continue
         }
         if h.kind == .Bar && pulling && cursor is .Some(next) && next.0 == h.id { continue }
-        if (s.input.cursor is .Some(c) && c.0 == h.id) || (cursor is .Some(next) && next.0 == h.id) { h.dirty = true }
+        let before: Option<Hit> = if s.input.cursor is .Some(c) && c.0 == h.id { top_hit(h.hits,c.1,c.2-h.osk_dy) } else { .None }
+        let after: Option<Hit> = if cursor is .Some(c) && c.0 == h.id { top_hit(h.hits,c.1,c.2-h.osk_dy) } else { .None }
+        if before != after { h.dirty = true }
     }
     s.input.cursor = cursor
 }
