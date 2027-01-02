@@ -265,6 +265,16 @@ priv struct Shell {
     priv sync_stay_awake: bool = false,
     priv sync_powerd_idle: bool = false,
     priv pending_icon_invalidate: bool = false,
+    // LABWC_PID inherited at startup; validated against /proc before each use.
+    priv labwc_pid: str = "",
+    // notifications.stack as last read from shell.json. A reload applies it only when
+    // the file value changes, so an IPC setStack survives unrelated shell.json writes.
+    priv notif_stack_config: Option<bool> = .None,
+    // A Remote Login change in flight: the pkexec wrapper writes its exit status to
+    // a runtime file, polled until sshd_deadline so no worker waits on polkit.
+    priv sshd_poll_at: u64 = 0,
+    priv sshd_deadline: u64 = 0,
+    priv sshd_target: bool = false,
     priv self_theme_slug: str = "",
     priv self_theme_until_ms: u64 = 0,
     priv pending_theme_cmd: str = "",
@@ -2016,8 +2026,8 @@ priv fn draw_host(
         if surface_prepare(mut host.renderer,display,host.surface,pw,ph,true,software,false) {
             let blur = wallpaper_bar_blur_for(walls,host.output,model.bar_bottom)
             if blur.fd >= 0 {
-                let offset: u32 = if model.bar_bottom { 16384 } else { 0 }
-                painter.bar_blur = GlSys.upload_bar_blur_fd(c_u64(host.renderer.gl_win),blur.fd,offset,256,16,c_u64(blur.rev)) == 1
+                let offset: u32 = if model.bar_bottom { BAR_BLUR_BYTES } else { 0 }
+                painter.bar_blur = GlSys.upload_bar_blur_fd(c_u64(host.renderer.gl_win),blur.fd,offset,BAR_BLUR_W,BAR_BLUR_H,c_u64(blur.rev)) == 1
             }
         }
     }
@@ -2669,6 +2679,7 @@ priv fn output_event(mut s: Shell, ev: WlEvent) needs { WlSys, GlSys } {
 
 priv fn shell_dnd(mut s: Shell) {
     s.model.dnd = !s.model.dnd
+    shell_dirty(mut s,.Settings)
     shell_dirty(mut s,.Lock)
     shell_dirty(mut s, .Bar)
     shell_dirty(mut s, .Control)
@@ -3410,6 +3421,81 @@ pub fn osk_commit_text(mut s: Shell, mut worker: HwWorker, raw: str) -> bool
     committed
 }
 
+// Ask systemd for the sshd state unless a change is already in flight; its
+// reply reports the final state and clears busy.
+priv fn settings_request_sshd(mut s: Shell) {
+    if s.opts.self_test || s.model.settings.sshd_busy { return }
+    s.model.settings.sshd_seq += 1
+    s.requests.push(move DeviceRequest.SshdStatus(s.model.settings.sshd_seq))
+}
+
+priv const SSHD_CHANGE_MS: u64 = 120000
+
+priv fn sshd_result_path(s: Shell) -> str { std.path.join(s.opts.runtime, "omarchy-sshd-result") }
+
+// pkexec shows the polkit prompt, so it runs detached with its exit status
+// written to a runtime file. A layer-shell Settings overlay would hide the
+// prompt, so it closes first. Self-test only flips the in-memory state.
+priv fn settings_toggle_sshd(mut s: Shell) needs { std.sys.Fs, OsSys, WlSys, GlSys } {
+    if s.model.settings.sshd_busy || !s.model.settings.sshd_known || !s.model.settings.sshd_installed { return }
+    let on = !s.model.settings.sshd_on
+    s.model.settings.sshd_seq += 1
+    s.model.settings.sshd_error = ""
+    s.model.settings.revision += 1
+    shell_dirty(mut s,.Settings)
+    if s.opts.self_test {
+        s.model.settings.sshd_on = on
+        return
+    }
+    let path = sshd_result_path(s)
+    let _ = OsSys.unlink(std.bytes.of_str(path))
+    let now = OsSys.monotonic_ms()
+    s.model.settings.sshd_busy = true
+    s.sshd_target = on
+    s.sshd_poll_at = now + 500
+    s.sshd_deadline = now + SSHD_CHANGE_MS
+    let verb = if on { "enable" } else { "disable" }
+    shell_spawn(mut s, sshd_change_argv(verb, path))
+    if !settings_is_xdg(s) { close_panel(mut s) }
+}
+
+priv fn sshd_change_argv(verb: str, result: str) -> Vec<str> {
+    ["sh", "-c", "pkexec systemctl \"$$1\" --now $SSHD_UNIT; echo $$? > \"$$2\"", "--", verb.clone(), result.clone()]
+}
+
+// Finishes a change once the wrapper reports, or gives up at the deadline, then
+// asks systemd for the real state. Exit 0 is success; pkexec returns 126 when
+// the prompt is dismissed and 127 when authorization fails.
+priv fn sshd_poll_tick(mut s: Shell, now: u64) needs { std.sys.Fs, OsSys } {
+    if !s.model.settings.sshd_busy || s.sshd_poll_at == 0 || now < s.sshd_poll_at { return }
+    let path = sshd_result_path(s)
+    let result: Option<str> = try std.sys.Fs.read_text(path)
+    let done = result is .Some(_)
+    if !done && now < s.sshd_deadline {
+        s.sshd_poll_at = now + 500
+        return
+    }
+    let ok = (result ?? "").trim() == "0"
+    if done { let _ = OsSys.unlink(std.bytes.of_str(path)) }
+    s.sshd_poll_at = 0
+    s.model.settings.sshd_busy = false
+    s.model.settings.sshd_error = if ok { "" } else if s.sshd_target { "Couldn’t turn on Remote Login" } else { "Couldn’t turn off Remote Login" }
+    s.model.settings.revision += 1
+    shell_dirty(mut s,.Settings)
+    settings_request_sshd(mut s)
+}
+
+// passwd changes the account password that the lock screen checks as the PIN.
+// It needs a terminal; a layer-shell Settings overlay would cover that window.
+priv fn settings_change_pin(mut s: Shell) needs { std.sys.Env, std.sys.Fs, OsSys, WlSys, GlSys } {
+    if !settings_is_xdg(s) { close_panel(mut s) }
+    if menu_cmd_present("omarchy-launch-floating-terminal-with-presentation") {
+        shell_spawn(mut s, move ["omarchy-launch-floating-terminal-with-presentation", "passwd"])
+    } else {
+        shell_spawn(mut s, move ["foot", "-e", "sh", "-c", "passwd; printf 'Press Enter to close'; read -r _"])
+    }
+}
+
 priv fn settings_select(mut s: Shell, page: SettingsPage, list: bool) needs { GlSys,OsSys,std.sys.Fs } {
     if s.model.settings.theme_reveal_active { settings_theme_reveal_cancel(mut s) }
     if s.model.settings.page == .Bluetooth { stop_bt_scan(mut s) }
@@ -3430,6 +3516,7 @@ priv fn settings_select(mut s: Shell, page: SettingsPage, list: bool) needs { Gl
         s.model.settings.font_error = false
         s.requests.push(move DeviceRequest.ReadFonts)
     }
+    if settings_visible(s,.Lock) { settings_request_sshd(mut s) }
     if settings_visible(s,.DateTime) {
         s.model.settings.full_date = settings_date()
         s.model.settings.time_request += 1
@@ -3585,7 +3672,9 @@ priv fn shell_action(mut s: Shell, mut worker: HwWorker, action: UiAction)
         .SettingsNextBg => shell_home_double_tap(mut s),
         .SettingsTestChime => OsSys.play_charge_chime(),
         .SetBarPosition(_) | .SettingsWidget(_) | .SettingsWallpaper(_) | .SettingsIcons(_) | .SettingsShowIcons | .SettingsToggleRequirePin
-            | .SettingsToggle24Hour | .SettingsToggleNtp | .SettingsZone(_) => settings_action_apply(mut s,action),
+            | .SettingsToggle24Hour | .SettingsToggleNtp | .SettingsZone(_) | .SettingsToggleStack => settings_action_apply(mut s,action),
+        .SettingsToggleSshd => settings_toggle_sshd(mut s),
+        .SettingsChangePin => settings_change_pin(mut s),
         .SettingsCycleLock | .SettingsCycleBlank => {
             settings_action_apply(mut s, action)
             if !s.opts.self_test {
@@ -5516,6 +5605,16 @@ priv fn shell_device_event(mut s: Shell, move event: DeviceEvent) -> bool {
             s.font_result = .Some((move family, ok, missing))
             false
         },
+        .Sshd { seq, known, installed, active } => {
+            if seq == s.model.settings.sshd_seq && !s.model.settings.sshd_busy {
+                s.model.settings.sshd_checked = true
+                s.model.settings.sshd_known = known
+                s.model.settings.sshd_installed = installed
+                s.model.settings.sshd_on = active
+                s.model.settings.revision += 1
+            }
+            false
+        },
         .Ntp { seq,enabled } => {
             if seq == s.model.settings.time_request && settings_visible(s,.DateTime) {
                 s.model.settings.ntp = enabled
@@ -5653,6 +5752,7 @@ priv fn shell_tick(mut s: Shell, mut worker: HwWorker, devices: DeviceWorker, no
     // A release exactly at the target can settle without a frame callback.
     for h in mut s.hosts { panel_flush_refresh(mut h,s.model) }
     power_poll_tick(mut s,mut worker,now)
+    sshd_poll_tick(mut s,now)
     shell_home_tick(mut s,worker,now)
     home_visibility(mut s,now)
     if minute {
@@ -6028,6 +6128,12 @@ priv fn shell_reload(mut s: Shell, changes: ReloadMask, force: bool = false)
         }
         s.model.theme.bar_background_mode = config.bar_background
         s.model.home.dock_size = config.dock_size
+        shell_sync_icon_px(mut s)
+        if s.notif_stack_config != .Some(config.notif_stack) {
+            s.notif_stack_config = .Some(config.notif_stack)
+            s.model.notes.stack = config.notif_stack
+            shell_dirty(mut s, .Settings)
+        }
         s.model.home.dock_auto_hide = config.dock_auto_hide
         s.model.osk_theme = config.keyboard_theme
         s.model.osk_layout = config.keyboard_layout
@@ -6078,6 +6184,7 @@ priv fn shell_deadline(s: Shell, now: u64, minute: u64) -> u64 {
     }
     if power_followup_allowed(s) { deadline = std.num.min(deadline,s.power_followup_at) }
     if power_poll_active(s) { deadline = std.num.min(deadline,if s.power_poll_at == 0 { now } else { s.power_poll_at }) }
+    if s.model.settings.sshd_busy && s.sshd_poll_at != 0 { deadline = std.num.min(deadline,s.sshd_poll_at) }
     shell_home_deadlines(s,mut deadline)
     today_deadline(s,mut deadline)
     if s.model.control.close_by != 0 { deadline = std.num.min(deadline,s.model.control.close_by) }
@@ -6423,6 +6530,8 @@ pub fn run_shell(opts: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.S
     settings_config(mut model.settings,config)
     model.desktop_layout = load_desktop_layout()
     model.home.dock_size = config.dock_size
+    model.icons.px = icon_target_px(config.dock_size)
+    model.notes.stack = config.notif_stack
     model.home.dock_auto_hide = config.dock_auto_hide
     model.osk_theme = config.keyboard_theme
     model.osk_layout = config.keyboard_layout
@@ -6443,6 +6552,7 @@ pub fn run_shell(opts: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.S
         toggles_dir: window_toggles_dir(), weather_cache: "${today_root("XDG_CACHE_HOME", ".cache")}/weather-cache.json", catalog_dirty: false,
         opts: opts.clone(), bottom: config.bottom, display, registry, input: ShellInput {},
         model: move model, painter: move painter, require_pin: config.require_pin, pins: config.dock.clone(),
+        labwc_pid: shell_env("LABWC_PID").trim(), notif_stack_config: .Some(config.notif_stack),
     }
     let code = if wallpaper_worker_start() is .Some(photos) {
         let pending = HwWorker {

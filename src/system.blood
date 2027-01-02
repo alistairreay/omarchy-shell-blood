@@ -839,6 +839,7 @@ pub enum DeviceRequest {
     ReadFonts,
     SetFont { family: str },
     ReadNtp { seq: u64 },
+    SshdStatus { seq: u64 },
     WifiList { rescan: bool },
     WifiConnect { ssid: str, password: Option<str> },
     WifiSaved { ssid: str },
@@ -854,6 +855,7 @@ pub enum DeviceEvent {
     Fonts { families: Vec<str>, current: str },
     FontResult { family: str, ok: bool, missing: bool },
     Ntp { seq: u64, enabled: bool },
+    Sshd { seq: u64, known: bool, installed: bool, active: bool },
     WifiList { saved: Vec<str>, ok: bool, networks: Vec<WifiNetwork>, error: str },
     WifiResult { ssid: str, ok: bool, error: str },
     BtPower { ok: bool, error: str },
@@ -1234,6 +1236,26 @@ priv fn persist_font(family: str) -> bool needs { std.sys.Env, std.sys.Fs, OsSys
     atomic_write_file(path, std.bytes.of_str(updated))
 }
 
+pub const SSHD_UNIT: str = "sshd.service"
+
+// Parses `systemctl show -p LoadState -p ActiveState`: (installed, active).
+priv fn sshd_parse(out: str) -> (bool, bool) {
+    let installed = false
+    let active = false
+    for line in out.lines() {
+        let l = line.trim()
+        if l == "LoadState=loaded" { installed = true }
+        if l == "ActiveState=active" || l == "ActiveState=reloading" { active = true }
+    }
+    (installed, active)
+}
+
+priv fn device_sshd_event(ep: DeviceEndpoints, seq: u64) -> DeviceEvent needs { OsSys } {
+    let (ok, out) = device_tool(ep, 3, ["systemctl", "show", "-p", "LoadState", "-p", "ActiveState", SSHD_UNIT])
+    let (installed, active) = if ok { sshd_parse(out) } else { (false, false) }
+    DeviceEvent.Sshd { seq, known: ok, installed, active }
+}
+
 priv fn device_run(ep: DeviceEndpoints) needs { OsSys } {
     let scan = Scan {}
     let pending: Option<DeviceRequest> = .None
@@ -1268,6 +1290,7 @@ priv fn device_run(ep: DeviceEndpoints) needs { OsSys } {
                 let (ok,value) = device_tool(ep,2,["timedatectl","show","-p","NTP","--value"])
                 if ok { device_emit(ep,move DeviceEvent.Ntp { seq,enabled:value.trim() == "yes" || value.trim() == "true" }) }
             },
+            .SshdStatus(seq) => device_emit(ep, device_sshd_event(ep, seq)),
             .BtRefresh => pending = device_refresh_bt(ep, scan.pid > 0),
             .BtPower { on } => {
                 if !on { device_scan_stop(ep, mut scan) }

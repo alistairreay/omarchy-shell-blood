@@ -1,10 +1,10 @@
 namespace omarchy_shell
 
 @derive(Copy, Eq)
-pub enum SettingsPage { Theme, Background, Appearance, Font, Display, Power, Wifi, Bluetooth, Sound, Lock, DateTime, Shortcuts, About }
+pub enum SettingsPage { Theme, Background, Appearance, Font, Display, Power, Wifi, Bluetooth, Sound, Notifications, Lock, DateTime, Shortcuts, About }
 
 priv fn settings_pages() -> Vec<SettingsPage> {
-    [.Theme,.Background,.Appearance,.Display,.Power,.Wifi,.Bluetooth,.Sound,.Lock,.DateTime,.Shortcuts,.About]
+    [.Theme,.Background,.Appearance,.Display,.Power,.Wifi,.Bluetooth,.Sound,.Notifications,.Lock,.DateTime,.Shortcuts,.About]
 }
 
 priv fn settings_page(path: str, current: SettingsPage) -> SettingsPage {
@@ -21,6 +21,7 @@ priv fn settings_page(path: str, current: SettingsPage) -> SettingsPage {
         "network" | "wifi" => .Wifi,
         "bluetooth" | "bt" => .Bluetooth,
         "sound" | "audio" => .Sound,
+        "notifications" | "notification" | "focus" | "dnd" => .Notifications,
         "lock" | "security" => .Lock,
         "datetime" | "time" | "date" | "timezone" => .DateTime,
         "shortcuts" | "keyboard" | "gestures" => .Shortcuts,
@@ -33,7 +34,7 @@ priv fn settings_title(page: SettingsPage) -> str {
     match page {
         .Theme => "Theme", .Background => "Wallpaper", .Appearance => "Appearance", .Font => "Font",
         .Display => "Display", .Power => "Power", .Wifi => "Wi-Fi", .Bluetooth => "Bluetooth",
-        .Sound => "Sound", .Lock => "Lock & Security", .DateTime => "Date & Time",
+        .Sound => "Sound", .Notifications => "Notifications", .Lock => "Lock & Security", .DateTime => "Date & Time",
         .Shortcuts => "Shortcuts", .About => "About",
     }
 }
@@ -91,6 +92,10 @@ pub struct SettingsState {
     priv current_timezone: str = "UTC", priv full_date: str = "",
     priv tz_list: Vec<str> = [],
     priv blank: u32 = 0, priv lock: u32 = 300,
+    // Remote Login (sshd) as last reported by systemd. Unknown until the Lock page asks;
+    // checked is set by any reply, known only when systemctl answered.
+    pub sshd_checked: bool = false, pub sshd_known: bool = false, pub sshd_installed: bool = false, pub sshd_on: bool = false,
+    pub sshd_busy: bool = false, pub sshd_error: str = "", priv sshd_seq: u64 = 0,
     priv keys: Vec<(str,str)> = [], priv facts: Vec<(str,str)> = [],
     priv memory: MonitorSample = MonitorSample {}, priv total: u64 = 0, priv avail: u64 = 0,
     priv revision: u64 = 0,
@@ -394,6 +399,13 @@ priv fn settings_action_apply(mut s: Shell,action: UiAction) needs { std.sys.Env
             home_apply_today(mut s.model,ids,unit)
             s.today.reconfigure = true
             shell_dirty(mut s,.Home)
+        },
+        .SettingsToggleStack => {
+            let on = !s.model.notes.stack
+            if !persist_setting("notifications","stack",move std.json.Value.Bool(on)) { return }
+            s.model.notes.stack = on
+            s.notif_stack_config = .Some(on)
+            shell_dirty(mut s,.Notif)
         },
         .SettingsToggleRequirePin => {
             let pin = !s.model.require_pin

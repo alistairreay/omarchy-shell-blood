@@ -132,8 +132,30 @@ priv fn shell_home_effect(mut s: Shell, effect: HomeEffect) needs { std.sys.Fs, 
     }
     if !s.opts.self_test {
         let arg = if effect == .LabwcOverview { "--overview" } else { "--home" }
-        shell_spawn(mut s, move ["labwc", move arg])
+        let live = labwc_pid_live(s.labwc_pid, labwc_pid_comm(s.labwc_pid))
+        shell_spawn(mut s, labwc_nav_argv(arg, live))
     }
+}
+
+priv fn labwc_pid_comm(pid: str) -> Option<str> needs { std.sys.Fs } {
+    let n = std.num.parse_u64(pid) ?? return .None
+    if n < 2 { return .None }
+    try std.sys.Fs.read_text("/proc/$n/comm")
+}
+
+// `labwc --home` and `labwc --overview` signal the compositor named by LABWC_PID.
+// The inherited value is unset outside a labwc session and stale after a
+// compositor restart, so it must name a live process whose comm is labwc.
+priv fn labwc_pid_live(pid: str, comm: Option<str>) -> bool {
+    let n = std.num.parse_u64(pid) ?? return false
+    n >= 2 && "$n" == pid && (comm ?? "") == "labwc\n"
+}
+
+// A live LABWC_PID keeps the direct exec. Otherwise resolve the newest labwc of
+// this user at spawn time, when the restarted compositor is already running.
+priv fn labwc_nav_argv(arg: str, live: bool) -> Vec<str> {
+    if live { return ["labwc", arg.clone()] }
+    ["sh", "-c", "LABWC_PID=$$(pgrep -nxu \"$$(id -u)\" labwc) && export LABWC_PID && exec labwc \"$$1\"", "--", arg.clone()]
 }
 
 priv fn shell_home_press(mut s: Shell, overview: str, stamp: u64)
@@ -311,6 +333,7 @@ priv fn shell_empty_trash(mut s: Shell) needs { std.sys.Env, std.sys.Fs, OsSys, 
 priv fn shell_set_dock_size(mut s: Shell, size: DockSize) needs { std.sys.Env, std.sys.Fs, OsSys, WlSys, GlSys } {
     s.model.home.dock_size = size
     let _ = persist_dock_size(size)
+    shell_sync_icon_px(mut s)
     if s.model.home.home_menu == .DockPrefs { shell_home_close(mut s) }
     shell_dirty(mut s, .Home)
     shell_dirty(mut s, .Settings)
@@ -571,6 +594,12 @@ priv fn shell_dirty_icons(mut s: Shell) {
     }
 }
 
+// Re-rasterize at the Dock's physical tile size. The current atlas stays on
+// screen while the new generation decodes into staging.
+priv fn shell_sync_icon_px(mut s: Shell) {
+    if icon_set_px(mut s.model.icons, icon_target_px(s.model.home.dock_size)) { shell_invalidate_icons(mut s) }
+}
+
 priv fn shell_invalidate_icons(mut s: Shell) {
     if s.model.catalog.apps.is_empty() {
         icon_invalidate(mut s.model.icons)
@@ -634,7 +663,7 @@ priv fn shell_queue_icons(mut s: Shell, jobs: std.sync.Channel<IconJob>) {
             requests.push((app.id.clone(), app.icon.clone()))
         }
         let expected = std.num.min(requests.len(), ICON_CAPACITY)
-        let job = IconJob { generation: s.model.icons.generation, requests: move requests }
+        let job = IconJob { generation: s.model.icons.generation, requests: move requests, px: s.model.icons.px }
         s.model.icons.page = app_page
         s.model.icons.staging_expected = if s.model.icons.staging { expected } else { 0 }
         s.model.icons.queued = jobs.try_send(move job).is_ok()

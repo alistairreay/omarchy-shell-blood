@@ -646,6 +646,7 @@ pub shareable extern service ImgSys {
     fn decode_thumb_rgba_in(path: [u8], w: u32, h: u32, sys_dir: [u8], user_dir: [u8], mut pixels: [u8]) -> i32 = "omarchy_img_decode_thumb_rgba_in"
     fn thumb_cache_key(path: [u8], w: u32, h: u32, mut out_hex: [u8]) -> i32 = "omarchy_img_thumb_cache_key"
     fn create_bar_blur_shm(fd: i32, sw: u32, sh: u32, bar_phys_h: u32, mut out_stats: [u32]) -> i32 = "omarchy_img_create_bar_blur_shm"
+    fn resample_bar_strip(src: [u8], bw: u32, bh: u32, mut dst: [u8]) -> i32 = "omarchy_img_resample_bar_strip"
     fn decode_wallpaper_shm(path: [u8], w: u32, h: u32) -> i32 = "omarchy_img_decode_wallpaper_shm"
     fn load_omwall_full_with_bars(path: [u8], w: u32, h: u32, mut out_fds: [i32], mut out_meta: [u32]) -> i32 = "omarchy_img_load_omwall_full_with_bars"
     fn encode_png_rgba(rgba: [u8], w: u32, h: u32, mut out_buf: [u8]) -> i32 = "omarchy_img_encode_png_rgba"

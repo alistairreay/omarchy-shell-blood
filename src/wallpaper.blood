@@ -562,6 +562,11 @@ priv struct BarBlurStrip {
     priv luma: f32 = 0.0,
 }
 
+// Matches BAR_BLUR_W/H in c/img_shim.c: the bar memfd holds the top strip then the bottom strip.
+pub const BAR_BLUR_W: u32 = 1024
+pub const BAR_BLUR_H: u32 = 32
+pub const BAR_BLUR_BYTES: u32 = 131072
+
 priv fn wallpaper_bar_blur_for(walls: Vec<WallpaperLayer>, output: u32, bottom: bool) -> BarBlurStrip {
     for wall in walls {
         if output != 0 && wall.output != output { continue }

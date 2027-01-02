@@ -17,8 +17,26 @@ priv fn settings_facts() -> Vec<(str,str)> needs { std.sys.Fs } {
     if device.is_empty() { device = "iPad 3,3 / S5L8945X" }
     if kernel.is_empty() { kernel = "Linux" }
     let uptime = settings_uptime(std.sys.Fs.read_text("/proc/uptime") ?? "")
-    [("Device",move device),("Kernel",move kernel),("Shell","Omarchy Blood 0.2.2"),
-        ("GPU","PowerVR SGX543MP4"),("Uptime",move uptime)]
+    let name = settings_hostname(std.sys.Fs.read_text("/etc/hostname") ?? "", std.sys.Fs.read_text("/proc/sys/kernel/hostname") ?? "")
+    let omarchy = settings_omarchy_version(std.sys.Fs.read_text("/usr/share/omarchy/version") ?? "")
+    [("Name",move name),("Device",move device),("Omarchy",move omarchy),("Kernel",move kernel),
+        ("Shell","Omarchy Blood 0.2.2"),("GPU","PowerVR SGX543MP4"),("Uptime",move uptime)]
+}
+
+// /etc/hostname is the configured name; the kernel name covers images without one.
+priv fn settings_hostname(etc: str, kernel: str) -> str {
+    for line in etc.lines() {
+        let name = line.trim()
+        if !name.is_empty() && !name.starts_with("#") { return move name }
+    }
+    let name = kernel.trim()
+    if name.is_empty() { "iPad" } else { move name }
+}
+
+priv fn settings_omarchy_version(raw: str) -> str {
+    let lines = raw.lines()
+    let version = if lines.is_empty() { "" } else { lines[0].trim() }
+    if version.is_empty() { "Omarchy A" } else { move version }
 }
 
 priv fn settings_card(m: Model, w: f32, h: f32) -> Rect {
@@ -235,20 +253,33 @@ priv fn settings_height(m: Model,pane: Rect) -> f32 {
         .Appearance => settings_icons_offset() + 344.0 + (icon_h + 12.0)*((a.icons.len()+cols-1)/cols).to_f32(),
         .Display => if b.w < 332.0 { 548.0 } else { 498.0 },
         .Power => 980.0,
-        .Wifi => 272.0+56.0*m.wifi_modal.networks.len().to_f32(),
+        .Wifi => 272.0+56.0*m.wifi_modal.networks.len().to_f32() + if settings_dns_visible(m) { 88.0 } else { 0.0 },
         .Bluetooth => 220.0+56.0*m.bt_modal.devices.len().to_f32(),
         .Sound => 414.0+50.0*(hw.audio_sinks.len()+hw.audio_sources.len()).to_f32(),
-        .Lock => 180.0,
+        .Notifications => 180.0,
+        .Lock => if a.sshd_known && !a.sshd_installed { 274.0 } else { 364.0 },
         .DateTime => 294.0+50.0*(if a.tz_list.is_empty() { SETTINGS_TZ_COUNT } else { a.tz_list.len() }).to_f32(),
         .Shortcuts => 72.0+50.0*(7+a.keys.len()).to_f32(),
-        .About => 448.0,
+        .About => 448.0 + 40.0*(std.num.max(5u64,a.facts.len())-5).to_f32(),
     }
     rows+28.0
 }
 
+// Dividers split Look, Hardware and System groups in the sidebar.
+priv fn settings_nav_divider(page: SettingsPage) -> bool { page == .Display || page == .Lock }
+
+priv fn settings_nav_height() -> f32 {
+    let rows = 0.0f32
+    for page in settings_pages() { rows += if settings_nav_divider(page) { 56.0 } else { 46.0 } }
+    rows + 20.0
+}
+
+// DNS applies to the active Wi-Fi connection, so the selector needs one.
+priv fn settings_dns_visible(m: Model) -> bool { m.hw.wifi && !m.hw.ssid.is_empty() }
+
 priv fn settings_bounds_card(mut m: Model, card: Rect) {
     let pane = settings_pane(card)
-    let nav: f32 = 592.0
+    let nav = settings_nav_height()
     let height = if settings_list(m,card) { nav } else { settings_height(m,pane) }
     m.settings.max_scroll = std.f32.max(0.0,height-pane.h)
     m.settings.scroll_y = std.num.clamp(m.settings.scroll_y,0.0,m.settings.max_scroll)
@@ -291,6 +322,11 @@ priv fn settings_mark(mut p: Painter,page: SettingsPage,x: f32,y: f32,c: u32,bg:
         .Wifi => icon_signal(mut p,x,y,c,bg,100),
         .Bluetooth => icon_device(mut p,.Other,x,y,c),
         .Sound => icon_device(mut p,.Audio,x,y,c),
+        .Notifications => {
+            painter_rect(mut p,rect(x-5.0,y-7.0,10.0,11.0),5.0,c)
+            painter_rect(mut p,rect(x-7.0,y+1.0,14.0,3.0),1.5,c)
+            painter_rect(mut p,rect(x-1.75,y+5.0,3.5,3.5),1.75,c)
+        },
         .Lock => icon_lock(mut p,x,y,c,bg),
         .Shortcuts => icon_keyboard(mut p,x,y,c),
         .DateTime | .About => {
@@ -314,7 +350,7 @@ priv fn settings_nav(mut p: Painter,m: Model,mut hits: Vec<Hit>,rail: Rect,list:
     let y = rail.y+10.0-if list { m.settings.scroll_y } else { m.settings.nav_scroll_y }
     for i in 0..pages.len() {
         let page = pages[i]
-        if i == 3 || i == 8 {
+        if settings_nav_divider(page) {
             painter_rect_rgba(mut p,rect(rail.x+16.0,y+5.0,rail.w-32.0,1.0/p.scale),0.0,g.text,0.10)
             y += 10.0
         }

@@ -53,6 +53,7 @@ pub enum UiAction {
     SettingsSection { page: SettingsPage }, SettingsBack, SettingsNextBg,
     SettingsTheme { index: u64 }, SetBarBackground { mode: BarBackgroundMode },
     SettingsOpenWifi, SettingsOpenBt, SettingsTestChime, SettingsToggleRequirePin,
+    SettingsToggleStack, SettingsToggleSshd, SettingsChangePin,
     SettingsCycleLock, SettingsCycleBlank, SettingsToggle24Hour, SettingsToggleNtp,
     SettingsFont { index: u64 }, SettingsShowIcons,
     SettingsZone { index: u64 }, SettingsWallpaper { index: u64 }, SettingsIcons { index: u64 },

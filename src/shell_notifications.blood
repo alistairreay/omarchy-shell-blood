@@ -379,7 +379,11 @@ priv fn notification_command(mut s: Shell, method: str, arg: str, key: str) -> s
             let on = match std.text.lower(arg) {
                 "on" | "true" | "1" => true, "off" | "false" | "0" => false, _ => return "invalid",
             }
-            if method == "setStack" { s.model.notes.stack = on }
+            if method == "setStack" {
+                s.model.notes.stack = on
+                s.model.settings.revision += 1
+                shell_dirty(mut s,.Settings)
+            }
             else if s.model.dnd != on { shell_dnd(mut s) }
             return hw_switch(on)
         },

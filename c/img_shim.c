@@ -1458,9 +1458,14 @@ int32_t omarchy_img_decode_thumb_rgba_in(const byte *path, size_t len, u32 w, u3
     return decode_image_ex(path, len, w, h, out, sys_buf, usr_buf) == 0 ? (int32_t)n : 0;
 }
 
-/* Pre-blurred wallpaper strip for 60 FPS glassy menubar (256x16 RGBA x2) */
+/* Pre-blurred wallpaper strips for the 60 FPS glassy menubar (1024x32 RGBA x2).
+ * 1024 texels span a 2048 px wide Retina output at 2 px per texel, so the strip
+ * no longer stair-steps under bilinear magnification. The box radii (24 x 4
+ * texels, two passes) keep the same physical blur as the earlier 256x16 strip
+ * with its 6 x 2 radii. Each strip is 128 KiB; the memfd holds top then bottom. */
 
-enum { BAR_BLUR_W = 256, BAR_BLUR_H = 16, BAR_BLUR_BYTES = BAR_BLUR_W * BAR_BLUR_H * 4 };
+enum { BAR_BLUR_W = 1024, BAR_BLUR_H = 32, BAR_BLUR_BYTES = BAR_BLUR_W * BAR_BLUR_H * 4,
+       BAR_BLUR_RX = 24, BAR_BLUR_RY = 4 };
 
 static float srgb_linear_u8(u32 v)
 {
@@ -1587,11 +1592,11 @@ int32_t omarchy_img_create_bar_blur_shm(int src_fd, u32 sw, u32 sh, u32 bar_phys
     if (strip_h > sh) strip_h = sh;
 
     downsample_bar_strip(src, sw, sh, 0, strip_h, dst, &out_stats[0], &out_stats[2]);
-    box_blur_2pass(dst, tmp, BAR_BLUR_W, BAR_BLUR_H, 6, 2);
+    box_blur_2pass(dst, tmp, BAR_BLUR_W, BAR_BLUR_H, BAR_BLUR_RX, BAR_BLUR_RY);
 
     u32 bot_y = sh - strip_h;
     downsample_bar_strip(src, sw, sh, bot_y, strip_h, dst + BAR_BLUR_BYTES, &out_stats[1], &out_stats[3]);
-    box_blur_2pass(dst + BAR_BLUR_BYTES, tmp, BAR_BLUR_W, BAR_BLUR_H, 6, 2);
+    box_blur_2pass(dst + BAR_BLUR_BYTES, tmp, BAR_BLUR_W, BAR_BLUR_H, BAR_BLUR_RX, BAR_BLUR_RY);
 
     free(tmp);
     munmap((void *)src, pixels(sw, sh));
@@ -1794,8 +1799,9 @@ int omarchy_img_wipe_advance(uint64_t handle, u32 slot, float t, int *damage, si
 
 /* Pre-baked .omwall standardized wallpaper format ("OMWL" v1):
  *   [0..64)          64-byte little-endian header (16 x uint32_t)
- *   [top_off..+16K)  256x16 RGBA8888 pre-blurred top bar strip
- *   [bot_off..+16K)  256x16 RGBA8888 pre-blurred bottom bar strip
+ *   [top_off..)      blur_w x blur_h RGBA8888 pre-blurred top bar strip
+ *   [bot_off..)      blur_w x blur_h RGBA8888 pre-blurred bottom bar strip
+ *                    (1024x32 today; older caches carry 256x16 and are resampled)
  *   [fast_off..+len) fast_w x fast_h BGRA8888 raw instant preview (~768 KiB)
  *   [jpeg_off..+len) full_w x full_h baseline Q90 4:2:0 JPEG
  */
@@ -1878,6 +1884,58 @@ static void strip_rgb_luma(const byte *rgba, u32 *out_rgb, u32 *out_luma_x1000)
     *out_luma_x1000 = l1000 < 0 ? 0u : l1000 > 1000 ? 1000u : (u32)l1000;
 }
 
+enum { OMWALL_BLUR_MAX_W = 2048, OMWALL_BLUR_MAX_H = 64 };
+
+// Bilinear resample of a cached strip of any size to BAR_BLUR_W x BAR_BLUR_H.
+// Strips are already blurred, so magnifying an older 256x16 strip adds no edges.
+static void resample_bar_strip(const byte *src, u32 bw, u32 bh, byte *dst)
+{
+    for (u32 oy = 0; oy < BAR_BLUR_H; oy++) {
+        float fy = ((float)oy + 0.5f) * (float)bh / (float)BAR_BLUR_H - 0.5f;
+        if (fy < 0.0f) fy = 0.0f;
+        u32 y0 = (u32)fy, y1 = y0 + 1 < bh ? y0 + 1 : bh - 1;
+        float ty = fy - (float)y0;
+        for (u32 ox = 0; ox < BAR_BLUR_W; ox++) {
+            float fx = ((float)ox + 0.5f) * (float)bw / (float)BAR_BLUR_W - 0.5f;
+            if (fx < 0.0f) fx = 0.0f;
+            u32 x0 = (u32)fx, x1 = x0 + 1 < bw ? x0 + 1 : bw - 1;
+            float tx = fx - (float)x0;
+            const byte *a = src + ((size_t)y0 * bw + x0) * 4, *b = src + ((size_t)y0 * bw + x1) * 4;
+            const byte *c = src + ((size_t)y1 * bw + x0) * 4, *d = src + ((size_t)y1 * bw + x1) * 4;
+            byte *out = dst + ((size_t)oy * BAR_BLUR_W + ox) * 4;
+            for (int k = 0; k < 3; k++) {
+                float top = (float)a[k] + ((float)b[k] - (float)a[k]) * tx;
+                float bot = (float)c[k] + ((float)d[k] - (float)c[k]) * tx;
+                float v = top + (bot - top) * ty + 0.5f;
+                out[k] = (byte)(v < 0.0f ? 0.0f : v > 255.0f ? 255.0f : v);
+            }
+            out[3] = 255;
+        }
+    }
+}
+
+// Reads one cached strip into dst (BAR_BLUR_BYTES), resampling other sizes.
+static int omwall_read_strip(int fd, const OmWallHeader *hdr, u32 off, byte *dst)
+{
+    if (hdr->blur_w == BAR_BLUR_W && hdr->blur_h == BAR_BLUR_H)
+        return pread_all(fd, dst, BAR_BLUR_BYTES, (off_t)off);
+    size_t len = (size_t)hdr->blur_w * hdr->blur_h * 4;
+    byte *raw = malloc(len);
+    if (!raw) return 0;
+    int ok = pread_all(fd, raw, len, (off_t)off);
+    if (ok) resample_bar_strip(raw, hdr->blur_w, hdr->blur_h, dst);
+    free(raw);
+    return ok;
+}
+
+int32_t omarchy_img_resample_bar_strip(const byte *src, size_t len, u32 bw, u32 bh, byte *dst, size_t dst_len)
+{
+    if (!src || !dst || !bw || !bh || bw > OMWALL_BLUR_MAX_W || bh > OMWALL_BLUR_MAX_H ||
+        len < (size_t)bw * bh * 4 || dst_len < BAR_BLUR_BYTES) return 0;
+    resample_bar_strip(src, bw, bh, dst);
+    return 1;
+}
+
 static int omwall_read_header(int fd, u32 w, u32 h, OmWallHeader *hdr, off_t *file_sz)
 {
     struct stat st;
@@ -1885,11 +1943,12 @@ static int omwall_read_header(int fd, u32 w, u32 h, OmWallHeader *hdr, off_t *fi
     if (!pread_all(fd, (byte *)hdr, sizeof(*hdr), 0)) return 0;
     if (hdr->magic != OMWALL_MAGIC || hdr->version != OMWALL_VERSION) return 0;
     if (hdr->full_w != w || hdr->full_h != h) return 0;
-    if (hdr->blur_w != BAR_BLUR_W || hdr->blur_h != BAR_BLUR_H) return 0;
+    if (!hdr->blur_w || !hdr->blur_h || hdr->blur_w > OMWALL_BLUR_MAX_W || hdr->blur_h > OMWALL_BLUR_MAX_H) return 0;
     size_t fl = pixels(hdr->fast_w, hdr->fast_h);
     if (!fl || hdr->fast_len != fl || hdr->fast_len > 4u * 1024u * 1024u) return 0;
-    if ((off_t)hdr->top_blur_off + BAR_BLUR_BYTES > st.st_size) return 0;
-    if ((off_t)hdr->bot_blur_off + BAR_BLUR_BYTES > st.st_size) return 0;
+    off_t strip = (off_t)hdr->blur_w * hdr->blur_h * 4;
+    if ((off_t)hdr->top_blur_off + strip > st.st_size) return 0;
+    if ((off_t)hdr->bot_blur_off + strip > st.st_size) return 0;
     if ((off_t)hdr->fast_off + (off_t)hdr->fast_len > st.st_size) return 0;
     if (hdr->jpeg_len == 0 || (off_t)hdr->jpeg_off + (off_t)hdr->jpeg_len > st.st_size) return 0;
     if (file_sz) *file_sz = st.st_size;
@@ -1942,8 +2001,8 @@ int32_t omarchy_img_load_omwall_full_with_bars(const byte *path, size_t len, u32
     size_t size = 2 * BAR_BLUR_BYTES;
     int bar_fd = map_frame(size, &bars);
     if (bar_fd < 0) { close(fd); return 0; }
-    int ok = pread_all(fd, bars, BAR_BLUR_BYTES, hdr.top_blur_off)
-          && pread_all(fd, bars + BAR_BLUR_BYTES, BAR_BLUR_BYTES, hdr.bot_blur_off);
+    int ok = omwall_read_strip(fd, &hdr, hdr.top_blur_off, bars)
+          && omwall_read_strip(fd, &hdr, hdr.bot_blur_off, bars + BAR_BLUR_BYTES);
     if (ok) {
         strip_rgb_luma(bars, &stats[0], &stats[2]);
         strip_rgb_luma(bars + BAR_BLUR_BYTES, &stats[1], &stats[3]);

@@ -210,6 +210,7 @@ typedef struct {
     Clip clip;
     GLuint thumb;
     uint8_t opaque;
+    uint8_t crisp;
 } Draw;
 #define MAX_THUMB_SLOTS 32
 typedef struct SnapshotBuffers {
@@ -233,7 +234,7 @@ typedef struct {
     unsigned ring_idx;
     GLuint atlas, rgba_atlas;
     GLuint thumb_tex[MAX_THUMB_SLOTS], recording_thumb;
-    uint8_t thumb_opaque[MAX_THUMB_SLOTS], recording_opaque;
+    uint8_t thumb_opaque[MAX_THUMB_SLOTS], recording_opaque, recording_crisp;
     int thumb_live_count;
     GLuint wall_tex;
     uint32_t wall_w, wall_h;
@@ -253,7 +254,7 @@ typedef struct {
     int reveal_blit_u_tex, reveal_blit_u_inv;
     void *reveal_owner;
     uint32_t atlas_w, atlas_h, rgba_w, rgba_h;
-    int atlas_filter;
+    int atlas_filter, rgba_filter;
     uint64_t atlas_gen, atlas_rev, rgba_gen, rgba_rev;
     Program programs[PROGRAM_COUNT];
     uint8_t *vbuf, *ibuf;
@@ -908,8 +909,21 @@ int32_t omarchy_gl_upload_rgba_region(uint64_t win, const uint8_t *pixels, size_
         gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         gl.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, aw, ah, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        s->rgba_filter = GL_LINEAR;
     }
-    gl.glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    // The packer leaves a one-texel gutter right of and below each icon. Write it
+    // as transparent in the same upload: glTexImage2D(NULL) leaves it undefined,
+    // and the half-texel-wide 1:1 UVs let scaled linear samples touch it.
+    uint32_t gw = width + (x + width < aw), gh = height + (y + height < ah);
+    uint8_t *padded = NULL;
+    if (gw != width || gh != height) {
+        padded = calloc((size_t)gw * gh, 4);
+        if (!padded) goto fail;
+        for (uint32_t row = 0; row < height; ++row)
+            memcpy(padded + (size_t)row * gw * 4, pixels + (size_t)row * width * 4, (size_t)width * 4);
+    }
+    gl.glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, gw, gh, GL_RGBA, GL_UNSIGNED_BYTE, padded ? padded : pixels);
+    free(padded);
     if (debug_errors && gl.glGetError()) goto fail;
     s->rgba_gen = gen;
     s->rgba_rev = rev;
@@ -1031,7 +1045,7 @@ int32_t omarchy_gl_upload_bar_blur_rgba(uint64_t win, const uint8_t *pixels,
     size_t len, uint32_t w, uint32_t h, uint64_t rev)
 {
     Window *window = PTR(win);
-    if (!window || !w || !h || w > 512 || h > 64) return 0;
+    if (!window || !w || !h || w > 2048 || h > 64) return 0;
     Shared *s = window->shared;
     if (s->bar_blur_tex && s->bar_blur_rev == rev) return 1;
     if (!pixels || len < (size_t)4 * w * h || !make_current(window)) return 0;
@@ -1054,7 +1068,7 @@ int32_t omarchy_gl_upload_bar_blur_fd(uint64_t win, int32_t fd, uint32_t byte_of
     uint32_t w, uint32_t h, uint64_t rev)
 {
     Window *window = PTR(win);
-    if (!window || !w || !h || w > 512 || h > 64) return 0;
+    if (!window || !w || !h || w > 2048 || h > 64) return 0;
     if (window->shared->bar_blur_tex && window->shared->bar_blur_rev == rev) return 1;
     size_t need = (size_t)byte_offset + (size_t)4 * w * h;
     struct stat st;
@@ -1111,7 +1125,7 @@ static void *record(Window *w, int type, int stride, float pw, float ph,
     buf = reserve(s->draws, &s->dcap, s->count * sizeof(Draw), sizeof(Draw));
     if (!buf) goto fail;
     s->draws = buf;
-    s->draws[s->count++] = (Draw){type, stride, count, s->vbytes, ibytes ? s->ibytes : 0, pw, ph, w->clip, s->recording_thumb, s->recording_opaque};
+    s->draws[s->count++] = (Draw){type, stride, count, s->vbytes, ibytes ? s->ibytes : 0, pw, ph, w->clip, s->recording_thumb, s->recording_opaque, s->recording_crisp};
     void *dst = s->vbuf + s->vbytes;
     s->vbytes += vbytes;
     s->ibytes += ibytes;
@@ -1151,6 +1165,9 @@ void omarchy_gl_draw_flat_blend(uint64_t win, const OpaqueVert *v, size_t nv,
 {
     draw_mesh(FLAT_BLEND, win, v, nv, idx, ni, pw, ph);
 }
+
+// Half-texel UV growth for the icon-atlas run being expanded (0 unless crisp).
+static float crisp_du, crisp_dv;
 
 typedef struct {
     float x, y, lx, ly, hw, hh, fr, fg, fb, fa, br, bg, bb, ba, radius, border, softness, pad;
@@ -1284,15 +1301,58 @@ static void expand_rgba(void *dst, const void *src, size_t n)
             int right = k == 1 || k == 2, bottom = k >= 2;
             *v++ = (RgbaVert){right ? q->x + q->w : q->x, bottom ? q->y + q->h : q->y,
                 right ? hx : -hx, bottom ? hy : -hy, hx, hy,
-                right ? q->u1 : q->u0, bottom ? q->v1 : q->v0,
+                right ? q->u1 + crisp_du : q->u0 - crisp_du, bottom ? q->v1 + crisp_dv : q->v0 - crisp_dv,
                 q->radius, q->softness, q->r, q->g, q->b, q->a};
         }
     }
 }
 
+// An icon-atlas quad is crisp when its destination covers exactly as many
+// physical pixels as its source texels. A 1 px mismatch under GL_NEAREST drops
+// or repeats a row, which pops during press and bounce animations, so those
+// stay linear. Slot UVs sit on the outer texel centres, so the source spans
+// (u1 - u0) * width + 1 texels.
+static int rgba_quad_crisp(const Shared *s, const RgbaQuad *q)
+{
+    if (!s->rgba_w || !s->rgba_h) return 0;
+    float sw = (q->u1 - q->u0) * (float)s->rgba_w + 1.0f;
+    float sh = (q->v1 - q->v0) * (float)s->rgba_h + 1.0f;
+    return q->w >= 1.0f && q->h >= 1.0f && fabsf(q->w - sw) < 0.01f && fabsf(q->h - sh) < 0.01f;
+}
+
+// Split a batch into runs that share a filter. Crisp runs widen their UVs by
+// half a texel so that GL_NEAREST samples each texel exactly at its centre.
+static void draw_atlas_runs(uint64_t win, const RgbaQuad *q, size_t n, float pw, float ph,
+                            int type, size_t stride, Expand expand)
+{
+    Window *w = PTR(win);
+    if (!w || !q || !n || w->failed) {
+        draw_quads(w, q, n, pw, ph, type, sizeof(*q), stride, expand);
+        return;
+    }
+    Shared *s = w->shared;
+    if (s->recording_thumb) {
+        draw_quads(w, q, n, pw, ph, type, sizeof(*q), stride, expand);
+        return;
+    }
+    size_t start = 0;
+    while (start < n && !w->failed) {
+        int crisp = rgba_quad_crisp(s, &q[start]);
+        size_t end = start + 1;
+        while (end < n && rgba_quad_crisp(s, &q[end]) == crisp) ++end;
+        s->recording_crisp = (uint8_t)crisp;
+        crisp_du = crisp ? 0.5f / (float)s->rgba_w : 0.0f;
+        crisp_dv = crisp ? 0.5f / (float)s->rgba_h : 0.0f;
+        draw_quads(w, q + start, end - start, pw, ph, type, sizeof(*q), stride, expand);
+        start = end;
+    }
+    s->recording_crisp = 0;
+    crisp_du = crisp_dv = 0.0f;
+}
+
 void omarchy_gl_draw_rgba(uint64_t win, const RgbaQuad *q, size_t n, float pw, float ph)
 {
-    draw_quads(PTR(win), q, n, pw, ph, TEXTURED_RGBA, sizeof(*q), sizeof(RgbaVert), expand_rgba);
+    draw_atlas_runs(win, q, n, pw, ph, TEXTURED_RGBA, sizeof(RgbaVert), expand_rgba);
 }
 
 void omarchy_gl_draw_rounded_fill(uint64_t win, const RoundedQuad *q, size_t n, float pw, float ph)
@@ -1308,14 +1368,14 @@ static void expand_flat(void *dst, const void *src, size_t n)
         for (int k = 0; k < 4; ++k) {
             int right = k == 1 || k == 2, bottom = k >= 2;
             *v++ = (GlyphVert){right ? q->x + q->w : q->x, bottom ? q->y + q->h : q->y,
-                right ? q->u1 : q->u0, bottom ? q->v1 : q->v0, q->r, q->g, q->b, q->a};
+                right ? q->u1 + crisp_du : q->u0 - crisp_du, bottom ? q->v1 + crisp_dv : q->v0 - crisp_dv, q->r, q->g, q->b, q->a};
         }
     }
 }
 
 void omarchy_gl_draw_tex_flat(uint64_t win, const RgbaQuad *q, size_t n, float pw, float ph)
 {
-    draw_quads(PTR(win), q, n, pw, ph, TEXTURED_FLAT, sizeof(*q), sizeof(GlyphVert), expand_flat);
+    draw_atlas_runs(win, q, n, pw, ph, TEXTURED_FLAT, sizeof(GlyphVert), expand_flat);
 }
 
 void omarchy_gl_draw_thumb(uint64_t win, uint32_t slot, const RgbaQuad *q, size_t n, float pw, float ph)
@@ -1439,6 +1499,19 @@ static int replay_scaled(Window *w, Pose pose, int panel, int upload, float clip
                     gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, want_filter);
                     gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, want_filter);
                     s->atlas_filter = want_filter;
+                }
+            }
+            // 1:1 icon runs sample texel centres with GL_NEAREST. A pose zoom, a
+            // scaled capture or a sub-pixel slide falls back to GL_LINEAR so moving
+            // icons never snap or shimmer.
+            if ((type == TEXTURED_RGBA || type == TEXTURED_FLAT) && id == s->rgba_atlas && id != 0) {
+                int whole = fabsf(pose.dx - roundf(pose.dx)) < 0.01f && fabsf(pose.dy - roundf(pose.dy)) < 0.01f;
+                int want_filter = (d->crisp && whole && fabsf(pose.scale - 1.0f) < 0.001f &&
+                                   clip_sx > 0.99f && clip_sy > 0.99f) ? GL_NEAREST : GL_LINEAR;
+                if (s->rgba_filter != want_filter) {
+                    gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, want_filter);
+                    gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, want_filter);
+                    s->rgba_filter = want_filter;
                 }
             }
         }
@@ -2085,7 +2158,10 @@ static const char HEX_GLASS_FS[] =
     "    float sdf = length(max(pa, vec2(0.0))) + min(max(pa.x, pa.y), 0.0) - R;\n"
     "    float aa = 1.0;\n"
     "    float cov = smoothstep(aa, -aa, sdf);\n"
-    "    if (cov <= 0.001) discard;\n"
+    /* No discard: it disables SGX543MP4 ISP hidden-surface removal for the whole
+     * pass. Outside the pill cov is forced to 0, so the premultiplied output is
+     * (0,0,0,0) and GL_ONE, GL_ONE_MINUS_SRC_ALPHA leaves the framebuffer as is. */
+    "    cov = cov > 0.001 ? cov : 0.0;\n"
     "    float depth = max(0.0, -sdf);\n"
     "    vec2 q = v_local / R;\n"
     "    float h = fh / R;\n"

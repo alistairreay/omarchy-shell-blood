@@ -815,6 +815,9 @@ priv fn verify_suite() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std
     report_group(mut summary, "App-bound OSK lifecycle and iPadOS Home Indicator pill gestures", check_osk_app_bind_and_home_bar())
     report_group(mut summary, "Stay Awake idle-only inhibitor and 30s respawn backoff", check_inhibit_idle_and_backoff())
     report_group(mut summary, "Settings native xdg_toplevel window, ping/pong, resize, switcher & deep-link activation", check_settings_xdg_toplevel())
+    report_group(mut summary, "Wave 15D Retina icon rasters: 112 px 1:1 Home/Dock, 132 px Large Dock in a 2048-wide atlas", check_w5_icons_large())
+    report_group(mut summary, "Wave 15D 1024x32 glassy bar strips and legacy 256x16 .omwall resampling", check_bar_strip_resample())
+    report_group(mut summary, "Wave 15D labwc Home/Overview keeps a live LABWC_PID and resolves a stale one", check_labwc_home_effect())
     let executable = wallpaper_readable("/proc/self/exe")
     if OsSys.stat_mtime_size(std.bytes.of_str(executable),mut size.slice_mut(0,2)) == 0 {
         let _ = try std.sys.Stdio.write_out("$executable ${size[1].to_i64()} bytes\n")
@@ -8354,17 +8357,18 @@ priv fn check_settings_layout() -> bool needs { GlSys,std.sys.Fs } {
                 }
                 for j in 0..i { if intersects(b,hits[j].bounds) { return false } }
             }
-            if nav != (if phone { 0u64 } else { 12u64 }) { return false }
+            if nav != (if phone { 0u64 } else { 13u64 }) { return false }
             let expected: Vec<UiAction> = match page {
                 .Font => [.SettingsFont(0),.SettingsFont(1)],
                 .Appearance => [.SettingsSection(.Font),.SettingsShowIcons,.WorkspaceSetMode(.Tiling),.WorkspaceSetMode(.Scrolling),.WorkspaceSetMode(.Windowed),.ToggleWindowGaps,.ToggleWindowTitlebars],
                 .Theme => [.SettingsTheme(0)], .Background => [.SettingsNextBg],
-                .Lock => [.SettingsToggleRequirePin,.SettingsCycleLock,.Lock],
+                .Lock => [.SettingsToggleRequirePin,.SettingsChangePin,.SettingsCycleLock,.Lock],
+                .Notifications => [.SettingsToggleStack,.Dnd],
                 .DateTime => [.SettingsToggle24Hour,.SettingsToggleNtp,.SettingsZone(0)],
                 .Shortcuts => [],
                 .Display => [.Brightness,.AutoBrightness,.RotationLock,.NightLight,.TextSize(9),.TextSize(20)],
                 .Power => [.ToggleBatteryPercentage,.Profile(0),.Profile(1),.Profile(2)],
-                .Wifi => [.Wifi,.SettingsOpenWifi],
+                .Wifi => if settings_dns_visible(m) { [.Wifi,.SettingsOpenWifi,.SetDns(0),.SetDns(1),.SetDns(2)] } else { [.Wifi,.SettingsOpenWifi] },
                 .Bluetooth => [.Bluetooth,.SettingsOpenBt],
                 .Sound => [.Volume,.Mute,.SetSink(0),.MicVolume,.MicMute,.SetSource(0)],
                 .About => [],
@@ -8375,10 +8379,12 @@ priv fn check_settings_layout() -> bool needs { GlSys,std.sys.Fs } {
             m.settings.narrow_list = true
             painter_begin(mut p,size.2,size.3,2)
             ui_paint(.Settings,mut p,m,.None,mut hits)
-            if hits.len() != 13 || !(hits.any { h => h.action == .SettingsSection(.About) }) { return false }
+            if hits.len() != 14 || !(hits.any { h => h.action == .SettingsSection(.About) })
+                || !(hits.any { h => h.action == .SettingsSection(.Notifications) }) { return false }
         }
     }
-    m.settings.facts.len() == 5 && m.settings.facts[2].1 == "Omarchy Blood 0.2.2"
+    m.settings.facts.len() == 7 && m.settings.facts[0].0 == "Name" && !m.settings.facts[0].1.is_empty()
+        && m.settings.facts[2].0 == "Omarchy" && m.settings.facts[4].1 == "Omarchy Blood 0.2.2"
         && settings_uptime("90061.50 123") == "1d 1h 1m" && settings_uptime("3630.2") == "1h 0m" && settings_uptime("120.5") == "2m"
 }
 
@@ -9195,7 +9201,8 @@ priv fn check_settings_thumbs() -> bool needs { std.sys.Fs,std.sys.Threads,OsSys
 priv fn verify_settings_actions(mut s: Shell,mut worker: HwWorker,root: str) -> bool
     needs { std.sys.Env,std.sys.Fs,std.sys.Stdio,WlSys,GlSys,OsSys } {
     let aliases = ["theme themes","background backgrounds wallpaper wallpapers","appearance icons bar home",
-        "display monitor monitors","power battery","wifi network","bluetooth bt","sound audio","lock security",
+        "display monitor monitors","power battery","wifi network","bluetooth bt","sound audio",
+        "notifications notification focus dnd","lock security",
         "datetime time date timezone","shortcuts keyboard gestures","about system"]
     let pages = settings_pages()
     for i in 0..pages.len() {
@@ -9226,6 +9233,7 @@ priv fn verify_settings_actions(mut s: Shell,mut worker: HwWorker,root: str) -> 
     settings_select(mut s,.Lock,false)
     if !settings_test_tap(mut s,mut worker,.SettingsToggleRequirePin) || s.require_pin || s.model.require_pin ||
         !settings_test_tap(mut s,mut worker,.SettingsCycleLock) || s.model.settings.lock != 60 || s.model.settings.blank != 0 { return false }
+    if !verify_settings_sshd(mut s,mut worker) { return false }
     settings_select(mut s,.Power,false)
     if !power_poll_active(s) || settings_watts(s.model.hw) != "4.3W" { return false }
     power_poll_tick(mut s,mut worker,100)
@@ -9247,11 +9255,18 @@ priv fn verify_settings_actions(mut s: Shell,mut worker: HwWorker,root: str) -> 
         || settings_clock("13:08",false) != "1:08 PM" || !settings_test_tap(mut s,mut worker,.SettingsZone(1))
         || s.model.settings.current_timezone != "America/New_York" || s.model.settings.full_date.is_empty()
         || !settings_test_tap(mut s,mut worker,.SettingsToggleNtp) || s.model.settings.ntp { return false }
+    // Notifications: Stack persists to shell.json; Focus is the same DND switch as Control Center.
+    settings_select(mut s,.Notifications,false)
+    let dnd = s.model.dnd
+    if s.model.notes.stack || !settings_test_tap(mut s,mut worker,.SettingsToggleStack) || !s.model.notes.stack
+        || s.notif_stack_config != .Some(true)
+        || !settings_test_tap(mut s,mut worker,.Dnd) || s.model.dnd == dnd { return false }
+    shell_action(mut s,mut worker,.Dnd)
     let saved = load_shell_config()
     let raw = std.sys.Fs.read_text(config) ?? return false
     if saved.bottom || saved.battery_percentage || saved.bar_background != .Glassy || saved.clock24 || saved.require_pin
         || saved.lock != 60 || saved.blank != 30 || !saved.today.contains("omarchy.agents") || !raw.contains("retain")
-        || !raw.contains("custom") || !raw.contains("keep") { return false }
+        || !raw.contains("custom") || !raw.contains("keep") || !saved.notif_stack || !raw.contains("notifications") { return false }
     if s.model.settings.keys.len() < 8 || s.model.settings.keys[0] != ("Super+Ctrl+Shift+Alt+P","paint")
         || settings_gestures().len() != 7 { return false }
     settings_select(mut s,.About,false)
@@ -9266,9 +9281,11 @@ priv fn verify_settings_actions(mut s: Shell,mut worker: HwWorker,root: str) -> 
         settings_about(mut s.painter,s.model,b)
         let t: view Theme = s.model.theme
         let ag = ground_panel(.Settings,t).on(t,theme_card_rgb(t))
-        if !verify_surface(s.painter,rect(b.x,b.y,b.w,202.0),radius.to_f32(),swatch(theme_card_rgb(t),1.0),swatch(ag.text,0.11),1.0) { return false }
+        let facts_h = 40.0*s.model.settings.facts.len().to_f32()
+        if s.model.settings.facts.len() != 7
+            || !verify_surface(s.painter,rect(b.x,b.y,b.w,facts_h+2.0),radius.to_f32(),swatch(theme_card_rgb(t),1.0),swatch(ag.text,0.11),1.0) { return false }
         for i in 0..3 {
-            let track = rect(b.x+14.0,b.y+256.0+i.to_f32()*76.0,b.w-28.0,10.0)
+            let track = rect(b.x+14.0,b.y+facts_h+56.0+i.to_f32()*76.0,b.w-28.0,10.0)
             let g = ground_panel(.Settings,t).on(t,theme_card_rgb(t))
             if !verify_surface(s.painter,track,std.f32.min(radius.to_f32(),5.0),swatch(mix_rgb(g.base,g.text,0.15),1.0),t.controls.normal_border,0.0) { return false }
         }
@@ -9301,15 +9318,90 @@ priv fn verify_settings_actions(mut s: Shell,mut worker: HwWorker,root: str) -> 
             if !(hits.any { h => h.action == .BtToggleDevice(0) }) || !settings_test_tap(mut s,mut worker,.BtToggleScan)
                 || !s.model.bt_modal.scanning { return false }
         } else if s.model.bt_modal.scanning || !(hits.any { h => h.action == .WifiDisconnect(0) })
-            || !(hits.any { h => h.action == .WifiSelect(2) }) { return false }
+            || !(hits.any { h => h.action == .WifiSelect(2) }) || !(hits.any { h => h.action == .SetDns(2) }) { return false }
         hits.clear()
     }
+    // The Wi-Fi page DNS selector drives the same SetDns path as Control Center.
+    if !settings_test_tap(mut s,mut worker,.SetDns(1)) || s.model.hw.dns_server != "1.1.1.1"
+        || hw_dns_provider_id(s.model.hw.dns_server) != 1 { return false }
+    s.model.hw.ssid = ""
+    painter_begin(mut s.painter,820,650,2)
+    settings_radios(mut s.painter,s.model,mut hits,settings_pane(rect(0.0,0.0,820.0,650.0)),true)
+    if (hits.any { h => h.action is .SetDns(_) }) { return false }
+    hits.clear()
+    s.model.hw.ssid = "Home"
     s.warm.push(verify_parked_host(2,.Control))
     s.hosts.push(verify_headless_host(3,.Osk))
     if !settings_test_tap(mut s,mut worker,.WifiSelect(2)) || !password_focused(s) || !s.model.osk.visible || !s.osk_auto_opened
         || s.model.wifi_modal.prompt_ssid != .Some("Orchard") || shell_has(s,.Settings) { return false }
     close_panel(mut s)
     s.failure.is_empty() && !power_poll_active(s) && !s.model.osk.visible
+}
+
+priv fn verify_lock_hits(mut p: Painter, m: Model, mut hits: Vec<Hit>) needs { GlSys } {
+    hits.clear()
+    painter_begin(mut p,820,650,2)
+    settings_lock(mut p,m,mut hits,settings_pane(rect(0.0,0.0,820.0,650.0)))
+}
+
+// The detached pkexec wrapper reports through a runtime file: 126 (dismissed)
+// fails, 0 succeeds, and a silent helper is abandoned at the deadline.
+priv fn verify_sshd_poll(mut s: Shell) -> bool needs { std.sys.Fs, OsSys } {
+    let path = sshd_result_path(s)
+    let codes = ["126\n", "0\n"]
+    for i in 0..codes.len() {
+        std.sys.write_text(path, codes[i]) ?? return false
+        s.model.settings.sshd_busy = true
+        s.sshd_target = i == 0
+        s.sshd_poll_at = 10
+        s.sshd_deadline = 1000000
+        sshd_poll_tick(mut s, 5)
+        if !s.model.settings.sshd_busy { return false }
+        sshd_poll_tick(mut s, 20)
+        if s.model.settings.sshd_busy || s.sshd_poll_at != 0 || (std.sys.Fs.exists(path) ?? true)
+            || s.model.settings.sshd_error.is_empty() != (i == 1) { return false }
+    }
+    s.model.settings.sshd_busy = true
+    s.sshd_poll_at = 10
+    s.sshd_deadline = 100
+    sshd_poll_tick(mut s, 20)
+    if !s.model.settings.sshd_busy || s.sshd_poll_at != 520 { return false }
+    sshd_poll_tick(mut s, 600)
+    let gave_up = !s.model.settings.sshd_busy && s.sshd_poll_at == 0 && !s.model.settings.sshd_error.is_empty()
+    s.model.settings.sshd_error = ""
+    gave_up
+}
+
+// Remote Login stays inert until systemd answers, ignores stale replies, toggles
+// through the self-test mock, and disappears when sshd is not installed.
+priv fn verify_settings_sshd(mut s: Shell, mut worker: HwWorker) -> bool
+    needs { std.sys.Env,std.sys.Fs,std.sys.Stdio,WlSys,GlSys,OsSys } {
+    let hits: Vec<Hit> = []
+    verify_lock_hits(mut s.painter, s.model, mut hits)
+    if s.model.settings.sshd_checked || s.model.settings.sshd_known || (hits.any { h => h.action == .SettingsToggleSshd })
+        || !(hits.any { h => h.action == .SettingsChangePin }) { return false }
+    let seq = s.model.settings.sshd_seq
+    let _ = shell_device_event(mut s, DeviceEvent.Sshd { seq: seq + 7, known: true, installed: true, active: true })
+    if s.model.settings.sshd_known { return false }
+    // systemctl failing leaves the row visible but inert.
+    let _ = shell_device_event(mut s, DeviceEvent.Sshd { seq, known: false, installed: false, active: false })
+    verify_lock_hits(mut s.painter, s.model, mut hits)
+    if !s.model.settings.sshd_checked || (hits.any { h => h.action == .SettingsToggleSshd })
+        || settings_height(s.model, settings_pane(rect(0.0,0.0,820.0,650.0))) != 392.0 { return false }
+    let _ = shell_device_event(mut s, DeviceEvent.Sshd { seq, known: true, installed: true, active: false })
+    verify_lock_hits(mut s.painter, s.model, mut hits)
+    if !s.model.settings.sshd_known || s.model.settings.sshd_on || !(hits.any { h => h.action == .SettingsToggleSshd }) { return false }
+    let requests = s.requests.len()
+    if !settings_test_tap(mut s,mut worker,.SettingsToggleSshd) || !s.model.settings.sshd_on || s.model.settings.sshd_busy
+        || s.requests.len() != requests || !s.commands.is_empty() { return false }
+    if !verify_sshd_poll(mut s) { return false }
+    let _ = shell_device_event(mut s, DeviceEvent.Sshd { seq: s.model.settings.sshd_seq, known: true, installed: false, active: false })
+    verify_lock_hits(mut s.painter, s.model, mut hits)
+    if (hits.any { h => h.action == .SettingsToggleSshd })
+        || settings_height(s.model, settings_pane(rect(0.0,0.0,820.0,650.0))) != 302.0 { return false }
+    sshd_parse("LoadState=loaded\nActiveState=active\n") == (true,true)
+        && sshd_parse("LoadState=not-found\nActiveState=inactive") == (false,false)
+        && sshd_parse("ActiveState=failed\nLoadState=loaded") == (true,false)
 }
 
 priv fn check_settings_all_pages() -> bool needs { std.sys.Fs,std.sys.Stdio,GlSys,WlSys,OsSys } {
@@ -9359,7 +9451,39 @@ priv fn check_w5_icons() -> bool {
     let next = icon_slot(c,"id35") ?? return false
     if next.v1 != prior.v1*0.5 || next.v0 != prior.v0*0.5 || next.x != prior.x { return false }
     icon_invalidate(mut c)
-    c.atlas.h == 512 && c.records.is_empty() && !icon_accept(mut c,verify_icon("stale",1))
+    if !(c.atlas.h == 512 && c.records.is_empty() && !icon_accept(mut c,verify_icon("stale",1))) { return false }
+    check_w5_icons_large()
+}
+
+// Home and the Standard Dock keep 112 px 1:1 rasters in a 1024-wide atlas. The
+// Large Dock's 66 pt tiles get 132 px rasters in a 2048-wide atlas: 45 fit at
+// 2048 x 512 and 105 after growing to 2048 x 1024, above the 81-icon capacity.
+priv fn check_w5_icons_large() -> bool {
+    if icon_target_px(.Compact) != 112 || icon_target_px(.Standard) != 112 || icon_target_px(.Large) != 132
+        || icon_atlas_w(112) != 1024 || icon_atlas_w(132) != 2048 || icon_bytes(132) != 69696 { return false }
+    let c = IconCache {}
+    if c.px != 112 || icon_set_px(mut c,112) || !icon_set_px(mut c,132) || icon_set_px(mut c,0) { return false }
+    icon_invalidate(mut c)
+    let gen = c.generation
+    if c.px != 132 || c.atlas.w != 2048 || c.atlas.h != 512 { return false }
+    if icon_accept(mut c,verify_icon("small",gen)) { return false }
+    for i in 0..45 {
+        if !icon_accept(mut c,verify_icon_px("id$i",gen,132)) || c.atlas.h != 512 { return false }
+    }
+    let first = icon_slot(c,"id0") ?? return false
+    let shelf = icon_slot(c,"id14") ?? return false
+    let wrap = icon_slot(c,"id15") ?? return false
+    if first.w != 132 || first.u0 != 0.5/2048.0 || first.u1 != 131.5/2048.0 || shelf.x != 1862 || wrap.x != 0 || wrap.y != 133 { return false }
+    for i in 45..105 {
+        if !icon_accept(mut c,verify_icon_px("id$i",gen,132)) || c.atlas.h != 1024 { return false }
+    }
+    let last = icon_slot(c,"id104") ?? return false
+    last.u1 < 1.0 && last.v1 < 1.0 && last.y == 798 && c.revision == 105
+        && !icon_accept(mut c,verify_icon_px("id105",gen,132))
+}
+
+priv fn verify_icon_px(key: str, generation: u64, px: u32) -> IconResult {
+    IconResult { key: key.clone(), generation, pixels: Vec.filled<u8>(icon_bytes(px),255) }
 }
 
 priv fn check_w5_ttl() -> bool needs { WlSys,GlSys } {
@@ -10376,6 +10500,56 @@ priv fn check_wave12_optimistic_theme_and_dedup() -> bool
     ok && WALLPAPER_WIPE_MS == 240
 }
 
+// Outside self-test, a missing or non-labwc LABWC_PID routes Home and Overview
+// through the pgrep resolver. /proc/self is a real process whose comm is not labwc.
+priv fn check_labwc_home_effect() -> bool needs { std.sys.Fs, WlSys, GlSys, OsSys } {
+    let s = verify_shell_new()
+    defer painter_destroy(mut s.painter)
+    let stat = std.sys.Fs.read_text("/proc/self/stat") ?? return false
+    let own = (stat.split(" "))[0].clone()
+    let comm = labwc_pid_comm(own)
+    if comm.is_none() || labwc_pid_live(own, comm) || labwc_pid_comm("1").is_some() || labwc_pid_comm("x").is_some() { return false }
+    s.opts.self_test = false
+    for pid in ["", "4294967295", own.clone()] {
+        s.labwc_pid = pid.clone()
+        s.commands.clear()
+        shell_home_effect(mut s, .LabwcOverview)
+        if s.commands.len() != 1 || s.commands[0].len() != 5 || s.commands[0][0] != "sh" || s.commands[0][4] != "--overview" {
+            s.opts.self_test = true
+            return false
+        }
+    }
+    s.opts.self_test = true
+    s.commands.clear()
+    true
+}
+
+// A cached 256x16 strip from an older .omwall resamples to 1024x32 without
+// shifting its colours: a flat strip stays flat and a left/right split keeps its ends.
+priv fn check_bar_strip_resample() -> bool needs { ImgSys } {
+    let bw = 256u32
+    let bh = 16u32
+    let src = Vec.filled<u8>((bw*bh*4).to_u64(), 0)
+    for y in 0u32..bh {
+        for x in 0u32..bw {
+            let i = ((y*bw+x)*4).to_u64()
+            let v: u8 = if x < bw/2 { 20 } else { 220 }
+            src[i] = v
+            src[i+1] = 90
+            src[i+2] = 255 - v
+            src[i+3] = 255
+        }
+    }
+    let dst = Vec.filled<u8>(BAR_BLUR_BYTES.to_u64(), 0)
+    if ImgSys.resample_bar_strip(src, bw, bh, mut dst.slice_mut(0, BAR_BLUR_BYTES.to_u64())) != 1 { return false }
+    let last = ((BAR_BLUR_W*BAR_BLUR_H-1)*4).to_u64()
+    let short = Vec.filled<u8>(16, 0)
+    dst[0] == 20 && dst[1] == 90 && dst[2] == 235 && dst[3] == 255
+        && dst[last] == 220 && dst[last+1] == 90 && dst[last+2] == 35 && dst[last+3] == 255
+        && ImgSys.resample_bar_strip(src, bw, bh, mut short.slice_mut(0, 16)) == 0
+        && ImgSys.resample_bar_strip(src, 4096, 1, mut dst.slice_mut(0, BAR_BLUR_BYTES.to_u64())) == 0
+}
+
 priv fn check_wave12_bar_modes_blur_and_scrim() -> bool needs { GlSys, ImgSys, OsSys } {
     // 1. Pre-blurred strip extraction: bright white top, dark black bottom
     let wall_fd = ImgSys.create_shm_gradient(512, 256, 0xffffff, 0x000000)
@@ -10393,8 +10567,14 @@ priv fn check_wave12_bar_modes_blur_and_scrim() -> bool needs { GlSys, ImgSys, O
     // 2. Verify GL upload & draw of bar_blur_tex via trace_window
     let win = GlSys.trace_window().to_u64()
     if win == 0 { return false }
-    let up_ok = GlSys.upload_bar_blur_fd(c_u64(win), blur_fd, 0, 256, 16, c_u64(42)) == 1
-        && GlSys.upload_bar_blur_fd(c_u64(win), blur_fd, 0, 256, 16, c_u64(42)) == 1
+    // 1024x32 strips: the bottom strip at BAR_BLUR_BYTES must be readable, and a
+    // legacy 256x16 request still uploads. A strip past the memfd end must fail.
+    let up_ok = GlSys.upload_bar_blur_fd(c_u64(win), blur_fd, 0, BAR_BLUR_W, BAR_BLUR_H, c_u64(42)) == 1
+        && GlSys.upload_bar_blur_fd(c_u64(win), blur_fd, 0, BAR_BLUR_W, BAR_BLUR_H, c_u64(42)) == 1
+        && GlSys.upload_bar_blur_fd(c_u64(win), blur_fd, BAR_BLUR_BYTES, BAR_BLUR_W, BAR_BLUR_H, c_u64(43)) == 1
+        && GlSys.upload_bar_blur_fd(c_u64(win), blur_fd, BAR_BLUR_BYTES*2, BAR_BLUR_W, BAR_BLUR_H, c_u64(44)) == 0
+        && GlSys.upload_bar_blur_fd(c_u64(win), blur_fd, 0, 256, 16, c_u64(45)) == 1
+    if !up_ok || !check_bar_strip_resample() { GlSys.destroy_window(c_u64(win)); let _ = GlSys.trace_thumb_end(); return false }
     let p = verify_painter()
     defer painter_destroy(mut p)
     let m = verify_busy_model()
@@ -11419,7 +11599,9 @@ priv fn verify_wave13_10_dock_overhaul(root: str) -> bool
     ui_paint(.Home, mut s.painter, s.model, .None, mut hits)
     if !(hits.any { h => h.action == .SetDockSize(.Large) }) || !(hits.any { h => h.action == .ToggleDockAutoHide }) { return false }
 
+    let icon_gen = s.model.icons.generation
     shell_action(mut s, mut worker, .SetDockSize(.Large))
+    if s.model.icons.px != 132 || s.model.icons.generation == icon_gen { return false }
     shell_action(mut s, mut worker, .ToggleDockAutoHide)
     let cfg = load_shell_config()
     if cfg.dock_size != .Large || !cfg.dock_auto_hide || !s.model.home.dock_auto_hide { return false }

@@ -1171,3 +1171,42 @@ test "Compact panel margins preserve tablet card and notification positions" {
         assert nh.to_f32()-layout.list.y-layout.list.h >= 32.0
     }
 }
+
+test "Retina icon rasters and live LABWC_PID resolution" {
+    assert icon_target_px(.Compact) == 112 && icon_target_px(.Standard) == 112 && icon_target_px(.Large) == 132
+    assert icon_atlas_w(112) == 1024 && icon_atlas_w(132) == 2048 && icon_bytes(112) == ICON_BYTES
+    assert labwc_pid_live("1234", .Some("labwc\n"))
+    assert !labwc_pid_live("1234", .Some("foot\n")) && !labwc_pid_live("1234", .None)
+    assert !labwc_pid_live("", .Some("labwc\n")) && !labwc_pid_live("../self", .Some("labwc\n"))
+    assert !labwc_pid_live("0012", .Some("labwc\n")) && !labwc_pid_live("1", .Some("labwc\n"))
+    let direct = labwc_nav_argv("--home", true)
+    assert direct.len() == 2 && direct[0] == "labwc" && direct[1] == "--home"
+    let resolved = labwc_nav_argv("--overview", false)
+    assert resolved.len() == 5 && resolved[0] == "sh" && resolved[1] == "-c" && resolved[3] == "--" && resolved[4] == "--overview"
+    // Check the bytes the shell receives, independent of Blood's $$ escape.
+    let script = resolved[2]
+    assert script.byte(10) == '$' && script.byte(11) == '(' && script.starts_with("LABWC_PID=")
+    assert script.byte(script.len()-3) == '$' && script.byte(script.len()-2) == '1'
+    assert script.contains("pgrep -nxu") && script.contains("export LABWC_PID")
+    let change = sshd_change_argv("enable", "/run/user/1000/omarchy-sshd-result")
+    assert change.len() == 6 && change[0] == "sh" && change[4] == "enable" && change[5] == "/run/user/1000/omarchy-sshd-result"
+    assert change[2].starts_with("pkexec systemctl \"") && change[2].byte(18) == '$' && change[2].byte(19) == '1' && change[2].contains("--now sshd.service;")
+}
+
+test "Notifications page, About facts and notifications.stack config" {
+    let pages = settings_pages()
+    assert pages.len() == 13 && pages[7] == SettingsPage.Sound && pages[8] == SettingsPage.Notifications && pages[9] == SettingsPage.Lock
+    assert settings_page("notifications", .About) == SettingsPage.Notifications
+    assert settings_page("focus", .About) == SettingsPage.Notifications && settings_page("lock", .About) == SettingsPage.Lock
+    assert settings_title(.Notifications) == "Notifications"
+    assert settings_nav_divider(.Display) && settings_nav_divider(.Lock) && !settings_nav_divider(.Notifications)
+    assert settings_nav_height() == 638.0
+    assert settings_hostname("tablet\n", "other") == "tablet" && settings_hostname("", "ipad3\n") == "ipad3"
+    assert settings_hostname("# comment\n", "") == "iPad"
+    assert settings_omarchy_version("3.1.0\nbuild") == "3.1.0" && settings_omarchy_version("\n") == "Omarchy A"
+    assert parse_shell_config_json(r#"{"notifications":{"stack":true}}"#).notif_stack
+    assert !parse_shell_config_json(r#"{"notifications":{"stack":"yes"}}"#).notif_stack
+    assert !parse_shell_config_json("{}").notif_stack
+    assert sshd_parse("LoadState=loaded\nActiveState=active") == (true, true)
+    assert sshd_parse("LoadState=not-found\nActiveState=inactive") == (false, false)
+}
