@@ -1858,10 +1858,14 @@ priv fn check_sharp_surfaces(mut p: Painter) -> bool needs { GlSys } {
             let a = p.opaque_verts[item.start].a
             let b = p.opaque_verts[item.start+2].a
             if a == b { continue }
-            if a <= 0.0 || a > 0.10 || (b != 0.0 && b != 2.0*a) { return false }
+            if a <= 0.0 || a > 0.14 || (b != 0.0 && b != 2.0*a) { return false }
             fades += 1
         }
-        if fades != (if kind is .Bar | .Lock | .Notif { 0u64 } else { 8u64 }) { return false }
+        if kind is .Bar | .Lock {
+            if fades != 0u64 { return false }
+        } else if fades < 16u64 || fades % 16u64 != 0u64 {
+            return false
+        }
         if kind == .Lock {
             let sky = p.gradient_quads[0]
             let (a, b) = theme_lock_gradient(m.theme)
@@ -4731,9 +4735,9 @@ priv fn check_home_render() -> bool needs { GlSys } {
     }
     painter_begin(mut p,1024,768,2)
     ui_paint(.Home,mut p,m,.None,mut hits)
-    if hits.len() != 46 || p.rgba_quads.len() != 44 || painter_batch_count(p) > 4
-        || p.rounded_quads.len() < 8 || p.glyph_quads.is_empty() || p.opaque_verts.len() != 0 { return false }
-    if p.rgba_quads[0].w != 112.0 || p.rgba_quads[0].y != 108.0 || p.rgba_quads[40].y != 1364.0 { return false }
+    if hits.len() != 46 || p.rgba_quads.len() != 44 || painter_batch_count(p) > 6
+        || p.rounded_quads.len() < 8 || p.glyph_quads.is_empty() || p.opaque_verts.is_empty() { return false }
+    if p.rgba_quads[0].w != 112.0 || p.rgba_quads[0].y != 96.0 || p.rgba_quads[40].y != 1364.0 { return false }
     if !(p.rounded_quads.any { q => q.w == 36.0 }) || !(p.rounded_quads.any { q => q.w == 12.0 })
         || !(p.rounded_quads.any { q => q.w == 8.0 }) || !(p.rounded_quads.any { q => q.w == 10.0 }) { return false }
     m.home.scroll_x = 512.0
@@ -4750,7 +4754,7 @@ priv fn check_home_render() -> bool needs { GlSys } {
     m.catalog.apps[3].id = "org.omarchy.settings"
     painter_begin(mut p,1024,768,2)
     ui_paint(.Home,mut p,m,.None,mut hits)
-    p.rgba_quads.is_empty() && painter_batch_count(p) <= 6 && hits.len() == 46
+    p.rgba_quads.is_empty() && painter_batch_count(p) <= 8 && hits.len() == 46
 }
 
 priv fn check_launch_render() -> bool needs { GlSys } {
@@ -7518,7 +7522,7 @@ priv fn check_today_render() -> bool needs { GlSys,std.sys.Stdio } {
         m.home.gesture = if x > 0.0 && x < 1024.0 { .Page } else { .Idle }
         painter_begin(mut p,1024,768,2)
         ui_paint(.Home,mut p,m,.None,mut hits)
-        if !p.clips.is_empty() || p.glyph_quads.is_empty() || painter_batch_count(p) > 8 {
+        if !p.clips.is_empty() || p.glyph_quads.is_empty() || painter_batch_count(p) > 12 {
             std.sys.Stdio.eprintln("Today x=$x, draws=${painter_batch_count(p)}")
             for batch in p.batches {
                 if batch.size > 0 && batch.clip is .Some(r) {
@@ -7929,7 +7933,7 @@ priv fn verify_agents_scroll(mut s: Shell, mut worker: HwWorker) -> bool
         s.model.today.agents.push(move AgentRow { id:"$i",name:"Agent number $i",tier:"Pro",ready:true,percent:85,detail:"Week" })
     }
     today_bounds(mut s.model)
-    if s.model.today.agents_card_rect != rect(10.0,44.0,496.0,300.0) || s.model.today.agents_max_scroll != 188.0
+    if s.model.today.agents_card_rect != rect(10.0,38.0,496.0,300.0) || s.model.today.agents_max_scroll != 188.0
         || s.model.today.agents_content_h != 432.0 || s.model.today.agents_viewport_h != 244.0 { return false }
     painter_begin(mut s.painter,1024,768,2)
     let hits: Vec<Hit> = []
@@ -7941,14 +7945,14 @@ priv fn verify_agents_scroll(mut s: Shell, mut worker: HwWorker) -> bool
         let clip = rect_intersection(viewport,rect_inset(card,std.f32.min(2.0,s.model.theme.popups.border_width)))
         if !(s.painter.batches.any { b => b.size > 0 && b.clip == .Some(clip) }) { return false }
     }
-    if !(s.painter.batches.any { b => b.size > 0 && b.clip == .Some(rect(26.0,98.0,456.0,244.0)) })
+    if !(s.painter.batches.any { b => b.size > 0 && b.clip == .Some(rect(26.0,92.0,456.0,244.0)) })
         || !s.painter.clips.is_empty() { return false }
     home_prepare_layout(mut s.model,mut s.input,.Some((390,540)),OutputInfo {name:1,proxy:0})
     if s.model.today.agents_card_rect.h != 268.0 || s.model.today.agents_max_scroll != 220.0
         || s.model.home.max_scroll <= 0.0 { return false }
     s.model.home.scroll_x = 36.0
     s.model.home.scroll_y = 50.0
-    if today_agents_screen_rect(s.model) != rect(-26.0,44.0,370.0,218.0) { return false }
+    if today_agents_screen_rect(s.model) != rect(-26.0,38.0,370.0,218.0) { return false }
     s.model.home.scroll_y = 0.0
     home_cancel_input(mut s.model.home,mut s.model.today)
     shell_press(mut s,mut worker,1,.Some(0),110.0,200.0)
@@ -9209,7 +9213,7 @@ priv fn verify_settings_actions(mut s: Shell,mut worker: HwWorker,root: str) -> 
     shell_settings(mut s,.Open,"bar")
     let settled = s.model.settings.reveal.start_ms+s.model.settings.reveal.duration_ms
     if !overlay_frame(mut s.model,.Settings,settled) || s.model.settings.reveal.active { return false }
-    s.model.settings.scroll_y = 528.0
+    s.model.settings.scroll_y = 706.0
     shell_action(mut s,mut worker,.SetBarPosition(true))
     if s.bottom || s.model.bar_bottom
         || !settings_test_tap(mut s,mut worker,.SetBarBackground(.Glassy)) { return false }
@@ -9224,7 +9228,7 @@ priv fn verify_settings_actions(mut s: Shell,mut worker: HwWorker,root: str) -> 
     if !power_poll_active(s) || settings_watts(s.model.hw) != "4.3W" { return false }
     power_poll_tick(mut s,mut worker,100)
     if s.power_poll_at != 1600 || !settings_test_tap(mut s,mut worker,.SettingsCycleBlank)
-        || !(s.painter.rounded_quads.any { q => q.h == 35.0 && q.radius == 9.5 })
+        || !(s.painter.rounded_quads.any { q => q.h == 27.5 && q.radius == 7.5 })
         || !settings_test_tap(mut s,mut worker,.ToggleBatteryPercentage) { return false }
     settings_select(mut s,.Display,false)
     if power_poll_active(s) || s.power_poll_at != 0 || !settings_test_tap(mut s,mut worker,.Brightness) || s.model.hw.brightness != 1

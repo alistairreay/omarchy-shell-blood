@@ -17,7 +17,7 @@ priv fn settings_facts() -> Vec<(str,str)> needs { std.sys.Fs } {
     if device.is_empty() { device = "iPad 3,3 / S5L8945X" }
     if kernel.is_empty() { kernel = "Linux" }
     let uptime = settings_uptime(std.sys.Fs.read_text("/proc/uptime") ?? "")
-    [("Device",move device),("Kernel",move kernel),("Shell","Omarchy Blood v2"),
+    [("Device",move device),("Kernel",move kernel),("Shell","Omarchy Blood 0.2.2"),
         ("GPU","PowerVR SGX543MP4"),("Uptime",move uptime)]
 }
 

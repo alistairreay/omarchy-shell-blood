@@ -5067,6 +5067,11 @@ priv fn shell_tick(mut s: Shell, mut worker: HwWorker, devices: DeviceWorker, no
         s.pending_theme_cmd_at = 0
         shell_spawn(mut s, move ["omarchy-theme-set", "--from-shell", move slug])
     }
+    if s.pending_icon_invalidate && s.change.theme.is_none() && !(s.wallpapers.any { w => w.gpu_active })
+        && !(s.model.settings.theme_reveal_active && shell_has(s, .Settings)) {
+        s.pending_icon_invalidate = false
+        shell_invalidate_icons(mut s)
+    }
     if s.locked && !s.model.require_pin && s.model.lock_drag.slide.active {
         let slide_end = s.model.lock_drag.slide.start_ms + s.model.lock_drag.slide.duration_ms
         if now >= slide_end {
