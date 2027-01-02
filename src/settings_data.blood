@@ -1,7 +1,7 @@
 namespace omarchy_shell
 
 @derive(Copy, Eq)
-pub enum SettingsPage { Theme, Background, Appearance, Display, Power, Wifi, Bluetooth, Sound, Lock, DateTime, Shortcuts, About }
+pub enum SettingsPage { Theme, Background, Appearance, Font, Display, Power, Wifi, Bluetooth, Sound, Lock, DateTime, Shortcuts, About }
 
 priv fn settings_pages() -> Vec<SettingsPage> {
     [.Theme,.Background,.Appearance,.Display,.Power,.Wifi,.Bluetooth,.Sound,.Lock,.DateTime,.Shortcuts,.About]
@@ -10,6 +10,7 @@ priv fn settings_pages() -> Vec<SettingsPage> {
 priv fn settings_page(path: str, current: SettingsPage) -> SettingsPage {
     let name = std.text.lower(path.trim())
     if name.is_empty() { return current }
+    if name == "appearance/font" || name == "font" || name == "fonts" { return .Font }
     let parts = name.split("/")
     match parts[0] {
         "theme" | "themes" => .Theme,
@@ -30,7 +31,7 @@ priv fn settings_page(path: str, current: SettingsPage) -> SettingsPage {
 
 priv fn settings_title(page: SettingsPage) -> str {
     match page {
-        .Theme => "Theme", .Background => "Wallpaper", .Appearance => "Appearance",
+        .Theme => "Theme", .Background => "Wallpaper", .Appearance => "Appearance", .Font => "Font",
         .Display => "Display", .Power => "Power", .Wifi => "Wi-Fi", .Bluetooth => "Bluetooth",
         .Sound => "Sound", .Lock => "Lock & Security", .DateTime => "Date & Time",
         .Shortcuts => "Shortcuts", .About => "About",
@@ -81,6 +82,7 @@ pub struct SettingsState {
     priv themes_root_sig: str = "",
     pub backgrounds: Vec<str> = [], pub current_bg: str = "",
     pub backgrounds_dirty: bool = false,
+    pub fonts: Vec<str> = [], pub current_font: str = "", pub font_busy: bool = false, pub font_error: bool = false,
     pub icons: Vec<str> = [], pub icon_previews: Vec<str> = [], pub current_icons: str = "papercraft",
     priv thumb_gen: u64 = 1, priv thumb_start: u64 = 0, priv uploaded: Vec<u64> = [],
     priv thumb_slot_paths: Vec<str> = [], priv thumb_path_map: Map<str, u32> = Map.new<str, u32>(),
@@ -372,6 +374,10 @@ priv fn settings_action_apply(mut s: Shell,action: UiAction) needs { std.sys.Env
             s.model.settings.current_bg = path.clone()
             wallpaper_queue(mut s,path,"",true,false)
             shell_spawn(mut s,move ["omarchy-theme-bg-set",move path])
+        },
+        .SettingsShowIcons => {
+            s.model.settings.scroll_vel = 0.0
+            s.model.settings.scroll_y = std.f32.min(settings_icons_offset(),s.model.settings.max_scroll)
         },
         .SettingsIcons(i) => {
             let id = s.model.settings.icons.get_cloned(i) ?? return

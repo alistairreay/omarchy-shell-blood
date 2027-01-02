@@ -84,6 +84,10 @@ priv fn draw_group(mut p: Painter, m: Model, g: NotifGroup, r: Rect, pressed: Op
             x += offset
             p.opacity *= swipe_fade(swipe)
         }
+        if top {
+            let card = rect(x,y,r.w,h)
+            ui_elevation_shadow(mut p,m.theme,card,ui_rounded(m.theme,card),.Panel)
+        }
         if top && a < 1.0 {
             let depth = peek_count(g.count)
             while depth > 0 {
@@ -180,12 +184,17 @@ pub fn ui_notif_draw(mut p: Painter, m: Model, pressed: Option<UiAction>, mut hi
         }
     }
     let y = list.y-52.0
-    ui_caption(mut p,rect(list.x,y,list.w-154.0,44.0),"Notifications",22.0,ink)
+    ui_type(mut p,t,rect(list.x,y,list.w-154.0,44.0),"Notifications",.Display,ink)
     card_button(mut p,t,mut hits,pressed,rect(list.x+list.w-150.0,y,62.0,44.0),.Dnd,"DND",m.dnd)
     card_button(mut p,t,mut hits,pressed,rect(list.x+list.w-82.0,y,82.0,44.0),.Clear,"Clear all",false)
     ui_hit(mut hits,list,.Noop)
-    painter_push_clip(mut p,list)
-    let top = list.y-std.f32.min(c.scroll,notif_max_scroll(m.notes,list.h))
+    // Keep scrolling content inside the viewport. At rest allow the outer
+    // cards' shadows to extend into the unused margins.
+    let limit = notif_max_scroll(m.notes,list.h)
+    let pad_top = if c.scroll <= 0.0 { 22.0f32 } else { 0.0f32 }
+    let pad_bottom = if c.scroll >= limit { 34.0f32 } else { 0.0f32 }
+    painter_push_clip(mut p,rect(list.x-28.0,list.y-pad_top,list.w+56.0,list.h+pad_top+pad_bottom))
+    let top = list.y-std.f32.min(c.scroll,limit)
     if m.notes.groups.is_empty() { painter_center(mut p,rect(list.x,top+24.0,list.w,44.0),"No notifications",17.0,ink) }
     let start = hits.len()
     for g in m.notes.groups {

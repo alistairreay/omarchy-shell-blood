@@ -742,7 +742,6 @@ pub fn ui_omarchy_menu_draw(mut p: Painter, m: Model, mut hits: Vec<Hit>) needs 
     let light = theme_is_light(t)
     let sel_fill = mix_rgb(g.base, g.text, if light { 0.08 } else { 0.11 })
     let searching = !st.query.trim().is_empty()
-    let label_sz = std.f32.max(15.0, t.font.title + 1.0)
     let local_hits: Vec<Hit> = []
     for i in 0..rows.len() {
         let entry_idx = rows[i]
@@ -764,7 +763,7 @@ pub fn ui_omarchy_menu_draw(mut p: Painter, m: Model, mut hits: Vec<Hit>) needs 
         let right_pad: f32 = if has_chevron { 30.0 } else { 14.0 }
         let crumb_w: f32 = if crumb.is_empty() { 0.0 } else { std.f32.min(148.0, painter_text_width(mut p, crumb, t.font.body_small) + 14.0) }
         let text_w = std.f32.max(40.0, row_r.w - 50.0 - right_pad - crumb_w)
-        ui_caption(mut p, rect(row_r.x + 50.0, row_r.y, text_w, row_r.h), entry.label, label_sz, row_ink)
+        ui_type(mut p, t, rect(row_r.x + 50.0, row_r.y, text_w, row_r.h), entry.label, .Subhead, row_ink)
         if !crumb.is_empty() {
             let cr = rect(row_r.x + row_r.w - right_pad - crumb_w, row_r.y, crumb_w - 6.0, row_r.h)
             today_right(mut p, cr, crumb, t.font.body_small, muted)

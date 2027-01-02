@@ -219,6 +219,7 @@ priv struct Shell {
     priv haptic_available: bool = false,
     priv commands: Vec<Vec<str>> = [],
     priv requests: Vec<DeviceRequest> = [],
+    priv font_result: Option<(str, bool, bool)> = .None,
     priv pending_wifi: Option<Vec<WifiNetwork>> = .None,
     priv hosts: Vec<Host> = [],
     priv serial: u64 = 0,
@@ -499,23 +500,27 @@ priv fn panel_dimensions(kind: SurfaceKind, model: Model) -> (u32,u32,u32) {
         return (w,available,anchor)
     }
     if kind == .Notif {
-        let cap: u32 = if w > h { 900 } else { 580 }
+        // 548 pt list, optional 320 pt column, and 36 pt on each side.
+        let cap: u32 = if w > h { 940 } else { 620 }
         return (if phone { w } else { std.num.min(w,cap) },h,WL_ANCHOR_TOP | WL_ANCHOR_BOTTOM)
     }
     if phone { return (w,h,WL_ANCHOR_TOP | WL_ANCHOR_LEFT | WL_ANCHOR_RIGHT) }
     if model.omarchy_menu.open {
-        let want_w = std.num.min(w, if w >= h { 464u32 } else { 424u32 })
+        let want_w = std.num.min(w, if w >= h { 528u32 } else { 488u32 })
         if model.osk.visible {
             let reserve = theme_bar_height(model.theme) + osk_height(model).to_u32() + 12
             let avail = if h > reserve + 180 { h - reserve } else { 180u32 }
             return (want_w, avail, WL_ANCHOR_TOP)
         }
-        let want_h = std.num.min(h, std.num.max(220u32, (h * 76) / 100 + 24))
+        let want_h = std.num.min(h, std.num.max(220u32, (h * 76) / 100 + 88))
         return (want_w, want_h, 0)
     }
-    if model.clock_panel { return (std.num.min(w,540),std.num.min(h,468),0) }
-    if model.power_menu { return (std.num.min(w,320),std.num.min(h,320),0) }
-    (388,std.num.min(h,theme_bar_height(model.theme)+592),WL_ANCHOR_TOP | WL_ANCHOR_RIGHT)
+    if model.clock_panel { return (std.num.min(w,588),std.num.min(h,518),0) }
+    if model.power_menu { return (std.num.min(w,384),std.num.min(h,384),0) }
+    // Right anchored. Square shadows extend twice the ambient sigma.
+    // Leave 48 pt left of the card and 60 pt below even on modal subpages.
+    let gap = if model.theme.spacing.gaps_configured { std.f32.ceil(std.f32.min(model.theme.spacing.gaps_out,w.to_f32())).to_u32() } else { 10u32 }
+    (std.num.min(w,356+gap+48),std.num.min(h,theme_bar_height(model.theme)+592),WL_ANCHOR_TOP | WL_ANCHOR_RIGHT)
 }
 
 pub fn scrim_bar_margins(kind: SurfaceKind, model: Model) -> (i32, i32) {
@@ -1399,7 +1404,7 @@ priv fn panel_pose(kind: SurfaceKind, m: Model, w: f32, h: f32) -> PanelPose {
     let base = control_layout_at(m,w,h,1.0,true)
     PanelPose { dx:live.card.x-base.card.x*live.grow, dy:live.card.y-base.card.y*live.grow,
         scale:live.grow, alpha:std.num.clamp(m.control.reveal.pos*4.0,0.0,1.0),
-        clip:rect_inset(live.card,-18.0) }
+        clip:rect_inset(live.card,-60.0*live.grow) }
 }
 
 priv fn panel_capture(mut host: Host, mut p: Painter, m: Model, w: u32, h: u32,
@@ -2549,7 +2554,7 @@ priv fn shell_omarchy_menu_activate(mut s: Shell, mut worker: HwWorker, entry_id
             }
             if entry.provider == "fonts" {
                 close_panel_kind(mut s, .Control)
-                shell_settings(mut s, .Open, "appearance")
+                shell_settings(mut s, .Open, "appearance/font")
                 return
             }
         },
@@ -2954,6 +2959,12 @@ priv fn settings_select(mut s: Shell, page: SettingsPage, list: bool) needs { Gl
     if settings_visible(s,.Wifi) && s.model.hw.wifi { list_networks(mut s,true) }
     if settings_visible(s,.Bluetooth) && s.model.hw.bluetooth { s.requests.push(move DeviceRequest.BtRefresh) }
     if settings_visible(s,.About) { settings_resources(mut s.model.settings) }
+    if (page == .Appearance || (page == .Font && s.model.settings.fonts.is_empty()))
+        && !s.opts.self_test && !s.model.settings.font_busy {
+        s.model.settings.font_busy = true
+        s.model.settings.font_error = false
+        s.requests.push(move DeviceRequest.ReadFonts)
+    }
     if settings_visible(s,.DateTime) {
         s.model.settings.full_date = settings_date()
         s.model.settings.time_request += 1
@@ -3085,10 +3096,23 @@ priv fn shell_action(mut s: Shell, mut worker: HwWorker, action: UiAction)
             }
             settings_select(mut s,page,false)
         },
-        .SettingsBack => { let page = s.model.settings.page; settings_select(mut s,page,true) },
+        .SettingsBack => {
+            let page = s.model.settings.page
+            if page == .Font { settings_select(mut s,.Appearance,false) }
+            else { settings_select(mut s,page,true) }
+        },
+        .SettingsFont(index) => {
+            if s.opts.self_test || s.model.settings.page != .Font || s.model.settings.font_busy { return }
+            let family = s.model.settings.fonts.get_cloned(index) ?? return
+            s.model.settings.font_busy = true
+            s.model.settings.font_error = false
+            s.model.settings.revision += 1
+            s.requests.push(move DeviceRequest.SetFont(move family))
+            shell_dirty(mut s,.Settings)
+        },
         .SettingsNextBg => shell_home_double_tap(mut s),
         .SettingsTestChime => OsSys.play_charge_chime(),
-        .SetBarPosition(_) | .SettingsWidget(_) | .SettingsWallpaper(_) | .SettingsIcons(_) | .SettingsToggleRequirePin
+        .SetBarPosition(_) | .SettingsWidget(_) | .SettingsWallpaper(_) | .SettingsIcons(_) | .SettingsShowIcons | .SettingsToggleRequirePin
             | .SettingsToggle24Hour | .SettingsToggleNtp | .SettingsZone(_) => settings_action_apply(mut s,action),
         .SettingsCycleLock | .SettingsCycleBlank => {
             settings_action_apply(mut s, action)
@@ -3174,6 +3198,7 @@ priv fn shell_action(mut s: Shell, mut worker: HwWorker, action: UiAction)
                 .Background => "background",
                 .Theme => "theme",
                 .Appearance => "appearance",
+                .Font => "appearance/font",
                 .Sound => "sound",
                 _ => "",
             }
@@ -4914,6 +4939,19 @@ priv fn shell_device_event(mut s: Shell, move event: DeviceEvent) -> bool {
     shell_dirty(mut s, .Control)
     shell_dirty(mut s,.Settings)
     match move event {
+        .Fonts { families, current } => {
+            s.model.settings.font_busy = false
+            s.model.settings.font_error = families.is_empty()
+            s.model.settings.fonts = move families
+            s.model.settings.current_font = if current.is_empty() { s.model.theme.font_spec.family.clone() } else { move current }
+            s.model.settings.revision += 1
+            if s.model.settings.page == .Font { settings_bounds(mut s.model) }
+            false
+        },
+        .FontResult { family, ok, missing } => {
+            s.font_result = .Some((move family, ok, missing))
+            false
+        },
         .Ntp { seq,enabled } => {
             if seq == s.model.settings.time_request && settings_visible(s,.DateTime) {
                 s.model.settings.ntp = enabled
@@ -5095,6 +5133,22 @@ priv fn shell_tick(mut s: Shell, mut worker: HwWorker, devices: DeviceWorker, no
             if password_focused(s) { osk_open_auto(mut s) }
         }
     }
+    if std.mem.take(mut s.font_result) is .Some(result) {
+        let (family, ok, missing) = move result
+        s.model.settings.font_busy = false
+        s.model.settings.revision += 1
+        s.model.settings.font_error = !(ok || (missing && persist_font(family)))
+        if s.model.settings.page == .Font { settings_bounds(mut s.model) }
+        if !s.model.settings.font_error {
+            shell_spawn(mut s, move ["fc-cache"])
+            let before = shell_layout(s)
+            let source = s.painter.text.source
+            let regular = theme_font_paths(family, false, source)
+            let bold = theme_font_paths(family, true, source)
+            shell_apply_fonts(mut s, move FontSpec { family: move family, regular: move regular, bold: move bold })
+            shell_restyle(mut s, before, false)
+        }
+    }
     if changed {
         hw_worker_update(mut worker, move HwChange.Refresh)
         shell_dirty(mut s, .Bar)
@@ -5252,6 +5306,11 @@ pub fn font_spec_eq(a: FontSpec, b: FontSpec) -> bool {
 
 priv fn shell_reload_fonts(mut s: Shell) needs { std.sys.Env, std.sys.Fs, GlSys } {
     let fonts = theme_resolve_fonts_from(s.painter.text.source)
+    shell_apply_fonts(mut s, move fonts)
+}
+
+priv fn shell_apply_fonts(mut s: Shell, move fonts: FontSpec) needs { GlSys } {
+    s.model.settings.current_font = fonts.family.clone()
     if font_spec_eq(s.model.theme.font_spec, fonts) { return }
     let _ = text_engine_reload_fonts(mut s.painter.text, fonts.regular, fonts.bold)
     s.model.theme.font_spec = move fonts

@@ -784,7 +784,7 @@ priv fn theme_derive(p: Palette, shell: str, user: str, h: HyprDefaults = HyprDe
             background: token_swatch(t, "bar.background", swatch(p.background, 1.0)),
             text: token_text(t, "bar.text", p.foreground),
             active: token_text(t, "bar.active", p.red),
-            size_horizontal: token_pixels(t, "bar.size-horizontal", 34.0).to_u32(),
+            size_horizontal: token_pixels(t, "bar.size-horizontal", 28.0).to_u32(),
             size_vertical: token_pixels(t, "bar.size-vertical", 28.0).to_u32(),
             scale_with_font: token_flag(t, "bar.scale-with-font", true),
         },
@@ -836,7 +836,7 @@ pub fn theme_spacing_pad(t: Theme, px: f32) -> f32 {
 
 pub fn theme_bar_height(t: Theme) -> u32 {
     let scale: f32 = if t.bar.scale_with_font { t.font.factor() } else { 1.0 }
-    std.num.clamp(std.f32.round(t.bar.size_horizontal.to_f32() * scale), 32.0, 52.0).to_u32()
+    std.num.clamp(std.f32.round(t.bar.size_horizontal.to_f32() * scale), 26.0, 40.0).to_u32()
 }
 
 // Even arbitrary user swatches may contribute only luminance to this surface.
@@ -951,6 +951,41 @@ pub fn theme_osk_background(t: Theme) -> u32 { theme_field_rgb(t) }
 
 pub fn theme_shadow_alpha(t: Theme) -> f32 {
     if t.palette.mode == .Light { 0.18 } else { 0.48 }
+}
+
+@derive(Copy, Eq)
+pub enum Elevation { None, Subtle, Card, Panel, Popover, Modal }
+
+// Contact and ambient layers, each expressed as (vertical offset, spread, opacity).
+pub fn theme_elevation(t: Theme, elev: Elevation) -> (f32, f32, f32, f32, f32, f32) {
+    let a = theme_shadow_alpha(t)
+    match elev {
+        .None => (0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+        .Subtle => (0.5, 1.0, a*0.22, 1.0, 3.0, a*0.26),
+        .Card => (1.0, 2.0, a*0.30, 2.0, 6.0, a*0.44),
+        .Panel => (1.0, 3.0, a*0.42, 6.0, 14.0, a*0.64),
+        .Popover => (2.0, 4.0, a*0.46, 8.0, 18.0, a*0.72),
+        .Modal => (3.0, 6.0, a*0.50, 12.0, 24.0, a*0.80),
+    }
+}
+
+@derive(Copy, Eq)
+pub enum TypeStyle { Display, Title, Heading, Subhead, Body, BodyStrong, Caption, BarClock, BarLabel, Micro }
+
+pub fn theme_type_spec(t: Theme, style: TypeStyle) -> (f32, bool) {
+    let f = t.font
+    match style {
+        .Display => (f.display, true),
+        .Title => (f.title, true),
+        .Heading => (f.heading, true),
+        .Subhead => (f.subtitle, false),
+        .Body => (f.body, false),
+        .BodyStrong => (f.body, true),
+        .Caption => (f.caption, false),
+        .BarClock => (std.num.clamp(f.scale(12.5), 12.5, 15.0), false),
+        .BarLabel => (12.0, false),
+        .Micro => (std.f32.max(1.0, f.caption - 1.0), false),
+    }
 }
 
 pub fn theme_lock_gradient(t: Theme) -> (u32, u32) {

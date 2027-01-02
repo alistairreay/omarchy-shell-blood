@@ -62,10 +62,9 @@ priv fn ui_toggle_card(
     } else {
         ui_bt_icon(mut p, r.x + 17.0, r.y + r.h * 0.5, 0.95, ic)
     }
-    let name_sz = painter_fitted(mut p, layout.label.w, name, t.font.body)
-    painter_draw_text(mut p, layout.label, name, name_sz, g.text, false, true)
+    ui_type(mut p, t, layout.label, name, .BodyStrong, g.text)
     let sub = g.subtext(t)
-    ui_clipped(mut p, layout.detail, detail, t.font.caption, sub)
+    ui_type(mut p, t, layout.detail, detail, .Caption, sub)
     ui_hit(mut hits, layout.toggle, action)
     if layout.picker is .Some(picker) {
         let cx = picker.x + picker.w * 0.5 + 4.0
@@ -134,7 +133,7 @@ priv fn control_layout_at(m: Model, w: f32, h: f32, reveal: f32, compact: bool) 
         span = cy + height
         top = r * span - height * grow
     } else if m.clock_panel {
-        width = std.f32.min(520.0, w - 24.0)
+        width = std.f32.min(if output && !phone { 516.0 } else { 520.0 }, w - 24.0)
         height = std.f32.min(446.0, oh - 48.0)
         x = (w - width) * 0.5
         span = (h + height) * 0.5
@@ -415,7 +414,10 @@ pub fn ui_control_draw(mut p: Painter, m: Model, mut hits: Vec<Hit>) needs { GlS
     let width = if m.omarchy_menu.open { std.f32.max(1.5, look.border_width) }
         else if m.power_menu || m.clock_panel { std.f32.max(1.0, m.theme.popup_control_width) }
         else if l.phone { 0.0 } else { look.border_width }
-    ui_sheet(mut p,m.theme,l.card,8.0,look.background,look.border,width)
+    let elevation: Elevation = if m.omarchy_menu.open || m.power_menu { .Popover }
+        else if m.control.confirm != 0 || (m.control_view is .Wifi | .Bluetooth) { .Modal }
+        else { .Panel }
+    ui_sheet(mut p,m.theme,l.card,elevation,look.background,look.border,width)
     p.w = l.width
     p.h = l.height
     let shift = if m.omarchy_menu.open || m.power_menu || m.clock_panel || m.control.confirm != 0 { 0.0f32 } else { m.control.subpage_track.value }
