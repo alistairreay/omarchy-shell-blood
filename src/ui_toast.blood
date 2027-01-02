@@ -167,7 +167,7 @@ pub fn ui_toast_draw(mut p: Painter, m: Model, pressed: Option<UiAction>, mut hi
         let w = (p.w-8.0)*scale
         let r = rect((p.w-w)*0.5+store.swipe.x.pos,4.0+dy*(1.0-a)+store.swipe.y.pos,w,card_height(n)*scale)
         p.opacity = a*swipe_fade(store.swipe)
-        painter_shadow_alpha(mut p,rect(r.x,r.y+7.0,r.w,r.h),ui_rounded(m.theme,r),8.0,0,0.35)
+        ui_elevation_shadow(mut p,m.theme,r,ui_rounded(m.theme,r),.Card)
         if store.stack {
             let depth = 0u32
             for old in store.items {

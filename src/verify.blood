@@ -134,7 +134,7 @@ priv fn verify_settings_ipc(mut s: Shell, mut worker: HwWorker) -> bool
         ("\x1fTheme",.Theme), ("\x1fbattery",.Power), ("\x1fbackground",.Background),
         ("\x1flock",.Lock), ("\x1ftimezone",.DateTime), ("\x1fkeyboard",.Shortcuts),
         ("\x1fBT",.Bluetooth), ("\x1ficons",.Appearance), ("\x1fsound",.Sound),
-        ("\x1fappearance/theme",.Appearance), ("\x1fabout",.About), ("\x1fappearance/background",.Appearance),
+        ("\x1fappearance/font",.Font), ("\x1fappearance/theme",.Appearance), ("\x1fabout",.About), ("\x1fappearance/background",.Appearance),
     ]
     for route in routes {
         let suffix = route.0
@@ -553,7 +553,7 @@ priv fn verify_suite() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std
     report_group(mut summary,"Settings controls, scroll, replay, picker handoff and clean dismissal",check_settings_flow())
     report_group(mut summary,"Settings pages, navigation, targets and system facts",check_settings_layout())
     report_group(mut summary,"Today nested scissors, Agents scroll routing and spring rest",check_agents_scroll())
-    report_group(mut summary,"Battery ink, bolt and split geometry through 0–100",check_capsule())
+    report_group(mut summary,"Battery ink, bolt and external percentage through 0–100",check_capsule())
     report_group(mut summary,"Instant plug-in and unplug battery capsule states",check_battery_instant_charge())
     report_group(mut summary,"Power Saver keeps battery capsule yellow while charging with bolt",check_battery_power_saver_charging())
     report_group(mut summary,"Bar optical sizes, compact targets and divider edges",check_bar_metrics())
@@ -580,7 +580,7 @@ priv fn verify_suite() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std
     report_group(mut summary, "Glyph atlas rendering, growth, warm unlock and explicit reset", check_atlas(mut p))
     let model = layout_model()
     theme_reload_user_shell(mut model.theme,"[controls]\ncorner-radius=12")
-    report_group(mut summary, "Bar geometry and hit targets", check_layout(mut p, model, .Bar, 1024, 34))
+    report_group(mut summary, "Bar geometry and hit targets", check_layout(mut p, model, .Bar, 1024, 28))
     report_group(mut summary, "Dock geometry and hit targets", check_layout(mut p, model, .Dock, 380, 58))
     report_group(mut summary, "Lock geometry and hit targets", check_layout(mut p, model, .Lock, 1024, 768))
     report_group(mut summary, "Control Center geometry and hit targets", check_layout(mut p, model, .Control, 1024, 768))
@@ -1192,7 +1192,7 @@ background-alpha=1.0
 text="#a9b1d6"
 active="#f7768e"
 scale-with-font=true
-size-horizontal=34
+size-horizontal=28
 size-vertical=28
 [hyprland]
 active-border="#7aa2f7"
@@ -1358,7 +1358,7 @@ priv fn check_tokyo() -> bool {
     let b = verify_theme(VERIFY_COLORS, VERIFY_SHELL)
     a.palette == b.palette && a.bar == b.bar && a.lock == b.lock && a.controls == b.controls
         && a.notifications == b.notifications && a.popups == b.popups && a.launcher == b.launcher
-        && a.spacing == b.spacing && a.font == b.font && theme_bar_height(b) == 34
+        && a.spacing == b.spacing && a.font == b.font && theme_bar_height(b) == 28
         && theme_border_rgb(b) == b.palette.muted && theme_on_accent(b) == b.palette.dark_background
         && theme_osk_background(b) == b.palette.dark_background && theme_shadow_alpha(b) == 0.48
         && theme_card_rgb(b) == b.palette.lighter_background && theme_elevated_rgb(b) == b.palette.selection
@@ -1514,7 +1514,7 @@ priv fn verify_apply_theme() -> bool needs { std.sys.Env, std.sys.Fs } {
         || t.popups.border.rgb != 0x123456 || t.font.body != 16.0 || t.bar_background_mode != .Glassy { return false }
     let status = theme_status_json(t)
     if (try std.json.Value.parse(status)).is_err() || !status.contains("\"mode\":\"light\"")
-        || !status.contains("\"accent\":\"#1e66f5\"") || !status.contains("\"bar_height\":45")
+        || !status.contains("\"accent\":\"#1e66f5\"") || !status.contains("\"bar_height\":37")
         || !status.contains("\"bar_background\":\"glassy\"") { return false }
     theme_reload_user_shell(mut t, "")
     if t.font.body != 10.0 || t.popups.border.rgb != 0xffffff || theme_apply_payload(mut t, "!", "!") { return false }
@@ -1626,7 +1626,7 @@ priv fn verify_theme_disk(root: str) -> bool needs { std.sys.Env, std.sys.Fs, Os
     }
     std.sys.write_text("$root/old/light.mode", "") ?? return false
     let marked = theme_load_from_dir("$root/old", "[font]\nbase-size=20")
-    marked.palette.mode == .Light && theme_bar_height(marked) == 52
+    marked.palette.mode == .Light && theme_bar_height(marked) == 40
 }
 
 priv fn check_theme_disk() -> bool needs { std.sys.Env, std.sys.Fs, OsSys, GlSys } {
@@ -1651,7 +1651,7 @@ priv fn check_type_scale() -> bool {
     if scaled.heading != 40.0 || scaled.body_small != 9.0 || scaled.icon_small != 9.0 || scaled.caption != 13.0
         || scaled.display_large != 37.0 || scaled.scale(12.0) != 16.0 || theme_spacing_pad(t, 12.0) != 15.0 { return false }
     theme_reload_user_shell(mut t, "[font]\nbase-size=16\n[bar]\nscale-with-font=false\nsize-horizontal=30\n[spacing]\nscale-with-font=no\nscale=0.75\n[controls]\ncorner-radius=6")
-    theme_bar_height(t) == 32 && theme_spacing_radius(t, 14.0) == 6.0 && theme_spacing_pad(t, 12.0) == 9.0
+    theme_bar_height(t) == 30 && theme_spacing_radius(t, 14.0) == 6.0 && theme_spacing_pad(t, 12.0) == 9.0
 }
 
 priv fn verify_rgb(r: f32, g: f32, b: f32) -> u32 {
@@ -1959,7 +1959,7 @@ priv fn check_bar_icons(mut p: Painter) -> bool needs { GlSys } {
     let underline = false
     for q in p.rounded_quads {
         if q.x > 1024.0 && q.x < 1272.0 && q.w == 10.0 && q.h == 10.0 { dot = true }
-        if q.x == 100.0 && q.w == 22.0 && q.y == 52.0 { underline = true }
+        if q.x == 98.0 && q.w == 21.0 && q.y == 51.0 { underline = true }
     }
     if !dot || !underline { return false }
     m.unread = false
@@ -1968,17 +1968,17 @@ priv fn check_bar_icons(mut p: Painter) -> bool needs { GlSys } {
     m.hw.status = "Charging"
     painter_begin(mut p, 768, 34, 2)
     ui_paint(.Bar, mut p, m, .None, mut hits)
-    if p.glyph_quads.len() != 9 || !p.clips.is_empty() { return false }
+    if p.glyph_quads.len() != 8 || !p.clips.is_empty() { return false }
     let body = p.rounded_quads[p.rounded_quads.len()-3]
-    if body.x != 1430.0 || body.w != 70.0 || body.y != 20.0 || body.h != 28.0 { return false }
-    for j in 5..9 {
+    if body.x != 1465.0 || body.w != 42.0 || body.y != 23.0 || body.h != 22.0 { return false }
+    for j in 5..8 {
         let q = p.glyph_quads[j]
-        if q.x < body.x || q.x+q.w > body.x+body.w-19.0 { return false }
+        if q.x+q.w > body.x-10.0 { return false }
     }
     let last = p.opaque_verts.len()
     for j in last-12..last {
         let x = p.opaque_verts[j].x
-        if x <= body.x+body.w-19.0 || x >= body.x+body.w { return false }
+        if std.f32.abs(x-body.x-body.w*0.5) > 7.0 { return false }
     }
     true
 }
@@ -1987,7 +1987,7 @@ priv fn check_bar_frame(mut p: Painter, m: Model, w: u32, h: u32) -> bool needs 
     let hits: Vec<Hit> = []
     painter_begin(mut p, w, h, 2)
     ui_paint(.Bar, mut p, m, .None, mut hits)
-    let ws_n: u64 = if w >= 768 { std.num.min(m.workspaces.slots.len(), 5) } else { 0 }
+    let ws_n: u64 = if w >= 768 { std.num.min(m.workspaces.slots.len(), 5) } else if w == 390 { std.num.min(m.workspaces.slots.len(),1) } else { 0 }
     if hits.len() != 4 + ws_n || hits[0].action != .ToggleOmarchyMenu || hits[1].action != .ToggleOsk
         || hits[2 + ws_n].action != .OpenClockPanel || hits[3 + ws_n].action != .Toggle(.Control) { return false }
     if ws_n == 5 {
@@ -1998,7 +1998,7 @@ priv fn check_bar_frame(mut p: Painter, m: Model, w: u32, h: u32) -> bool needs 
     let end: f32 = 0.0
     for hit in hits {
         let r = hit.bounds
-        if r.x < end || r.y != 0.0 || r.h != p.h || r.h < 32.0 || r.w < 44.0 { return false }
+        if r.x < end || r.y != 0.0 || r.h != p.h || r.h < 26.0 || r.w < 34.0 { return false }
         end = r.x + r.w
     }
     let clock = hits[2 + ws_n].bounds
@@ -2044,7 +2044,15 @@ priv fn verify_bar_color(allowed: Vec<u32>, forbidden: std.Set<u32>, r: f32, g: 
     allowed.contains(rgb) && !forbidden.contains(rgb)
 }
 
-priv fn verify_bar_ink(p: Painter, expected: u32, body: Rect, nub: Rect, full: bool, allowed: Vec<u32>, forbidden: std.Set<u32>, faint: u32, connected: bool) -> bool {
+priv fn verify_bar_battery(height: f32, level: u8) -> (Rect,Rect) {
+    let s = std.num.clamp(height/32.0,0.84,0.96)
+    let left = 1012.0 - pixel_snap(24.5*s,2.0)
+    let tank = rect(left+1.5*s,height*0.5-4.0*s,19.0*s*level.to_f32()/100.0,8.0*s)
+    let nub = rect(1012.0-1.5*s,height*0.5-2.0*s,1.5*s,4.0*s)
+    (rect_pixels(tank,2.0),rect_pixels(nub,2.0))
+}
+
+priv fn verify_bar_ink(p: Painter, expected: u32, body: Rect, nub: Rect, allowed: Vec<u32>, forbidden: std.Set<u32>, faint: u32, connected: bool) -> bool {
     if !p.gradient_quads.is_empty() || p.rounded_quads.is_empty()
         || p.opaque_verts.is_empty() || p.glyph_quads.is_empty() { return false }
     let unlit = 0u64
@@ -2052,16 +2060,21 @@ priv fn verify_bar_ink(p: Painter, expected: u32, body: Rect, nub: Rect, full: b
     let nubs = 0u64
     for q in p.rounded_quads {
         let qrgb = if q.fa > 0.0 { verify_rgb(q.fr / q.fa, q.fg / q.fa, q.fb / q.fa) } else { 0u32 }
-        if q.fa > 0.0 && !allowed.contains(qrgb) {
-            if expected == 0 || q.fa != 1.0 || verify_rgb(q.fr,q.fg,q.fb) != expected || q.ba != 0.0 { return false }
-            let qr = rect(q.x,q.y,q.w,q.h)
-            if qr == body { fills += 1 }
-            else if full && qr == nub { nubs += 1 }
-            else { return false }
-            continue
+        let qr = rect(q.x,q.y,q.w,q.h)
+        if qr == nub {
+            if expected == 0xffcc00 {
+                if qrgb != expected || q.fa != 0.95 { return false }
+            } else if q.fa != 0.42 || !allowed.contains(qrgb) { return false }
+            nubs += 1
+        } else if qr == body && expected != 0 {
+            if qrgb != expected || q.fa != 1.0 || q.ba != 0.0 { return false }
+            fills += 1
+        } else {
+            if !verify_bar_color(allowed, forbidden, q.fr, q.fg, q.fb, q.fa) { return false }
+            if expected == 0xffcc00 && q.ba == 0.95 {
+                if verify_rgb(q.br/q.ba,q.bg/q.ba,q.bb/q.ba) != expected || q.x+q.w > nub.x { return false }
+            } else if !verify_bar_color(allowed, forbidden, q.br, q.bg, q.bb, q.ba) { return false }
         }
-        if !verify_bar_color(allowed, forbidden, q.fr, q.fg, q.fb, q.fa)
-            || !verify_bar_color(allowed, forbidden, q.br, q.bg, q.bb, q.ba) { return false }
         if q.fa == 1.0 && verify_rgb(q.fr, q.fg, q.fb) == faint { unlit += 1 }
     }
     for v in p.opaque_verts {
@@ -2071,7 +2084,7 @@ priv fn verify_bar_ink(p: Painter, expected: u32, body: Rect, nub: Rect, full: b
         if !verify_bar_color(allowed, forbidden, q.r, q.g, q.b, q.a) { return false }
     }
     if fills != (if expected == 0 { 0u64 } else { 1u64 }) { return false }
-    if nubs != (if expected != 0 && full { 1u64 } else { 0u64 }) { return false }
+    if nubs != 1 { return false }
     if connected { unlit == 0 } else { unlit == 1 }
 }
 
@@ -2113,12 +2126,7 @@ priv fn verify_bar_states(mut p: Painter, mut m: Model) -> bool needs { GlSys } 
         m.hw.plugged = sample.1
         m.hw.status = sample.2.clone()
         m.hw.power_profile = sample.3.clone()
-        let width = ui_battery_width(m.hw,m.battery_percentage)
-        let x = 1024.0-15.0-width
-        let shell = rect(x,10.0,width-3.0,14.0)
-        let body = rect_pixels(if m.battery_percentage { shell } else { rect_inset(shell,1.4) },2.0)
-        let nub = rect_pixels(rect(x+shell.w+1.2,17.0-2.4,1.8,4.8),2.0)
-        let full = sample.0 == 100
+        let (body,nub) = verify_bar_battery(height.to_f32(),sample.0)
         for visible in [true, false] {
             m.osk.visible = visible
             for muted in [true, false] {
@@ -2131,7 +2139,7 @@ priv fn verify_bar_states(mut p: Painter, mut m: Model) -> bool needs { GlSys } 
                     m.hw.bluetooth = state != 2
                     painter_begin(mut p, 1024, height, 2)
                     ui_paint(.Bar, mut p, m, .None, mut hits)
-                    if !verify_bar_ink(p,sample.4,body,nub,full,allowed, forbidden, g.faint(), state == 0) { return false }
+                    if !verify_bar_ink(p,sample.4,body,nub,allowed, forbidden, g.faint(), state == 0) { return false }
                     if state == 0 && visible && muted {
                         for i in 0u64..4u64 {
                             let hit = hits[i]
@@ -2142,10 +2150,10 @@ priv fn verify_bar_states(mut p: Painter, mut m: Model) -> bool needs { GlSys } 
                                 if p.batches[item.rank].kind == .FlatBlend && p.opaque_verts[item.start].a == 0.14
                                     && item.bounds == rect_pixels(hit.bounds,p.scale) { found = true }
                             }
-                            if !found || !verify_bar_ink(p,sample.4,body,nub,full,allowed, forbidden, g.faint(), true) { return false }
+                            if !found || !verify_bar_ink(p,sample.4,body,nub,allowed, forbidden, g.faint(), true) { return false }
                             painter_begin(mut p,1024,height,2)
                             ui_paint(.Bar,mut p,m,.None,mut hits,.Some(hit))
-                            if !verify_bar_ink(p,sample.4,body,nub,full,allowed,forbidden,g.faint(),true) { return false }
+                            if !verify_bar_ink(p,sample.4,body,nub,allowed,forbidden,g.faint(),true) { return false }
                         }
                     }
                 }
@@ -2179,11 +2187,11 @@ priv fn check_bar_monochrome(mut p: Painter) -> bool needs { GlSys } {
 
 priv fn check_bar_layout(mut p: Painter) -> bool needs { GlSys, std.sys.Stdio } {
     let m = verify_busy_model()
-    if surface_kind_size(.Bar, 0) != (0,34) || theme_bar_height(m.theme) != 34 { return false }
+    if surface_kind_size(.Bar, 0) != (0,28) || theme_bar_height(m.theme) != 28 { return false }
     for base in 8..=40 {
         theme_reload_user_shell(mut m.theme, "[font]\nbase-size=$base")
         let height = theme_bar_height(m.theme)
-        if height < 32 || height > 52 || surface_kind_size_for(.Bar, 4, m.theme) != (0,height) { return false }
+        if height < 26 || height > 40 || surface_kind_size_for(.Bar, 4, m.theme) != (0,height) { return false }
         for width in [1024u32, 768u32] {
             for busy in [true, false] {
                 m.awake = busy
@@ -2223,7 +2231,7 @@ priv fn verify_reload_commands(mut s: Shell, mut worker: HwWorker, root: str) ->
     if shell_command(mut s, mut worker, .ReloadAll) != "ok" || !s.hosts.is_empty()
         || !s.wallpapers.is_empty() || s.bottom || s.require_pin || s.model.theme.bar_background_mode != .Glassy
         || !s.pins.is_empty() || !s.model.catalog.apps.is_empty() || s.model.theme.font_spec.family != "Test Mono"
-        || theme_bar_height(s.model.theme) != 45 || s.model.theme.palette.background != 0x2e3440 { return false }
+        || theme_bar_height(s.model.theme) != 37 || s.model.theme.palette.background != 0x2e3440 { return false }
     let warm_gen = text_atlas_gen(s.painter.text)
     shell_reload_fonts(mut s)
     if text_atlas_gen(s.painter.text) != warm_gen { return false }
@@ -2239,7 +2247,7 @@ priv fn verify_reload_commands(mut s: Shell, mut worker: HwWorker, root: str) ->
         || s.hosts[0].renderer.synced_gen != 0 { return false }
     let apply = IpcCommand.ApplyTheme { colors_b64: "Ymc9I2ZmZmZmZg==", shell_b64: "" }
     if shell_command(mut s, mut worker, apply) != "ok" || !s.hosts[1].dirty || s.model.theme.palette.background != 0xffffff
-        || theme_bar_height(s.model.theme) != 45 { return false }
+        || theme_bar_height(s.model.theme) != 37 { return false }
     if shell_command(mut s, mut worker, .ReloadConfig) != "ok" || s.model.theme.bar_background_mode != .Opaque
         || s.model.theme.palette.background != 0xffffff { return false }
     std.sys.write_text("$dir/shell.toml", "[font]\nbase-size=20") ?? return false
@@ -2247,7 +2255,7 @@ priv fn verify_reload_commands(mut s: Shell, mut worker: HwWorker, root: str) ->
     shell_reload(mut s, ReloadMask { user_shell: true })
     let height = theme_bar_height(s.model.theme)
     let (_, _, anchor, zone) = layer_spec(.Bar, s.bottom, height)
-    if height != 52 || zone != 52 || (anchor & WL_ANCHOR_TOP) == 0 || !s.hosts[0].hits.is_empty() { return false }
+    if height != 40 || zone != 40 || (anchor & WL_ANCHOR_TOP) == 0 || !s.hosts[0].hits.is_empty() { return false }
     if shell_command(mut s, mut worker, .ReloadTheme) != "ok" || s.model.theme.palette.background != 0x2e3440 { return false }
     let path = "$root/wallpaper"
     std.sys.write_text(path, "sample") ?? return false
@@ -5439,20 +5447,20 @@ priv fn check_lock_status_ink() -> bool needs { GlSys } {
     m.hw.plugged = true
     painter_begin(mut p,390,844,2)
     lock_status(mut p,m,l,12.0)
-    if !lock_ink_in_bounds(p,c,true) || p.opaque_verts.len()!=plain+6 { return false }
+    if !lock_ink_in_bounds(p,c,true) || p.opaque_verts.len()!=plain+12 { return false }
     m.hw.status = "Charging"
     painter_begin(mut p,390,844,2)
     lock_status(mut p,m,l,12.0)
-    if !lock_ink_in_bounds(p,c,true) || p.opaque_verts.len()!=plain+6 { return false }
+    if !lock_ink_in_bounds(p,c,true) || p.opaque_verts.len()!=plain+12 { return false }
     m.hw.status = "Full"
     painter_begin(mut p,390,844,2)
     lock_status(mut p,m,l,12.0)
-    if !lock_ink_in_bounds(p,c,true) || p.opaque_verts.len()!=plain+6 { return false }
+    if !lock_ink_in_bounds(p,c,true) || p.opaque_verts.len()!=plain+12 { return false }
     m.hw.power_profile = "power-saver"
     m.hw.status = "Charging"
     painter_begin(mut p,390,844,2)
     lock_status(mut p,m,l,12.0)
-    if !lock_ink_in_bounds(p,c,true,true) || p.opaque_verts.len()!=plain+6 { return false }
+    if !lock_ink_in_bounds(p,c,true,true) || p.opaque_verts.len()!=plain+12 { return false }
     m.hw.plugged = false
     painter_begin(mut p,390,844,2)
     lock_status(mut p,m,l,12.0)
@@ -5468,14 +5476,16 @@ priv fn lock_ink_in_bounds(p: Painter, c: u32, charging: bool, power_saver: bool
     let text = bar_gray(c)
     let colored_fill = power_saver || charging
     let fill = if power_saver { 0xffcc00u32 } else if charging { 0x34c759u32 } else { text }
-    let digit = if power_saver { 0u32 } else if charging { 0xffffffu32 } else { contrast_ink(text,0,0xffffff) }
-    if p.glyph_quads.len() != 3 { return false }
+    if p.glyph_quads.len() != 4 { return false }
     for v in p.opaque_verts {
-        let bolt = charging && v.x > 733.0
-        if verify_rgb(v.r,v.g,v.b) != (if bolt { digit } else { c }) || v.y < 0.0 || v.y > 48.0 || v.x < 300.0 { return false }
+        let rgb = verify_rgb(v.r,v.g,v.b)
+        if charging && v.x > 712.0 {
+            if rgb != 0 && rgb != 0xffffff { return false }
+        } else if rgb != c { return false }
+        if v.y < 0.0 || v.y > 48.0 || v.x < 300.0 { return false }
     }
     for q in p.glyph_quads {
-        if verify_rgb(q.r,q.g,q.b) != digit || q.x+q.w > 756.0 || q.y < 0.0 || q.y+q.h > 48.0 { return false }
+        if verify_rgb(q.r,q.g,q.b) != text || q.x+q.w > 702.0 || q.y < 0.0 || q.y+q.h > 48.0 { return false }
     }
     let colored = 0u64
     for r in p.rounded_quads {
@@ -5484,9 +5494,9 @@ priv fn lock_ink_in_bounds(p: Painter, c: u32, charging: bool, power_saver: bool
             if colored_fill && r.x > 684.0 && rgb == fill { colored += 1 }
             else if rgb != c && rgb != text { return false }
         }
-        if r.ba > 0.0 && verify_rgb(r.br/r.ba,r.bg/r.ba,r.bb/r.ba) != (if r.x > 684.0 { text } else { c }) { return false }
+        if r.ba > 0.0 && verify_rgb(r.br/r.ba,r.bg/r.ba,r.bb/r.ba) != (if r.x > 684.0 { if power_saver { fill } else { text } } else { c }) { return false }
     }
-    colored == (if colored_fill { 2u64 } else { 0u64 })
+    colored == (if power_saver { 2u64 } else if charging { 1u64 } else { 0u64 })
 }
 
 priv fn check_bus_live() -> bool needs { std.sys.Fs, DbusSys, OsSys } {
@@ -6443,9 +6453,9 @@ priv fn audit_hands(mut p: Painter, m: Model, kind: SurfaceKind, w: u32, h: u32)
     for hit in hits {
         let r = hit.bounds
         let cap = kind == .Osk && w >= 534
-        let height: f32 = if kind == .Bar { 32.0 } else if cap { 34.0 } else { 44.0 }
+        let height: f32 = if kind == .Bar { p.h } else if cap { 34.0 } else { 44.0 }
         let clipped_edge = kind == .Settings && (r.y + r.h >= p.h - 0.5 || r.y <= 56.5) && r.h >= 12.0
-        if r.w < (if cap { 34.0 } else { 44.0 }) || (!clipped_edge && r.h < height) || r.x < 0.0 || r.y < 0.0 || r.x+r.w > p.w+0.01 || r.y+r.h > p.h+0.01 { return false }
+        if r.w < (if cap || kind == .Bar { 34.0 } else { 44.0 }) || (!clipped_edge && r.h < height) || r.x < 0.0 || r.y < 0.0 || r.x+r.w > p.w+0.01 || r.y+r.h > p.h+0.01 { return false }
         if kind != .Control { continue }
         let top = top_hit(hits,r.x+r.w*0.5,r.y+r.h*0.5) ?? return false
         if top.action != hit.action { return false }
@@ -6765,11 +6775,11 @@ priv fn verify_power_poll(mut s: Shell, mut worker: HwWorker) -> bool needs { st
     s.hosts.push(move verify_headless_host(2,.Bar))
     s.hosts.push(move verify_headless_host(3,.Lock))
     s.model.power_menu = true
-    s.hosts[0].configured = .Some((320,320))
-    if control_pull_span(s) != 308.0 { return false }
+    s.hosts[0].configured = .Some((384,384))
+    if control_pull_span(s) != 340.0 { return false }
     s.model.power_menu = false
-    s.hosts[0].configured = .Some((388,626))
-    if control_pull_span(s) != 440.0 { return false }
+    s.hosts[0].configured = .Some((414,620))
+    if control_pull_span(s) != 434.0 { return false }
     power_poll_tick(mut s,mut worker,100)
     if shell_deadline(s,100,60000) != 1600 || !(worker.jobs.try_recv() is .Ok(.Update { change:.PowerSample,.. })) { return false }
     let state = HwState { hw:hardware_default(),seq:0,inhibitor:.None }
@@ -6943,18 +6953,18 @@ priv fn check_panel_cache() -> bool needs { GlSys } {
         let (w,h,a) = panel_dimensions(.Control,m)
         let l = control_layout(m,w.to_f32(),h.to_f32())
         if tablet {
-            if w != 388 || h != 626 || l.card.x != 22.0 || l.card.w != 356.0 || l.card.h != 398.0
+            if w != 414 || h != 620 || l.card.x != 48.0 || l.card.w != 356.0 || l.card.h != 398.0
                 || a != (WL_ANCHOR_TOP | WL_ANCHOR_RIGHT) { return false }
             m.power_menu = true
-            if panel_dimensions(.Control,m) != (320,320,0) { return false }
+            if panel_dimensions(.Control,m) != (384,384,0) { return false }
             m.power_menu = false
             m.clock_panel = true
-            if panel_dimensions(.Control,m) != (540,468,0) { return false }
+            if panel_dimensions(.Control,m) != (588,518,0) { return false }
             m.clock_panel = false
         } else if (w,h) != size || l.card.w != m.home.w { return false }
         let (nw,nh,na) = panel_dimensions(.Notif,m)
         if nh != size.1 || na != (WL_ANCHOR_TOP | WL_ANCHOR_BOTTOM)
-            || nw != (if !tablet { size.0 } else if size.0 > size.1 { 900 } else { 580 }) { return false }
+            || nw != (if !tablet { size.0 } else if size.0 > size.1 { 940 } else { 620 }) { return false }
     }
     m.home.w = 1024.0
     m.home.h = 768.0
@@ -6976,8 +6986,8 @@ priv fn check_panel_cache() -> bool needs { GlSys } {
             let pose = panel_pose(kind,m,w.to_f32(),h.to_f32())
             if kind == .Control {
                 let live = control_layout(m,w.to_f32(),h.to_f32())
-                if std.f32.abs(22.0*pose.scale+pose.dx-live.card.x) > 0.001
-                    || std.f32.abs(42.0*pose.scale+pose.dy-live.card.y) > 0.001 { return false }
+                if std.f32.abs(48.0*pose.scale+pose.dx-live.card.x) > 0.001
+                    || std.f32.abs(36.0*pose.scale+pose.dy-live.card.y) > 0.001 { return false }
             } else if pose.dy != (pos-1.0)*768.0 { return false }
         }
         let feedback = Feedback {}
@@ -7197,6 +7207,7 @@ priv fn verify_charge_events(mut s: Shell, mut worker: HwWorker, devices: Device
     OsSys.chime_reset_test_count()
     OsSys.mute_switch_set_override(0)
     s.model.notes = NotifStore {}
+    s.model.hw.battery = .Some(72)
     s.model.hw.volume = 75
     s.model.hw.status = "Discharging"
     s.hosts.push(move verify_headless_host(1,.Bar))
@@ -7207,7 +7218,7 @@ priv fn verify_charge_events(mut s: Shell, mut worker: HwWorker, devices: Device
     s.power_poll_at = 30000
     let stale_seq = worker.sequence
     if !verify_charge_edge(mut s,mut worker,true,1000) || OsSys.chime_test_count() != 1
-        || !battery_charging(s.model.hw) || ui_battery_width(s.model.hw,true) != 38.0
+        || !battery_charging(s.model.hw) || ui_battery_width(s.model.hw,true) != 52.0
         || shell_deadline(s,1000,60000) != 3000 { return false }
     // An older in-flight HwSample must never clobber the freshly-set plugged edge.
     let stale_unplugged = s.model.hw.clone()
@@ -7218,7 +7229,7 @@ priv fn verify_charge_events(mut s: Shell, mut worker: HwWorker, devices: Device
     s.model.hw.status = "Charging"
     let stale_plugged_seq = worker.sequence
     if !verify_charge_edge(mut s,mut worker,false,1100) || OsSys.chime_test_count() != 1
-        || battery_charging(s.model.hw) || ui_battery_width(s.model.hw,true) != 32.0 { return false }
+        || battery_charging(s.model.hw) || ui_battery_width(s.model.hw,true) != 52.0 { return false }
     let stale_plugged = s.model.hw.clone()
     stale_plugged.plugged = true
     if worker.samples.try_send(move HwSample { seq:stale_plugged_seq,hw:stale_plugged }).is_err() { return false }
@@ -7993,53 +8004,36 @@ priv fn check_capsule() -> bool needs { GlSys } {
             hw.plugged = state == 1 || state == 3
             hw.status = if hw.plugged { "Charging" } else { "Discharging" }
             hw.power_profile = if state == 2 || state == 3 { "power-saver" } else { "balanced" }
-            let width = if !show { 28.0f32 } else if hw.plugged { 38.0f32 } else { 32.0f32 }
-            if ui_battery_width(hw,show) != width { return false }
             for pct in 0u32..=100u32 {
                 let level = pct.to_u8()
                 hw.battery = .Some(level)
-                painter_begin(mut p,64,34,2)
+                let width = if !show { 24.5f32 } else if pct == 100 { 59.5f32 } else if pct < 10 { 44.5f32 } else { 52.0f32 }
+                if ui_battery_width(hw,show) != width { return false }
+                painter_begin(mut p,80,34,2)
                 ui_battery(mut p,g,hw,10.0,17.0,1.0,show)
-                let body = rect(10.0,10.0,width-3.0,14.0)
-                let tank = if show { body } else { rect_inset(body,1.4) }
-                let split = tank.x+tank.w*pct.to_f32()/100.0
+                let body = rect(10.0+width-24.5,11.5,22.0,11.0)
+                let tank = rect(body.x+1.5,13.0,std.f32.max(0.5,19.0*pct.to_f32()/100.0),8.0)
                 let saver = state == 2 || state == 3
                 let fill = if saver { 0xffcc00u32 } else if hw.plugged { 0x34c759u32 }
                     else if pct <= 20 { 0xff3b30u32 } else { g.text }
-                let ink_color = if saver { 0u32 } else { 0xffffffu32 }
+                let edge_a = if saver { 0.95f32 } else { 0.42f32 }
                 if p.rounded_quads.len() != (if pct == 0 { 2u64 } else { 3u64 }) || !p.clips.is_empty() { return false }
                 let shell = p.rounded_quads[0]
                 let nub = p.rounded_quads[1]
-                if rect(shell.x,shell.y,shell.w,shell.h) != rect_pixels(body,2.0) || shell.fa != 0.22 || shell.ba != 0.55
-                    || shell.radius != 7.6 || shell.border_w != 2.0 || nub.x+nub.w != (10.0+width)*2.0 { return false }
+                if rect(shell.x,shell.y,shell.w,shell.h) != rect_pixels(body,2.0) || shell.fa != 0.12 || shell.ba != edge_a || nub.fa != edge_a
+                    || shell.radius != 6.0 || shell.border_w != 2.0 || nub.x+nub.w != (10.0+width)*2.0 { return false }
                 if pct > 0 {
                     let q = p.rounded_quads[2]
                     if verify_rgb(q.fr,q.fg,q.fb) != fill || rect(q.x,q.y,q.w,q.h) != rect_pixels(tank,2.0) { return false }
                 }
-                let passes = if pct == 0 || pct == 100 { 1u64 } else { 2u64 }
-                let digits = "$pct"
-                if p.glyph_quads.len() != (if show { passes*digits.len() } else { 0u64 })
-                    || p.opaque_verts.len() != (if hw.plugged { passes*6 } else { 0u64 }) { return false }
-                for item in p.items {
-                    let b = p.batches[item.rank]
-                    if !(b.kind is .Glyph | .Opaque) { continue }
-                    let filled = pct == 100
-                    if passes == 2 {
-                        let clip = b.clip ?? return false
-                        filled = clip.x == tank.x
-                        if filled && std.f32.abs(clip.x+clip.w-split) > 0.001 || !filled && clip.x != split { return false }
-                    }
-                    let expected = if filled { ink_color } else { g.text }
-                    if b.kind == .Glyph {
-                        let q = p.glyph_quads[item.start]
-                        if verify_rgb(q.r,q.g,q.b) != expected || q.x < body.x*2.0 || q.x+q.w > (body.x+body.w)*2.0 { return false }
-                    } else {
-                        for i in item.start..item.start+item.count {
-                            let v = p.opaque_verts[i]
-                            if verify_rgb(v.r,v.g,v.b) != expected || v.x < body.x*2.0 || v.x > (body.x+body.w)*2.0
-                                || v.y < 20.0 || v.y > 48.0 || (show && v.x < (body.x+body.w-9.5)*2.0) { return false }
-                        }
-                    }
+                let digits = "${pct}%"
+                if p.glyph_quads.len() != (if show { digits.len() } else { 0u64 })
+                    || p.opaque_verts.len() != (if hw.plugged { 12u64 } else { 0u64 }) { return false }
+                for q in p.glyph_quads {
+                    if verify_rgb(q.r,q.g,q.b) != g.text || q.x < 20.0 || q.x+q.w > shell.x-10.0 { return false }
+                }
+                for v in p.opaque_verts {
+                    if std.f32.abs(v.x-shell.x-22.0) > 6.0 || std.f32.abs(v.y-34.0) > 11.0 { return false }
                 }
             }
         }
@@ -8083,19 +8077,18 @@ priv fn check_battery_instant_charge() -> bool needs { GlSys } {
             hw.status = c.2.clone()
             hw.power_profile = c.3.clone()
             if battery_charging(hw) != c.6 { return false }
-            let width = if !show { 28.0f32 } else if c.6 { 38.0f32 } else { 32.0f32 }
+            let width = if !show { 24.5f32 } else if c.0 == 100 { 59.5f32 } else { 52.0f32 }
             if ui_battery_width(hw,show) != width { return false }
             let (fill,ink_color) = battery_colors(hw,c.0,g.text)
             if fill != c.4 || ink_color != c.5 { return false }
-            painter_begin(mut p,64,34,2)
+            painter_begin(mut p,80,34,2)
             ui_battery(mut p,g,hw,10.0,17.0,1.0,show)
             if p.rounded_quads.len() != 3 || !p.clips.is_empty() { return false }
             let nub = p.rounded_quads[1]
             let tank = p.rounded_quads[2]
             if verify_rgb(tank.fr,tank.fg,tank.fb) != c.4 { return false }
-            if c.0 == 100 && (nub.fa != 1.0 || verify_rgb(nub.fr,nub.fg,nub.fb) != c.4) { return false }
-            let passes = if c.0 == 100 { 1u64 } else { 2u64 }
-            if p.opaque_verts.len() != (if c.6 { passes*6 } else { 0u64 }) { return false }
+            if nub.fa != (if c.4 == 0xffcc00 { 0.95f32 } else { 0.42f32 }) { return false }
+            if p.opaque_verts.len() != (if c.6 { 12u64 } else { 0u64 }) { return false }
         }
     }
     true
@@ -8134,7 +8127,7 @@ priv fn check_battery_power_saver_charging() -> bool needs { GlSys } {
         }
     }
     // Verify full menubar draw: Power Saver + charging paints ONLY the battery capsule
-    // yellow (and nub at 100%), keeps the charging bolt visible, and keeps all other
+    // yellow (including the nub), keeps the charging bolt visible, and keeps all other
     // menubar widgets strictly monochrome across dark and light themes.
     for colors in [VERIFY_COLORS, VERIFY_LATTE] {
         let m = verify_busy_model()
@@ -8176,16 +8169,11 @@ priv fn check_battery_power_saver_charging() -> bool needs { GlSys } {
                 // Plugged in + Charging + Power Saver: yellow fill, bolt present, zero color elsewhere.
                 m.hw.plugged = true
                 m.hw.status = "Charging"
-                let width = ui_battery_width(m.hw,show)
-                let x = 1024.0-15.0-width
-                let shell = rect(x,10.0,width-3.0,14.0)
-                let body = rect_pixels(if show { shell } else { rect_inset(shell,1.4) },2.0)
-                let nub = rect_pixels(rect(x+shell.w+1.2,17.0-2.4,1.8,4.8),2.0)
+                let (body,nub) = verify_bar_battery(34.0,level)
                 painter_begin(mut p,1024,34,2)
                 ui_bar_draw(mut p,m,.None,mut hits)
-                let passes = if level == 100 { 1u64 } else { 2u64 }
-                if p.opaque_verts.len() != unplugged_verts + passes*6 { return false }
-                if !verify_bar_ink(p,0xffcc00,body,nub,level == 100,allowed,forbidden,g.faint(),true) { return false }
+                if p.opaque_verts.len() != unplugged_verts + 12 { return false }
+                if !verify_bar_ink(p,0xffcc00,body,nub,allowed,forbidden,g.faint(),true) { return false }
             }
         }
     }
@@ -8213,17 +8201,22 @@ priv fn check_bar_metrics() -> bool needs { GlSys,std.sys.Stdio } {
     }
     m.theme.bar_background_mode = .Opaque
     let g = bar_ground(m.theme)
-    // Fully populated 1024 pt bar: keyboard, rightmost indicator, Wi-Fi dot,
-    // capsule and nub. These anchors pin both 13 pt gaps and the outer margin.
+    painter_begin(mut p,64,34,2)
+    painter_line(mut p,15.25,10.2,5.2,10.2,1.5,g.text)
+    painter_line(mut p,18.3,2.4,18.3,12.1,1.0,g.text)
+    if p.opaque_verts.len() != 8 || p.opaque_verts[2].y-p.opaque_verts[0].y != 3.0
+        || p.opaque_verts[6].x-p.opaque_verts[4].x != 2.0 { return false }
+    for v in p.opaque_verts {
+        if std.f32.round(v.x) != v.x || std.f32.round(v.y) != v.y { return false }
+    }
+    // Pin the 12 pt margins and 28 pt Retina status bar.
     let hits: Vec<Hit> = []
-    painter_begin(mut p,1024,34,2)
+    painter_begin(mut p,1024,28,2)
     ui_paint(.Bar,mut p,m,.None,mut hits)
-    if hits[0].bounds != rect(0.0,0.0,44.0,34.0) || hits[1].bounds != rect(44.0,0.0,44.0,34.0)
-        || hits[hits.len() - 1].bounds.x != 735.0 || !(p.opaque_verts.any { v => v.x == 30.0 && v.y == 19.0 })
-        || !(p.rounded_quads.any { q => q.x == 90.0 && q.y == 20.0 && q.w == 42.0 && q.h == 28.0 })
-        || !(p.rounded_quads.any { q => q.x == 1894.0 && q.w == 6.0 && q.y == 42.0 })
-        || !(p.rounded_quads.any { q => q.x == 1942.0 && q.w == 70.0 && q.h == 28.0 })
-        || !(p.rounded_quads.any { q => q.x+q.w == 2018.0 && q.h == 10.0 }) { return false }
+    if hits[0].bounds != rect(0.0,0.0,36.0,28.0) || hits[1].bounds != rect(36.0,0.0,36.0,28.0)
+        || !(p.opaque_verts.any { v => v.x == 24.0 && v.y == 15.0 })
+        || !(p.rounded_quads.any { q => q.x == 1981.0 && q.w == 39.0 && q.h == 20.0 })
+        || !(p.rounded_quads.any { q => q.x+q.w == 2024.0 && q.h == 7.0 }) { return false }
     for i in 0..7 {
         painter_begin(mut p,64,34,2)
         bar_indicator(mut p,i,24.0,17.0,1.0,g)
@@ -8323,7 +8316,7 @@ priv fn check_settings_layout() -> bool needs { GlSys,std.sys.Fs } {
     m.hw.audio_sinks = [("0","Headphones",true)]
     m.hw.audio_sources = [("1","USB microphone",true)]
     for i in 0..18 { m.settings.themes.push(settings_preview("theme-$i",m.theme)) }
-    let sizes: Vec<(u32,u32,u32,u32)> = [(1024,768,1024,734),(768,1024,768,990),(390,844,390,810)]
+    let sizes: Vec<(u32,u32,u32,u32)> = [(1024,768,1024,740),(768,1024,768,996),(390,844,390,816)]
     for size in sizes {
         m.home.w = size.0.to_f32()
         m.home.h = size.1.to_f32()
@@ -8331,7 +8324,11 @@ priv fn check_settings_layout() -> bool needs { GlSys,std.sys.Fs } {
         let anchor = WL_ANCHOR_BOTTOM | WL_ANCHOR_LEFT | WL_ANCHOR_RIGHT
         if panel_dimensions(.Settings,m) != (size.2,size.3,anchor) { return false }
         let hits: Vec<Hit> = []
-        for page in settings_pages() {
+        m.settings.fonts = ["Adwaita Mono","JetBrainsMono Nerd Font"]
+        m.settings.current_font = "JetBrainsMono Nerd Font"
+        let pages = settings_pages()
+        pages.push(.Font)
+        for page in pages {
             m.settings.page = page
             m.settings.narrow_list = false
             settings_bounds(mut m)
@@ -8341,11 +8338,11 @@ priv fn check_settings_layout() -> bool needs { GlSys,std.sys.Fs } {
             p.separate_scrim = true
             ui_paint(.Settings,mut p,m,.None,mut hits)
             if p.glyph_quads.is_empty() || p.batches.is_empty() || !(hits.any { h => h.action == .Close })
-                || (hits.any { h => h.action == .SettingsBack }) != phone { return false }
+                || (hits.any { h => h.action == .SettingsBack }) != (phone || page == .Font) { return false }
             let nav = 0u64
             for i in 0..hits.len() {
                 let b = hits[i].bounds
-                if hits[i].action is .SettingsSection(_) {
+                if hits[i].action is .SettingsSection(_) && b.x < 216.0 && !phone {
                     nav += 1
                     if b.x+b.w > 216.0 || b.h != 46.0 { return false }
                 }
@@ -8353,7 +8350,8 @@ priv fn check_settings_layout() -> bool needs { GlSys,std.sys.Fs } {
             }
             if nav != (if phone { 0u64 } else { 12u64 }) { return false }
             let expected: Vec<UiAction> = match page {
-                .Appearance => [.WorkspaceSetMode(.Tiling),.WorkspaceSetMode(.Scrolling),.WorkspaceSetMode(.Windowed),.ToggleWindowGaps,.ToggleWindowTitlebars],
+                .Font => [.SettingsFont(0),.SettingsFont(1)],
+                .Appearance => [.SettingsSection(.Font),.SettingsShowIcons,.WorkspaceSetMode(.Tiling),.WorkspaceSetMode(.Scrolling),.WorkspaceSetMode(.Windowed),.ToggleWindowGaps,.ToggleWindowTitlebars],
                 .Theme => [.SettingsTheme(0)], .Background => [.SettingsNextBg],
                 .Lock => [.SettingsToggleRequirePin,.SettingsCycleLock,.Lock],
                 .DateTime => [.SettingsToggle24Hour,.SettingsToggleNtp,.SettingsZone(0)],
@@ -8434,7 +8432,10 @@ priv fn verify_settings_flow(mut s: Shell, mut worker: HwWorker, root: str) -> b
         || !overlay_frame(mut s.model,.Settings,now+145) || overlay_frame(mut s.model,.Settings,now+161)
         || panel_pose(.Settings,s.model,760.0,580.0).dy != 0.0 { return false }
     if !settings_test_tap(mut s,mut worker,.SettingsSection(.Appearance)) { return false }
-    s.model.settings.scroll_y = 320.0
+    if !settings_test_tap(mut s,mut worker,.SettingsSection(.Font)) || s.model.settings.page != .Font
+        || !settings_test_tap(mut s,mut worker,.SettingsBack) || s.model.settings.page != .Appearance
+        || s.model.settings.narrow_list { return false }
+    s.model.settings.scroll_y = 520.0
     if !settings_test_tap(mut s,mut worker,.SetBarBackground(.Transparent))
         || s.model.theme.bar_background_mode != .Transparent || load_shell_config().bar_background != .Transparent
         || !settings_test_tap(mut s,mut worker,.SettingsSection(.Background))
@@ -8515,7 +8516,7 @@ priv fn check_theme_layers() -> bool {
     let t = theme_default()
     let generated = verify_theme(VERIFY_COLORS,VERIFY_SHELL)
     if t.spacing.corner_radius != 0.0 || generated.spacing.corner_radius != 0.0
-        || t.spacing.gaps_out != 5.0 || theme_bar_height(t) != 34 || theme_bar_height(generated) != 34 { return false }
+        || t.spacing.gaps_out != 5.0 || theme_bar_height(t) != 28 || theme_bar_height(generated) != 28 { return false }
     let raw = """
     # decoration:rounding=90
     general {
@@ -8596,7 +8597,7 @@ priv fn verify_theme_files(root: str) -> bool needs { std.sys.Env, std.sys.Fs, O
     let mask = watcher_drain(mut w)
     if !mask.theme || !mask.user_shell { return false }
     theme_reload_disk(mut t)
-    if t.spacing.corner_radius != 0.0 || t.font.body != 15.0 || theme_bar_height(t) != 50 { return false }
+    if t.spacing.corner_radius != 0.0 || t.font.body != 15.0 || theme_bar_height(t) != 40 { return false }
     theme_reload_user_shell(mut t,"")
     if t.spacing.corner_radius != 7.0 { return false }
     std.sys.write_text("$dir/hyprland.conf","decoration { rounding=10 }\ngeneral { border_size=1 }") ?? return false
@@ -8615,7 +8616,7 @@ priv fn verify_theme_files(root: str) -> bool needs { std.sys.Env, std.sys.Fs, O
     theme_reload_disk(mut t)
     let status = theme_status_json(t)
     t.spacing.corner_radius == 4.0 && t.font.body == 16.0 && t.palette.background == 0xeff1f5
-        && (try std.json.Value.parse(status)).is_ok() && status.contains("\"bar_height\":45")
+        && (try std.json.Value.parse(status)).is_ok() && status.contains("\"bar_height\":37")
 }
 
 // Mirror the highp fragment body in corner-local coordinates, including the
@@ -8942,9 +8943,9 @@ priv fn verify_chrome_refresh(root: str) -> bool needs { std.sys.Env, std.sys.Fs
             if OsSys.unlink(std.bytes.of_str(user)) != 0 || !watcher_drain(mut w).user_shell { return false }
             if !theme_apply_payload(mut m.theme,"Ymc9IzAwMDAwMA==","") || m.theme.palette.background != 0 { return false }
         }
-        if !panel_capture(mut host,mut p,m,388,626,2,Feedback {}) || panel_capture(mut host,mut p,m,388,626,2,Feedback {}) { return false }
+        if !panel_capture(mut host,mut p,m,414,620,2,Feedback {}) || panel_capture(mut host,mut p,m,414,620,2,Feedback {}) { return false }
         let r = control_layout(m,p.w,p.h).card
-        if i > 0 && (r.x != 26.0 || r.y != 40.0) { return false }
+        if i > 0 && (r.x != 52.0 || r.y != 34.0) { return false }
         let look = m.theme.popups
         let radius: f32 = if i == 0 { 0.0 } else if i == 2 { 16.0 } else { 10.0 }
         let width: f32 = if i == 2 { 0.0 } else { 2.0 }
@@ -9045,7 +9046,7 @@ priv fn check_settings_theme_previews() -> bool needs { std.sys.Fs,OsSys,GlSys }
     let p = verify_painter()
     defer painter_destroy(mut p)
     let hits: Vec<Hit> = []
-    painter_begin(mut p,1024,734,2)
+    painter_begin(mut p,1024,740,2)
     let pane = settings_pane(rect(0.0,0.0,p.w,p.h))
     settings_gallery(mut p,m,mut hits,pane)
     if hits.len() != 2 || p.glyph_quads.is_empty() { return false }
@@ -9208,12 +9209,13 @@ priv fn verify_settings_actions(mut s: Shell,mut worker: HwWorker,root: str) -> 
     shell_settings(mut s,.Open,"bar")
     let settled = s.model.settings.reveal.start_ms+s.model.settings.reveal.duration_ms
     if !overlay_frame(mut s.model,.Settings,settled) || s.model.settings.reveal.active { return false }
-    s.model.settings.scroll_y = 350.0
+    s.model.settings.scroll_y = 528.0
     shell_action(mut s,mut worker,.SetBarPosition(true))
     if s.bottom || s.model.bar_bottom
         || !settings_test_tap(mut s,mut worker,.SetBarBackground(.Glassy)) { return false }
-    s.model.settings.scroll_y = 750.0
-    if !settings_test_tap(mut s,mut worker,.SettingsIcons(1)) || s.model.settings.current_icons != "original"
+    s.model.settings.scroll_y = 0.0
+    if !settings_test_tap(mut s,mut worker,.SettingsShowIcons)
+        || !settings_test_tap(mut s,mut worker,.SettingsIcons(1)) || s.model.settings.current_icons != "original"
         || !settings_test_tap(mut s,mut worker,.SettingsWidget(0)) || !s.model.today.ids.contains("omarchy.agents") { return false }
     settings_select(mut s,.Lock,false)
     if !settings_test_tap(mut s,mut worker,.SettingsToggleRequirePin) || s.require_pin || s.model.require_pin ||
@@ -10518,7 +10520,7 @@ priv fn check_wave12_battery_plugged_draining() -> bool needs { std.sys.Fs, OsSy
         if battery_colors(hw, 62, g.text) != (BATTERY_DRAINING_RGB, 0) { return false }
         painter_begin(mut p, 64, 34, 2)
         ui_battery(mut p, g, hw, 10.0, 17.0, 1.0, true)
-        // Zero lightning-bolt triangles (opaque_verts == 0); amber outline + amber fill + minus mark!
+        // Zero lightning-bolt triangles (opaque_verts == 0); amber outline + amber fill + exclamation mark!
         if p.opaque_verts.len() != 0 { return false }
         let outline = p.rounded_quads[0]
         let tank = p.rounded_quads[2]
@@ -11744,8 +11746,8 @@ priv fn verify_wave13_12_workspace_modes(root: str) -> bool
     let hits_scroll: Vec<Hit> = []
     painter_begin(mut p, 1024, 34, 2)
     ui_bar_draw(mut p, m, .None, mut hits_scroll)
-    if !(hits_scroll.any { h => h.action == .WorkspaceSwitch(1) && h.bounds.x >= 92.0 }) { return false }
-    if !(hits_scroll.any { h => h.action == .WorkspaceCycle && h.bounds.x >= 92.0 }) { return false }
+    if !(hits_scroll.any { h => h.action == .WorkspaceSwitch(1) && h.bounds.x >= 72.0 && h.bounds.w == 34.0 }) { return false }
+    if !(hits_scroll.any { h => h.action == .WorkspaceCycle && h.bounds.x >= 72.0 && h.bounds.w == 34.0 }) { return false }
     if !(hits_scroll.any { h => h.action == .WorkspaceSwitch(5) && h.bounds.x + h.bounds.w <= 380.0 }) { return false }
 
     // Triangle ▲ on Windowed emits triangle vertices; Square ■ on Tiling emits rounded rect; Circle ● on Scrolling emits circle rect
@@ -12289,7 +12291,7 @@ pub fn check_wave14_1_fixes() -> bool
         for h in mut s.hosts {
             if h.kind == .Settings {
                 settings_id = h.id
-                h.configured = .Some((1024, 734))
+                h.configured = .Some((1024, 740))
                 ui_hit(mut h.hits, rect(970.0, 6.0, 44.0, 44.0), .Close)
             }
         }
@@ -12333,7 +12335,7 @@ pub fn check_wave14_1_fixes() -> bool
         shell_settings(mut s, .Open, "theme")
         settings_id = 0
         for h in mut s.hosts {
-            if h.kind == .Settings { settings_id = h.id; h.configured = .Some((1024, 734)) }
+            if h.kind == .Settings { settings_id = h.id; h.configured = .Some((1024, 740)) }
         }
         if !shell_has(s, .Settings) || (std.sys.Fs.read_text(settings_note) ?? "") != "1" { return false }
         shell_press(mut s, mut worker, settings_id, .Some(4), 512.0, 724.0, 4000)
@@ -12342,7 +12344,7 @@ pub fn check_wave14_1_fixes() -> bool
 
         // 3c. Compositor touch-cancel on bottom-32px Settings contact (labwc claiming bottom-edge swipe) closes Settings!
         s.hosts.push(verify_headless_host(17, .Settings))
-        s.hosts[s.hosts.len() - 1].configured = .Some((1024, 734))
+        s.hosts[s.hosts.len() - 1].configured = .Some((1024, 740))
         write_center_notes(s.opts, false, false, true)
         shell_press(mut s, mut worker, 17, .Some(5), 512.0, 725.0, 5000)
         let ev_cancel = wl_event_zero()
@@ -12362,14 +12364,14 @@ pub fn check_wave14_1_fixes() -> bool
         let h_gl = verify_headless_host(20, .Settings)
         h_gl.scrim.handle = 1
         h_gl.scrim.width = 1024
-        h_gl.scrim.height = 734
+        h_gl.scrim.height = 740
         h_gl.scrim.mapped = true
         h_gl.scrim.last_width = 1024
-        h_gl.scrim.last_height = 734
-        h_gl.configured = .Some((1024, 734))
+        h_gl.scrim.last_height = 740
+        h_gl.configured = .Some((1024, 740))
         h_gl.renderer.gl_win = win
         h_gl.renderer.phys_w = 2048
-        h_gl.renderer.phys_h = 1468
+        h_gl.renderer.phys_h = 1480
         s.model.theme = verify_theme(VERIFY_COLORS, "")
         h_gl.scrim.last_rgb = s.model.theme.menu.scrim.rgb
         h_gl.scrim.last_alpha_byte = (std.num.clamp(s.model.theme.menu.scrim.alpha, 0.0, 1.0) * 255.0 + 0.5).to_u32()

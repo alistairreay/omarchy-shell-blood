@@ -253,6 +253,7 @@ priv fn today_draw(mut p: Painter, m: Model, mut hits: Vec<Hit>, l: HomeLayout) 
             r.y -= m.home.scroll_y
             if !intersects(viewport,r) || r.x+r.w <= 0.0 || r.x >= l.w { continue }
             if backgrounds {
+                ui_elevation_shadow(mut p,t,r,ui_rounded(t,r),.Card,bg.alpha)
                 painter_border_rgba(mut p,r,ui_rounded(t,r),bg.rgb,bg.alpha,edge.rgb,edge.alpha,bw)
                 continue
             }

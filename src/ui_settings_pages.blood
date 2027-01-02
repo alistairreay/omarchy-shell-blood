@@ -115,10 +115,39 @@ priv fn settings_about(mut p: Painter,m: Model,body: Rect) needs { GlSys } {
     settings_gauge(mut p,t,b,"NAND Storage (/)","${gib_label(a.total-a.avail)} / ${gib_label(a.total)} GiB · ${gib_label(a.avail)} free",a.total-a.avail,a.total,false)
 }
 
+priv fn settings_fonts(mut p: Painter,m: Model,mut hits: Vec<Hit>,pane: Rect) needs { GlSys } {
+    let t: view Theme = m.theme
+    let a: view SettingsState = m.settings
+    let b = settings_body(m,pane)
+    if a.fonts.is_empty() {
+        let g = settings_group_bg(mut p,t,b)
+        let label = if a.font_busy { "Loading fonts…" } else { "No monospace fonts found" }
+        ui_type(mut p,t,rect_inset(b,8.0),label,.Body,g.subtext(t),true)
+        return
+    }
+    if a.font_error {
+        let g = ground_panel(.Settings,t)
+        ui_type(mut p,t,b,"Couldn’t apply font. Try again.",.Body,g.hue(t,t.palette.red))
+        b.y += 46.0
+    }
+    let g = settings_group_bg(mut p,t,rect(b.x,b.y,b.w,46.0*a.fonts.len().to_f32()))
+    for i in 0..a.fonts.len() {
+        let row = rect(b.x,b.y+i.to_f32()*46.0,b.w,46.0)
+        if row.y >= pane.y+pane.h { break }
+        if !intersects(row,pane) { continue }
+        if i > 0 { settings_group_divider(mut p,g,row.x,row.y,row.w) }
+        let active = a.fonts[i] == a.current_font
+        ui_type(mut p,t,rect(row.x+16.0,row.y,row.w-56.0,row.h),a.fonts[i],.Body,if active { g.subtext(t) } else { g.text })
+        if active { icon_check(mut p,row.x+row.w-20.0,row.y+23.0,g.hue(t,t.palette.accent)) }
+        if !a.font_busy { ui_hit(mut hits,row,.SettingsFont(i)) }
+    }
+}
+
 priv fn settings_content(mut p: Painter,m: Model,mut hits: Vec<Hit>,pane: Rect) needs { GlSys } {
     let b = settings_body(m,pane)
     match m.settings.page {
         .Theme | .Background => settings_gallery(mut p,m,mut hits,pane),
+        .Font => settings_fonts(mut p,m,mut hits,pane),
         .Appearance => settings_appearance(mut p,m,mut hits,pane),
         .Display => settings_display(mut p,m,mut hits,b),
         .Power => settings_power(mut p,m,mut hits,pane),

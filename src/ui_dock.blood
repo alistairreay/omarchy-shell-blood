@@ -4,7 +4,7 @@ pub fn ui_dock_draw(mut p: Painter, m: Model, pressed: Option<UiAction>, mut hit
     let t: view Theme = m.theme
     let g = ground_panel(.Dock, t)
     let bounds = rect(2.0, 1.0, p.w - 4.0, p.h - 3.0)
-    ui_sheet(mut p, t, bounds, 1.5, t.popups.background, t.popups.border, t.popup_control_width)
+    ui_sheet(mut p, t, bounds, .Card, t.popups.background, t.popups.border, t.popup_control_width)
     let count = m.catalog.dock.len()
     let step = (p.w - 30.0) / (count + 1).to_f32()
     // The last slot opens the launcher, with ten extra pixels for the divider.

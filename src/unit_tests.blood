@@ -210,9 +210,9 @@ test "Keyboard snapshots, Caps, Shift, Ctrl and Alt" {
 }
 
 test "Bar minimum, default and maximum height and pull regions" {
-    assert theme_bar_height(theme_default()) == 34
-    assert theme_bar_height(verify_theme("", "[font]\nbase-size=8")) == 32
-    assert theme_bar_height(verify_theme("", "[font]\nbase-size=40")) == 52
+    assert theme_bar_height(theme_default()) == 28
+    assert theme_bar_height(verify_theme("", "[font]\nbase-size=8")) == 26
+    assert theme_bar_height(verify_theme("", "[font]\nbase-size=40")) == 40
     assert check_bar_zones()
 }
 
@@ -798,7 +798,7 @@ test "Today nested scissors, Agents scroll routing and spring rest" {
     assert ok
 }
 
-test "Battery ink, bolt and split geometry through 0–100" {
+test "Battery ink, bolt and external percentage geometry through 0–100" {
     let ok = provide { GlSys } { check_capsule() }
     assert ok
 }
@@ -1094,4 +1094,70 @@ test "Wave 14.2: decoupled OSK themes, Super key, 5-row Terminal, CapsLock isola
 test "Stay Awake idle-only inhibitor and 30s respawn backoff" {
     let ok = provide { OsSys } { check_inhibit_idle_and_backoff() }
     assert ok
+}
+
+test "Panel and modal elevation separate contact from ambient and respect palette mode" {
+    let t = theme_default()
+    let flat = theme_elevation(t, .None)
+    assert flat.2 == 0.0 && flat.5 == 0.0
+    let panel = theme_elevation(t, .Panel)
+    assert panel.0 == 1.0 && panel.1 == 3.0 && panel.3 == 6.0 && panel.4 == 14.0
+    assert theme_elevation(t, .Modal).4 == 24.0
+    t.palette.mode = .Light
+    let light = theme_elevation(t, .Panel)
+    assert light.2 > 0.0 && light.2 < panel.2 && light.5 > 0.0 && light.5 < panel.5
+}
+
+test "Regular bar type and theme body weights" {
+    let t = theme_default()
+    assert theme_type_spec(t, .BarClock) == (12.5, false)
+    assert theme_type_spec(t, .BarLabel) == (12.0, false)
+    t.font.body = 17.0
+    assert theme_type_spec(t, .Body) == (17.0, false)
+    assert theme_type_spec(t, .BodyStrong) == (17.0, true)
+}
+
+test "Battery width includes only visible tabular cells and gap" {
+    let hw = hardware_default()
+    hw.battery = .None
+    assert ui_battery_width(hw, true) == 0.0
+    hw.battery = .Some(9)
+    assert ui_battery_width(hw, true) == 44.5
+    hw.battery = .Some(93)
+    assert ui_battery_width(hw, true) == 52.0
+    hw.battery = .Some(100)
+    assert ui_battery_width(hw, true) == 59.5
+    assert ui_battery_width(hw, false) == 24.5
+    assert ui_battery_width(hw, false, 0.875) == 21.5
+}
+
+test "Font subpage and repeatable fontconfig edits" {
+    assert settings_page("appearance/font", .Appearance) == SettingsPage.Font
+    assert settings_title(.Font) == "Font"
+    let xml = font_config_update("<fontconfig><!-- keep --></fontconfig>", "A & B") ?? ""
+    assert theme_preferred_font(xml) == "A & B"
+    let next = font_config_update(xml, "Other Mono") ?? ""
+    assert theme_preferred_font(next) == "Other Mono"
+    assert next.contains("<!-- keep -->") && !next.contains("A &amp; B")
+    assert font_config_update("<fontconfig>", "Test").is_none()
+}
+
+test "Compact panel margins preserve tablet card and notification positions" {
+    let m = layout_model()
+    for size in [(1024u32,768u32),(768u32,1024u32)] {
+        m.home.w = size.0.to_f32()
+        m.home.h = size.1.to_f32()
+        let (w,h,anchor) = panel_dimensions(.Control,m)
+        assert anchor == (WL_ANCHOR_TOP | WL_ANCHOR_RIGHT)
+        m.control.subpage_track.value = 1.0
+        let card = control_layout_at(m,w.to_f32(),h.to_f32(),1.0,true).card
+        assert card.x >= 48.0 && w.to_f32()-card.x-card.w == 10.0
+        assert card.y == 36.0 && h.to_f32()-card.y-card.h >= 60.0
+        let (nw,nh,_) = panel_dimensions(.Notif,m)
+        let layout = notif_layout(m.home.w,m.home.h,1.0)
+        let dx = (m.home.w-nw.to_f32())*0.5
+        assert layout.today.x-dx >= 36.0
+        assert nw.to_f32()-(layout.list.x-dx+layout.list.w) >= 36.0
+        assert nh.to_f32()-layout.list.y-layout.list.h >= 32.0
+    }
 }
