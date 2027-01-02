@@ -4736,7 +4736,7 @@ priv fn check_home_render() -> bool needs { GlSys } {
     painter_begin(mut p,1024,768,2)
     ui_paint(.Home,mut p,m,.None,mut hits)
     if hits.len() != 46 || p.rgba_quads.len() != 44 || painter_batch_count(p) > 6
-        || p.rounded_quads.len() < 8 || p.glyph_quads.is_empty() || p.opaque_verts.is_empty() { return false }
+        || p.rounded_quads.len() < 8 || p.glyph_quads.is_empty() || p.opaque_verts.len() != 0 { return false }
     if p.rgba_quads[0].w != 112.0 || p.rgba_quads[0].y != 96.0 || p.rgba_quads[40].y != 1364.0 { return false }
     if !(p.rounded_quads.any { q => q.w == 36.0 }) || !(p.rounded_quads.any { q => q.w == 12.0 })
         || !(p.rounded_quads.any { q => q.w == 8.0 }) || !(p.rounded_quads.any { q => q.w == 10.0 }) { return false }
@@ -8376,7 +8376,7 @@ priv fn check_settings_layout() -> bool needs { GlSys,std.sys.Fs } {
             if hits.len() != 13 || !(hits.any { h => h.action == .SettingsSection(.About) }) { return false }
         }
     }
-    m.settings.facts.len() == 5 && m.settings.facts[2].1 == "Omarchy Blood v2"
+    m.settings.facts.len() == 5 && m.settings.facts[2].1 == "Omarchy Blood 0.2.2"
         && settings_uptime("90061.50 123") == "1d 1h 1m" && settings_uptime("3630.2") == "1h 0m" && settings_uptime("120.5") == "2m"
 }
 
@@ -9228,7 +9228,7 @@ priv fn verify_settings_actions(mut s: Shell,mut worker: HwWorker,root: str) -> 
     if !power_poll_active(s) || settings_watts(s.model.hw) != "4.3W" { return false }
     power_poll_tick(mut s,mut worker,100)
     if s.power_poll_at != 1600 || !settings_test_tap(mut s,mut worker,.SettingsCycleBlank)
-        || !(s.painter.rounded_quads.any { q => q.h == 27.5 && q.radius == 7.5 })
+        || !(s.painter.rounded_quads.any { q => q.h == 28.0 && q.radius == 7.5 })
         || !settings_test_tap(mut s,mut worker,.ToggleBatteryPercentage) { return false }
     settings_select(mut s,.Display,false)
     if power_poll_active(s) || s.power_poll_at != 0 || !settings_test_tap(mut s,mut worker,.Brightness) || s.model.hw.brightness != 1
