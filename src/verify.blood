@@ -798,8 +798,8 @@ priv fn verify_suite() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std
     report_group(mut summary, "Wave 12 plugged-in-but-draining amber battery icon alongside yellow power-saver charging", check_wave12_battery_plugged_draining())
     report_group(mut summary, "Wave 12 Bluetooth power helper and rfkill+bluetoothctl toggle sync", check_wave12_bt_power_sync())
     report_group(mut summary, "Wave 13.5 420 ms GPU reveal, speaker limiter, kinetic Settings, Hex glass & --live-mic", check_wave13_5_polish())
-    report_group(mut summary, "Wave 13.6 zero-flash icon double-buffer, deferred Retina upload, panel stacking & HDQ glitch filter", check_wave13_6_fixes())
-    report_group(mut summary, "Wave 13.7 3-layer frosted blur to Retina push & 1x wipe scale target", check_wave13_7_halfres_wipe())
+    report_group(mut summary, "Wave 13.6 zero-flash icon double-buffer, single Retina frame, panel stacking & HDQ glitch filter", check_wave13_6_fixes())
+    report_group(mut summary, "Wave 13.7 native wallpaper sizes in both orientations", check_wave13_7_halfres_wipe())
     report_group(mut summary, "Wave 13.8b Control Center outside tap/swipe dismiss vs inside pane drag", check_wave13_8b_control_outside())
     report_group(mut summary, "Wave 13.9 friendly audio output labels and Night Light warm overlay fallback", check_wave13_9_audio_and_nightlight())
     report_group(mut summary, "Wave 13.10 desktop drag persistence, context menu, properties & wallpaper hold", check_wave13_10_desktop_drag_and_menu())
@@ -10587,8 +10587,8 @@ priv fn check_wave12_bt_power_sync() -> bool needs { std.sys.Fs, OsSys } {
 }
 
 priv fn check_wave13_5_polish() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, OsSys, WlSys, GlSys } {
-    // 1. GPU reveal duration is 420 ms while legacy wipe constant stays 240 ms.
-    if WALLPAPER_WIPE_MS != 240 || WALLPAPER_GPU_REVEAL_MS != 480 || WALLPAPER_GPU_OUTER_MS != 300 { return false }
+    // 1. GPU wallpaper wipe duration is 480 ms while legacy wipe constant stays 240 ms.
+    if WALLPAPER_WIPE_MS != 240 || WALLPAPER_GPU_REVEAL_MS != 480 { return false }
 
     // 2. Speaker limiter in PipeWire Filters: [Audio/Sink] is recognized as active default sink
     //    and raw Built-in Audio Stereo is hidden while external USB sinks remain selectable.
@@ -10714,13 +10714,13 @@ priv fn check_wave13_6_fixes() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.
     // Trailing done sentinel after auto-swap is a safe no-op.
     if icon_accept(mut ic, IconResult { generation: 2, done: true }) || ic.revision != 2 { return false }
 
-    // 2. Cubic-out easing + deferred wall_upload_band until t >= 1.0 + atomic .SettingsTheme + self_theme suppression.
+    // 2. The same native frame must remain current through the final callback.
     if wallpaper_gpu_ease(0.0) != 0.0 || std.f32.abs(wallpaper_gpu_ease(0.5) - 0.875) > 0.001
         || wallpaper_gpu_ease(1.0) != 1.0 { return false }
     let win = GlSys.trace_window().to_u64()
     if win == 0 { return false }
-    let up_fd = ImgSys.create_shm_gradient(16, 16, 0x224466, 0x6688aa)
-    if up_fd < 0 {
+    let full_fd = ImgSys.create_shm_gradient(16, 16, 0x224466, 0x6688aa)
+    if full_fd < 0 {
         GlSys.destroy_window(c_u64(win))
         let _ = GlSys.trace_thumb_end()
         return false
@@ -10728,27 +10728,20 @@ priv fn check_wave13_6_fixes() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.
     let wall = WallpaperLayer {
         output: 1, tag: 1, surface: 0, layer: 0, width: 8, height: 8, scale: 2,
         gl_win: win, gl_w: 16, gl_h: 16, gpu_active: true, started: 1000, active_tag: 7, frame_due: true,
-        upgrade_fd: up_fd, upgrade_w: 16, upgrade_h: 16, upgrade_band: 0,
+        current: WallpaperFrame { fd: full_fd, width: 16, height: 16, scale: 2 },
     }
-    // Mid-reveal (t = 200/420 < 1.0): NEVER upload Retina band!
     wallpaper_tick(mut wall, 0, 0, 1200)
-    let deferred_ok = wall.gpu_active && wall.upgrade_fd >= 0 && wall.upgrade_band == 0
-    // Reveal complete (t = 1.0): uploads band 0, then bands 1, 2, 3!
+    let mid_ok = wall.gpu_active && !wall.frame_due && wall.active_tag == 7
+        && wallpaper_orientation(wall.current,16,16,2) == full_fd
     wall.frame_due = true
     wallpaper_tick(mut wall, 0, 0, 1480)
-    let band0_ok = !wall.gpu_active && wall.upgrade_band == 1 && wall.upgrade_fd >= 0
-    for step in 1u64..=3u64 {
-        wall.frame_due = true
-        wallpaper_tick(mut wall, 0, 0, 1480 + step * 16)
-    }
-    let finish_ok = !wall.gpu_active && wall.upgrade_fd < 0 && wall.active_tag == 0
-        && wall.current.fd >= 0 && !wall.current.is_fast
-    wallpaper_close_upgrade(mut wall)
+    let finish_ok = !wall.gpu_active && !wall.frame_due && wall.active_tag == 0
+        && wallpaper_orientation(wall.current,16,16,2) == full_fd
     wallpaper_frame_close(wall.current)
     GlSys.wall_destroy_textures(c_u64(win))
     GlSys.destroy_window(c_u64(win))
     let _ = GlSys.trace_thumb_end()
-    if !deferred_ok || !band0_ok || !finish_ok { return false }
+    if !mid_ok || !finish_ok { return false }
 
     // Atomic .SettingsTheme + self_theme_until_ms inotify suppression + changes.icons no-settings-refresh
     let .Ok(tmp) = try std.r#test.TempDir.new_in("/tmp", "wave13_6-") else { return false }
@@ -10969,41 +10962,12 @@ priv fn check_wave13_6_fixes() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.
 
 priv fn check_wave13_7_halfres_wipe() -> bool needs { OsSys, WlSys, GlSys, ImgSys } {
     let w2 = WallpaperLayer { output: 1, tag: 1, surface: 0, layer: 0, width: 1024, height: 768, scale: 2 }
-    if wallpaper_gl_target(w2, true) != (1024u32, 768u32, 1i32, true) { return false }
-    if wallpaper_gl_target(w2, false) != (2048u32, 1536u32, 2i32, false) { return false }
+    if wallpaper_physical(w2) != (2048u32, 1536u32) { return false }
+    let portrait = WallpaperLayer { output: 1, tag: 1, surface: 0, layer: 0, width: 768, height: 1024, scale: 2 }
+    if wallpaper_physical(portrait) != (1536u32, 2048u32) { return false }
     let w1 = WallpaperLayer { output: 1, tag: 1, surface: 0, layer: 0, width: 1024, height: 768, scale: 1 }
-    if wallpaper_gl_target(w1, true) != (1024u32, 768u32, 1i32, false) { return false }
-
-    // Outer split (0..380 ms): stays in 1x mode and defers Retina band upload.
-    // Once outer split finishes (380 ms), band upload starts in stride while inner focus wave glides!
-    let win = GlSys.trace_window().to_u64()
-    if win == 0 { return false }
-    let up_fd = ImgSys.create_shm_gradient(16, 16, 0x224466, 0x6688aa)
-    if up_fd < 0 {
-        GlSys.destroy_window(c_u64(win))
-        let _ = GlSys.trace_thumb_end()
-        return false
-    }
-    let wall = WallpaperLayer {
-        output: 1, tag: 1, surface: 0, layer: 0, width: 8, height: 8, scale: 2,
-        current: WallpaperFrame { fd: -1, width: 16, height: 16, src_w: 8, src_h: 8, scale: 2, is_fast: true },
-        gl_win: win, gl_w: 8, gl_h: 8, gl_halfres: true,
-        gpu_active: true, started: 1000, active_tag: 9, frame_due: true,
-        upgrade_fd: up_fd, upgrade_w: 16, upgrade_h: 16, upgrade_band: 0,
-    }
-    wallpaper_tick(mut wall, 0, 0, 1200)
-    let outer_ok = wall.gpu_active && wall.gl_halfres && wall.upgrade_band == 0
-    wall.frame_due = true
-    wallpaper_tick(mut wall, 0, 0, 1480)
-    let stride_ok = !wall.gpu_active && wall.upgrade_band == 1 && wall.last_tick == 1480
-    wallpaper_close_upgrade(mut wall)
-    wallpaper_frame_close(wall.current)
-    GlSys.wall_destroy_textures(c_u64(win))
-    GlSys.destroy_window(c_u64(win))
-    let _ = GlSys.trace_thumb_end()
-    outer_ok && stride_ok
+    wallpaper_physical(w1) == (1024u32, 768u32)
 }
-
 
 priv fn check_wave13_8b_control_outside() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, OsSys, WlSys, GlSys } {
     let s = verify_shell_new()

@@ -410,7 +410,6 @@ pub shareable extern service GlSys {
     fn upload_bar_blur_fd(win: std.ffi.CU64, fd: i32, byte_offset: u32, w: u32, h: u32, rev: std.ffi.CU64) -> i32 = "omarchy_gl_upload_bar_blur_fd"
     fn draw_bar_blur(win: std.ffi.CU64, quads: [WallQuad], pw: f32, ph: f32) -> () = "omarchy_gl_draw_bar_blur"
     fn wall_begin_transition(win: std.ffi.CU64, fd: i32, w: u32, h: u32, animate: i32) -> i32 = "omarchy_gl_wall_begin_transition"
-    fn wall_upload_band(win: std.ffi.CU64, fd: i32, w: u32, h: u32, band: u32, total_bands: u32) -> i32 = "omarchy_gl_wall_upload_band"
     fn wall_present(win: std.ffi.CU64, progress: f32, slant: f32) -> i32 = "omarchy_gl_wall_present"
     fn wall_finish_transition(win: std.ffi.CU64) -> () = "omarchy_gl_wall_finish_transition"
     fn wall_destroy_textures(win: std.ffi.CU64) -> () = "omarchy_gl_wall_destroy_textures"
@@ -610,8 +609,7 @@ pub shareable extern service ImgSys {
     fn thumb_cache_key(path: [u8], w: u32, h: u32, mut out_hex: [u8]) -> i32 = "omarchy_img_thumb_cache_key"
     fn create_bar_blur_shm(fd: i32, sw: u32, sh: u32, bar_phys_h: u32, mut out_stats: [u32]) -> i32 = "omarchy_img_create_bar_blur_shm"
     fn decode_wallpaper_shm(path: [u8], w: u32, h: u32) -> i32 = "omarchy_img_decode_wallpaper_shm"
-    fn load_omwall_fast(path: [u8], w: u32, h: u32, mut out_fds: [i32], mut out_meta: [u32]) -> i32 = "omarchy_img_load_omwall_fast"
-    fn decode_omwall_full(path: [u8], w: u32, h: u32) -> i32 = "omarchy_img_decode_omwall_full"
+    fn load_omwall_full_with_bars(path: [u8], w: u32, h: u32, mut out_fds: [i32], mut out_meta: [u32]) -> i32 = "omarchy_img_load_omwall_full_with_bars"
     fn encode_png_rgba(rgba: [u8], w: u32, h: u32, mut out_buf: [u8]) -> i32 = "omarchy_img_encode_png_rgba"
 }
 

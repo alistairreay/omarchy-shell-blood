@@ -183,11 +183,7 @@ pub struct WallpaperFrame {
     pub rotated_fd: i32 = -1,
     pub width: u32 = 0,
     pub height: u32 = 0,
-    pub src_w: u32 = 0,
-    pub src_h: u32 = 0,
     pub scale: i32 = 1,
-    pub is_fast: bool = false,
-    pub is_upgrade: bool = false,
     pub bar_blur_fd: i32 = -1,
     pub bar_top_rgb: u32 = 0,
     pub bar_bot_rgb: u32 = 0,
@@ -271,54 +267,19 @@ priv fn wallpaper_run(ep: WallpaperEndpoints) needs { std.sys.Env, std.sys.Fs, O
         let height = request.height * scale.to_u32()
         let side = std.num.max(width,height)
         let frame = request.cached
-        // Fast standardized .omwall two-phase pipeline for GPU surfaces (~12 ms phase-1 + async Retina upgrade)
         if frame.fd < 0 && request.gpu_surface {
             let real = wallpaper_source_path(request.path, request.theme_dir)
             if !real.is_empty() {
                 let fds = Vec.filled<i32>(2, -1)
-                let meta = Vec.filled<u32>(6, 0)
-                if ImgSys.load_omwall_fast(std.bytes.of_str(real), width, height, mut fds.slice_mut(0, 2), mut meta.slice_mut(0, 6)) == 1 {
-                    let fast = WallpaperFrame {
-                        output, generation,
-                        fd: fds[0], width, height, src_w: meta[0], src_h: meta[1], scale,
-                        is_fast: true, is_upgrade: false,
-                        bar_blur_fd: fds[1],
-                        bar_top_rgb: meta[2], bar_bot_rgb: meta[3],
-                        bar_top_luma: meta[4].to_f32() / 1000.0,
-                        bar_bot_luma: meta[5].to_f32() / 1000.0,
+                let stats = Vec.filled<u32>(4, 0)
+                if ImgSys.load_omwall_full_with_bars(std.bytes.of_str(real), width, height,
+                    mut fds.slice_mut(0, 2), mut stats.slice_mut(0, 4)) == 1 {
+                    frame = WallpaperFrame {
+                        fd: fds[0], width, height, scale, bar_blur_fd: fds[1],
+                        bar_top_rgb: stats[0], bar_bot_rgb: stats[1],
+                        bar_top_luma: stats[2].to_f32() / 1000.0,
+                        bar_bot_luma: stats[3].to_f32() / 1000.0,
                     }
-                    if old >= 0 { OsSys.fd_close(old); old = -1 }
-                    if wallpaper_current(ep, output, generation) && ep.frames.try_send(fast).is_ok() {
-                        OsSys.wake_signal()
-                        // Brief 100 ms cancellable debounce keeps initial frames uncontended and aborts
-                        // obsolete decodes on rapid taps, while finishing Retina decode in time for the
-                        // inner full-res wave that pushes the frosted blur outward (380..620 ms).
-                        let empty_fds: Vec<OsPollFd> = []
-                        let waited: u32 = 0
-                        while waited < 520 && wallpaper_current(ep, output, generation) && !ep.jobs.is_closed() {
-                            let _ = OsSys.poll(mut empty_fds.slice_mut(0, 0), 0, 50)
-                            waited += 50
-                        }
-                        if wallpaper_current(ep, output, generation) && !ep.jobs.is_closed() {
-                            let full_fd = ImgSys.decode_omwall_full(std.bytes.of_str(real), width, height)
-                            let up = WallpaperFrame {
-                                output, generation,
-                                fd: full_fd, width, height,
-                                src_w: if full_fd >= 0 { width } else { 0 },
-                                src_h: if full_fd >= 0 { height } else { 0 },
-                                scale,
-                                is_fast: false, is_upgrade: true,
-                            }
-                            if wallpaper_current(ep, output, generation) && ep.frames.try_send(up).is_ok() {
-                                OsSys.wake_signal()
-                            } else {
-                                wallpaper_frame_close(up)
-                            }
-                        }
-                    } else {
-                        wallpaper_frame_close(fast)
-                    }
-                    continue
                 }
             }
         }
@@ -326,14 +287,12 @@ priv fn wallpaper_run(ep: WallpaperEndpoints) needs { std.sys.Env, std.sys.Fs, O
             let fd = wallpaper_render(request.path, request.theme_dir, width, height, request.top_rgb, request.bot_rgb) {
                 wallpaper_current(ep, output, generation)
             }
-            frame = WallpaperFrame { fd, width, height, src_w: width, src_h: height, scale }
+            frame = WallpaperFrame { fd, width, height, scale }
         } else if frame.fd < 0 {
             let square = wallpaper_render(request.path, request.theme_dir, side, side, request.top_rgb, request.bot_rgb) {
                 wallpaper_current(ep, output, generation)
             }
             frame = wallpaper_pair(square,width,height,scale)
-            frame.src_w = frame.width
-            frame.src_h = frame.height
         }
         frame.output = output
         frame.generation = generation
@@ -449,7 +408,6 @@ pub fn wallpaper_worker_stop(move w: WallpaperWorker) needs { OsSys, ImgSys } {
 }
 
 pub const WALLPAPER_WIPE_MS: u64 = 240
-pub const WALLPAPER_GPU_OUTER_MS: u64 = 300
 pub const WALLPAPER_GPU_REVEAL_MS: u64 = 480
 
 // The display thread owns every proxy. Current and target are immutable
@@ -489,14 +447,8 @@ priv struct WallpaperLayer {
     priv gl_win: u64 = 0,
     priv gl_w: u32 = 0,
     priv gl_h: u32 = 0,
-    priv gl_halfres: bool = false,
     priv gpu_active: bool = false,
     priv gpu_failed: bool = false,
-    priv upgrade_gen: u64 = 0,
-    priv upgrade_fd: i32 = -1,
-    priv upgrade_w: u32 = 0,
-    priv upgrade_h: u32 = 0,
-    priv upgrade_band: u32 = 0,
 }
 
 priv fn wallpaper_layers(mut s: Shell) needs { WlSys } {
@@ -546,19 +498,8 @@ priv fn wallpaper_drop_slots(mut wall: WallpaperLayer) needs { WlSys, ImgSys } {
     wall.frame_due = false
 }
 
-priv fn wallpaper_close_upgrade(mut wall: WallpaperLayer) needs { OsSys } {
-    if wall.upgrade_fd >= 0 {
-        OsSys.fd_close(wall.upgrade_fd)
-        wall.upgrade_fd = -1
-    }
-    wall.upgrade_w = 0
-    wall.upgrade_h = 0
-    wall.upgrade_band = 0
-}
-
 priv fn wallpaper_remove(mut walls: Vec<WallpaperLayer>, i: u64) needs { WlSys, OsSys, ImgSys, GlSys } {
     let .Some(wall) = walls.try_remove(i) else { return }
-    wallpaper_close_upgrade(mut wall)
     if wall.gl_win != 0 {
         GlSys.wall_destroy_textures(c_u64(wall.gl_win))
         GlSys.destroy_window(c_u64(wall.gl_win))
@@ -652,7 +593,6 @@ priv fn wallpaper_for_lock(walls: Vec<WallpaperLayer>, output: u32, w: u32, h: u
     for wall in walls {
         if wall.output != output { continue }
         let f = if wall.target.fd >= 0 { wall.target } else { wall.current }
-        if f.is_fast { continue }
         let fd = wallpaper_orientation(f,w,h,scale)
         if fd >= 0 {
             let side: u64 = if w == f.width { 0 } else { 1 }
@@ -677,30 +617,10 @@ priv fn wallpaper_finish(mut wall: WallpaperLayer, shm: u64, compositor: u64) ne
     let _ = wallpaper_present(wall,compositor)
 }
 
-priv fn wallpaper_gl_target(wall: WallpaperLayer, half_res: bool) -> (u32, u32, i32, bool) {
-    let (pw, ph) = wallpaper_physical(wall)
-    let use_half = half_res && wall.scale > 1 && wall.width > 0 && wall.height > 0
-    if use_half { (wall.width, wall.height, 1, true) }
-    else { (pw, ph, wall.scale, false) }
-}
-
-priv fn wallpaper_set_gl_scale(mut wall: WallpaperLayer, half_res: bool) -> bool needs { WlSys, GlSys } {
-    if wall.gl_win == 0 { return false }
-    let (tw, th, sc, use_half) = wallpaper_gl_target(wall, half_res)
-    if tw == 0 || th == 0 { return false }
-    if wall.gl_w == tw && wall.gl_h == th && wall.gl_halfres == use_half { return true }
-    if GlSys.resize_window(c_u64(wall.gl_win), tw, th) == 0 { return false }
-    if wall.surface != 0 { WlSys.surface_set_buffer_scale(c_u64(wall.surface), sc) }
-    wall.gl_w = tw
-    wall.gl_h = th
-    wall.gl_halfres = use_half
-    true
-}
-
-priv fn wallpaper_ensure_gl(mut wall: WallpaperLayer, display: u64, compositor: u64, software: bool,
-    half_res: bool = false) -> bool needs { WlSys, GlSys } {
+priv fn wallpaper_ensure_gl(mut wall: WallpaperLayer, display: u64, compositor: u64,
+    software: bool) -> bool needs { WlSys, GlSys } {
     if display == 0 || wall.gpu_failed || wall.surface == 0 { return false }
-    let (tw, th, sc, use_half) = wallpaper_gl_target(wall, half_res)
+    let (tw, th) = wallpaper_physical(wall)
     if tw == 0 || th == 0 { return false }
     if compositor != 0 {
         WlSys.surface_set_opaque_rect(c_u64(compositor), c_u64(wall.surface), wall.width.to_i32(), wall.height.to_i32())
@@ -711,54 +631,45 @@ priv fn wallpaper_ensure_gl(mut wall: WallpaperLayer, display: u64, compositor: 
             wall.gpu_failed = true
             return false
         }
-        WlSys.surface_set_buffer_scale(c_u64(wall.surface), sc)
-    } else if wall.gl_w != tw || wall.gl_h != th || wall.gl_halfres != use_half {
+        WlSys.surface_set_buffer_scale(c_u64(wall.surface), wall.scale)
+    } else if wall.gl_w != tw || wall.gl_h != th {
         if GlSys.resize_window(c_u64(wall.gl_win), tw, th) == 0 {
             GlSys.wall_destroy_textures(c_u64(wall.gl_win))
             GlSys.destroy_window(c_u64(wall.gl_win))
             wall.gl_win = 0
-            wall.gl_halfres = false
             wall.gpu_failed = true
             return false
         }
-        WlSys.surface_set_buffer_scale(c_u64(wall.surface), sc)
+        WlSys.surface_set_buffer_scale(c_u64(wall.surface), wall.scale)
     }
     wall.gl_w = tw
     wall.gl_h = th
-    wall.gl_halfres = use_half
     true
 }
 
 priv fn wallpaper_begin(mut wall: WallpaperLayer, shm: u64, compositor: u64, tag: u64, now: u64, animate: bool,
     display: u64 = 0, software: bool = false) needs { WlSys, OsSys, ImgSys, GlSys } {
-    // GPU 3-layer reveal: old theme parts into frosted blur at 1x (1024x768, 60 FPS),
-    // while crisp pixels widen from the middle pushing blur & old theme outward,
-    // snapping atomically to Retina 2x (2048x1536) as full-res finishes pushing blur off-screen.
     let do_anim = animate && wall.current.fd >= 0
-    if display != 0 && wallpaper_ensure_gl(mut wall, display, compositor, software, false) {
+    if display != 0 && wallpaper_ensure_gl(mut wall, display, compositor, software) {
         let f = wall.ready
         wall.ready = WallpaperFrame {}
-        wallpaper_close_upgrade(mut wall)
         wallpaper_drop_slots(mut wall)
         if wall.primary != 0 { WlSys.buffer_destroy(c_u64(wall.primary)); wall.primary = 0 }
         if wall.rotated != 0 { WlSys.buffer_destroy(c_u64(wall.rotated)); wall.rotated = 0 }
-        let sw = if f.src_w > 0 { f.src_w } else { f.width }
-        let sh = if f.src_h > 0 { f.src_h } else { f.height }
-        if GlSys.wall_begin_transition(c_u64(wall.gl_win), f.fd, sw, sh, if do_anim { 1 } else { 0 }) == 1 {
+        if GlSys.wall_begin_transition(c_u64(wall.gl_win), f.fd, f.width, f.height, if do_anim { 1 } else { 0 }) == 1 {
             wallpaper_frame_close(wall.target)
             wall.target = WallpaperFrame {}
             wallpaper_frame_close(wall.current)
             wall.current = f
             if do_anim && WlSys.wallpaper_frame(c_u64(wall.surface), c_u64(tag)) != 0 {
                 wall.active_tag = tag
-                wall.started = now
-                wall.last_tick = now
+                wall.started = OsSys.monotonic_ms()
+                wall.last_tick = wall.started
                 wall.gpu_active = true
                 wall.frame_due = false
-                let _ = GlSys.wall_present(c_u64(wall.gl_win), 0.02, 0.18)
+                let _ = GlSys.wall_present(c_u64(wall.gl_win), 0.0, 0.18)
                 return
             }
-            if wall.gl_halfres { let _ = wallpaper_set_gl_scale(mut wall, false) }
             let _ = GlSys.wall_present(c_u64(wall.gl_win), 1.0, 0.18)
             GlSys.wall_finish_transition(c_u64(wall.gl_win))
             wall.gpu_active = false
@@ -766,6 +677,13 @@ priv fn wallpaper_begin(mut wall: WallpaperLayer, shm: u64, compositor: u64, tag
             wall.frame_due = false
             return
         }
+        GlSys.wall_destroy_textures(c_u64(wall.gl_win))
+        GlSys.destroy_window(c_u64(wall.gl_win))
+        wall.gl_win = 0
+        wall.gpu_failed = true
+        wall.gpu_active = false
+        wall.active_tag = 0
+        wall.frame_due = false
         wall.ready = f
     }
     // Software wl_shm fallback (used in headless trace tests when display == 0).
@@ -804,46 +722,17 @@ priv fn wallpaper_gpu_ease(t: f32) -> f32 {
 priv fn wallpaper_tick(mut wall: WallpaperLayer, shm: u64, compositor: u64, now: u64)
     needs { WlSys, OsSys, ImgSys, GlSys } {
     if !wall.frame_due { return }
-    if wall.gl_win != 0 && (wall.gpu_active || wall.upgrade_fd >= 0) {
+    if wall.gl_win != 0 && wall.gpu_active {
         wall.last_tick = now
         let elapsed = std.num.max(now, wall.started) - wall.started
-        let t: f32 = if !wall.gpu_active || elapsed >= WALLPAPER_GPU_REVEAL_MS { 1.0 }
+        let t: f32 = if elapsed >= WALLPAPER_GPU_REVEAL_MS { 1.0 }
             else { elapsed.to_f32() / WALLPAPER_GPU_REVEAL_MS.to_f32() }
-        let outer_done = !wall.gpu_active || elapsed >= WALLPAPER_GPU_OUTER_MS
-        let more_anim = wall.gpu_active && t < 1.0
-        wall.gpu_active = more_anim
-        // Wave 13.8: stay at steady native resolution (zero mid-animation wl_egl_window_resize
-        // swapchain stalls) and keep SGX543MP4 100% upload-free until the 480 ms 3-layer reveal finishes.
-        if !more_anim && wall.upgrade_fd >= 0 {
-            let rc = GlSys.wall_upload_band(c_u64(wall.gl_win), wall.upgrade_fd, wall.upgrade_w, wall.upgrade_h, wall.upgrade_band, 4)
-            if rc == 1 {
-                wall.upgrade_band += 1
-            } else if rc == 2 {
-                if wall.current.fd >= 0 { OsSys.fd_close(wall.current.fd) }
-                wall.current.fd = wall.upgrade_fd
-                wall.current.width = wall.upgrade_w
-                wall.current.height = wall.upgrade_h
-                wall.current.src_w = wall.upgrade_w
-                wall.current.src_h = wall.upgrade_h
-                wall.current.is_fast = false
-                wall.upgrade_fd = -1
-                wall.upgrade_w = 0
-                wall.upgrade_h = 0
-                wall.upgrade_band = 0
-            } else {
-                wallpaper_close_upgrade(mut wall)
-                wall.current.is_fast = false
-            }
-        }
-        let more = more_anim || wall.upgrade_fd >= 0
+        let more = t < 1.0
         wall.frame_due = false
         if more && wall.active_tag != 0 {
             let _ = WlSys.wallpaper_frame(c_u64(wall.surface), c_u64(wall.active_tag))
         }
-        if outer_done && !wall.current.is_fast && wall.gl_halfres {
-            let _ = wallpaper_set_gl_scale(mut wall, false)
-        }
-        let _ = GlSys.wall_present(c_u64(wall.gl_win), t, 0.18)
+        let _ = GlSys.wall_present(c_u64(wall.gl_win), wallpaper_gpu_ease(t), 0.18)
         if !more {
             GlSys.wall_finish_transition(c_u64(wall.gl_win))
             wall.gpu_active = false
@@ -1084,16 +973,18 @@ priv fn wallpaper_update(mut s: Shell, mut photos: WallpaperWorker)
         if wall.resize {
             wall.resize = false
             if wall.gl_win != 0 {
+                GlSys.wall_finish_transition(c_u64(wall.gl_win))
                 wall.gpu_active = false
                 wall.active_tag = 0
-                let _ = wallpaper_ensure_gl(mut wall, s.display, s.compositor, s.opts.software, false)
+                wall.frame_due = false
+                let _ = wallpaper_ensure_gl(mut wall, s.display, s.compositor, s.opts.software)
                 let _ = GlSys.wall_present(c_u64(wall.gl_win), 1.0, 0.18)
             } else if wall.target.fd >= 0 { wallpaper_finish(mut wall,s.shm,s.compositor) }
             else { let _ = wallpaper_present(wall,s.compositor) }
         }
         let tick_now = OsSys.monotonic_ms()
         if !settings_revealing {
-            if !wall.frame_due && wall.gl_win != 0 && (wall.gpu_active || wall.upgrade_fd >= 0) && tick_now >= wall.last_tick + 32 {
+            if !wall.frame_due && wall.gl_win != 0 && wall.gpu_active && tick_now >= wall.last_tick + 32 {
                 wall.frame_due = true
             }
             if wall.frame_due { wallpaper_tick(mut wall,s.shm,s.compositor,tick_now) }
@@ -1110,13 +1001,14 @@ priv fn wallpaper_update(mut s: Shell, mut photos: WallpaperWorker)
         let cold_boot = s.background.is_empty() && wall.job_size.is_none() && wall.current.fd < 0 && !s.change.animate
             && s.change.from_path.is_empty() && s.change.prepare.is_empty()
         let interactive_switch = s.change.animate && s.change.prepare.is_empty()
-        wall.job_single = cold_boot || interactive_switch
+        let use_gpu = s.display != 0 && !wall.gpu_failed
+        wall.job_single = use_gpu || cold_boot || interactive_switch
         wall.epoch = s.change.epoch
         wall.job_size = .Some(wallpaper_job_size(w,h,wall.scale,wall.job_single))
         wallpaper_frame_close(wall.ready)
         wall.ready = WallpaperFrame {}
         let old_fd = -1i32
-        if s.change.animate {
+        if s.change.animate && !use_gpu {
             let source = if wall.target.fd >= 0 { wall.target } else { wall.current }
             let fd = wallpaper_orientation(source,w,h,wall.scale)
             if fd >= 0 { old_fd = ImgSys.dup_frame(fd) }
@@ -1128,47 +1020,20 @@ priv fn wallpaper_update(mut s: Shell, mut photos: WallpaperWorker)
             bot_rgb = colors.1
         }
         let path = if s.change.prepare.is_empty() { s.background.clone() } else { s.change.prepare.clone() }
-        let use_gpu = s.display != 0 && !wall.gpu_failed
-        if use_gpu { wall.job_single = true; wall.job_size = .Some(wallpaper_job_size(w,h,wall.scale,true)) }
         wall.request = wallpaper_worker_request(mut photos, move WallpaperRequest {
             output: wall.output, width: wall.width, height: wall.height, scale: wall.scale,
             bar_phys_h: theme_bar_height(s.model.theme) * wall.scale.to_u32(),
             single_orientation: wall.job_single,
             gpu_surface: use_gpu,
-            path: move path, old_fd: if use_gpu { -1 } else { old_fd }, from_path: s.change.from_path.clone(), top_rgb, bot_rgb,
+            path: move path, old_fd, from_path: s.change.from_path.clone(), top_rgb, bot_rgb,
             theme_dir: if s.model.theme.dir.is_empty() { wallpaper_theme_dir() } else { s.model.theme.dir.clone() },
         })
-        wall.upgrade_gen = wall.request
-        if use_gpu && old_fd >= 0 { OsSys.fd_close(old_fd) }
     }
     while wallpaper_worker_poll(photos) is .Some(frame) {
         let found = false
         for wall in mut s.wallpapers {
             if wall.output != frame.output { continue }
-            if frame.is_upgrade && wall.upgrade_gen == frame.generation && wall.gl_win != 0 {
-                wallpaper_close_upgrade(mut wall)
-                if frame.fd >= 0 {
-                    wall.upgrade_fd = frame.fd
-                    wall.upgrade_w = frame.width
-                    wall.upgrade_h = frame.height
-                    wall.upgrade_band = 0
-                    if wall.active_tag == 0 {
-                        s.serial += 1
-                        wall.active_tag = s.serial
-                        wall.frame_due = true
-                        wallpaper_tick(mut wall, s.shm, s.compositor, OsSys.monotonic_ms())
-                    }
-                } else {
-                    wall.current.is_fast = false
-                    if !wall.gpu_active && wall.gl_halfres {
-                        let _ = wallpaper_set_gl_scale(mut wall, false)
-                        let _ = GlSys.wall_present(c_u64(wall.gl_win), 1.0, 0.18)
-                    }
-                }
-                found = true
-                break
-            }
-            if !frame.is_upgrade && wall.request == frame.generation {
+            if wall.request == frame.generation {
                 wall.request = 0
                 wall.ready = frame
                 found = true
@@ -1182,7 +1047,7 @@ priv fn wallpaper_update(mut s: Shell, mut photos: WallpaperWorker)
     // from the same two decoded descriptors. Never reopen the target.
     if s.change.animate {
         for wall in mut s.wallpapers {
-            if wall.ready.fd < 0 { continue }
+            if wall.ready.fd < 0 || (s.display != 0 && !wall.gpu_failed) { continue }
             let (w,h) = wallpaper_physical(wall)
             let turned = wall.ready.width != w
             if !turned && (wall.ready.attempted || s.change.from_path.is_empty()) { continue }

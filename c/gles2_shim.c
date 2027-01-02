@@ -240,14 +240,12 @@ typedef struct {
     uint64_t wall_rev;
     GLuint bar_blur_tex;
     uint64_t bar_blur_rev;
-    GLuint wall_wipe_prog, wall_quad_vbo;
-    int wall_wipe_u_old, wall_wipe_u_blur, wall_wipe_u_new, wall_wipe_u_wipe, wall_wipe_u_focus;
+    GLuint wall_copy_prog, wall_wipe_prog, wall_quad_vbo;
+    int wall_copy_edges, wall_wipe_edges;
     GLuint hex_glass_prog, hex_glass_vbo;
     int hex_u_proj, hex_u_half, hex_u_state, hex_u_accent, hex_u_cyan;
     HexGlassCmd hex_glass;
     int hex_glass_active;
-    GLuint wall_cur_tex, wall_old_tex, wall_stage_tex, wall_blur_tex;
-    uint32_t wall_cur_w, wall_cur_h, wall_old_w, wall_old_h, wall_stage_w, wall_stage_h;
     GLuint reveal_fbo, reveal_old_tex, reveal_new_tex, reveal_prog, reveal_quad_vbo;
     uint32_t reveal_old_w, reveal_old_h, reveal_new_w, reveal_new_h;
     int reveal_u_old, reveal_u_new, reveal_u_size, reveal_u_center, reveal_u_circle, reveal_u_ring;
@@ -274,6 +272,7 @@ typedef struct {
     void *wl_surface;
     void *window, *surface;
     uint32_t width, height;
+    GLuint wall_cur_tex, wall_old_tex;
     int transparent, failed;
     Clip clip;
     // Immutable between captures. Geometry lives in dedicated GPU buffers,
@@ -601,10 +600,7 @@ void omarchy_gl_release_display(uint64_t wl)
             gl.glDeleteTextures(1, &s->rgba_atlas);
             gl.glDeleteTextures(1, &s->wall_tex);
             if (s->bar_blur_tex) gl.glDeleteTextures(1, &s->bar_blur_tex);
-            if (s->wall_cur_tex) gl.glDeleteTextures(1, &s->wall_cur_tex);
-            if (s->wall_old_tex) gl.glDeleteTextures(1, &s->wall_old_tex);
-            if (s->wall_stage_tex) gl.glDeleteTextures(1, &s->wall_stage_tex);
-            if (s->wall_blur_tex) gl.glDeleteTextures(1, &s->wall_blur_tex);
+            if (s->wall_copy_prog) gl.glDeleteProgram(s->wall_copy_prog);
             if (s->wall_wipe_prog) gl.glDeleteProgram(s->wall_wipe_prog);
             if (s->wall_quad_vbo) gl.glDeleteBuffers(1, &s->wall_quad_vbo);
             if (s->hex_glass_prog) gl.glDeleteProgram(s->hex_glass_prog);
@@ -1818,55 +1814,47 @@ fail:
 }
 
 
-/* -------------------------------------------------------------------------
- * Wave 13: Locked 60 FPS GPU Wallpaper Diagonal Center-Reveal + 4-band upload
- * ------------------------------------------------------------------------- */
+/* Unit quad with normalized left/right limits at the top and bottom.
+ * Derive position and UV from the same coordinate for 1:1 texel mapping. */
 static const char WALL_WIPE_VS[] =
     "#version 100\n"
-    "precision highp float;\n"
-    "attribute vec2 a_pos;\n"
-    "attribute vec2 a_uv;\n"
-    "uniform vec4 u_wipe;\n"
+    "attribute vec2 a_corner;\n"
+    "uniform vec4 u_edges;\n"
     "varying highp vec2 v_uv;\n"
-    "varying highp float v_dx;\n"
+    "varying mediump float v_t;\n"
     "void main() {\n"
-    "    gl_Position = vec4(a_pos, 0.0, 1.0);\n"
-    "    v_uv = a_uv;\n"
-    "    v_dx = (a_uv.x - 0.5) * u_wipe.z + u_wipe.y * (a_uv.y - 0.5) * u_wipe.w;\n"
+    "    vec2 edges = mix(u_edges.xy, u_edges.zw, a_corner.y);\n"
+    "    v_uv = vec2(mix(edges.x, edges.y, a_corner.x), a_corner.y);\n"
+    "    gl_Position = vec4(v_uv * vec2(2.0, -2.0) + vec2(-1.0, 1.0), 0.0, 1.0);\n"
+    "    v_t = a_corner.x;\n"
     "}\n";
+
+static const char WALL_COPY_FS[] =
+    "#version 100\n"
+    "precision mediump float;\n"
+    "uniform sampler2D u_image;\n"
+    "varying highp vec2 v_uv;\n"
+    "void main() { gl_FragColor = vec4(texture2D(u_image, v_uv).rgb, 1.0); }\n";
 
 static const char WALL_WIPE_FS[] =
     "#version 100\n"
     "precision mediump float;\n"
-    "uniform sampler2D u_old;\n"
-    "uniform sampler2D u_blur;\n"
-    "uniform sampler2D u_new;\n"
-    "uniform highp vec4 u_wipe;\n"
-    "uniform highp vec4 u_focus;\n"
+    "uniform sampler2D u_image, u_old;\n"
     "varying highp vec2 v_uv;\n"
-    "varying highp float v_dx;\n"
+    "varying mediump float v_t;\n"
     "void main() {\n"
-    "    highp float ax = abs(v_dx);\n"
-    "    highp float d_out = u_wipe.x - ax;\n"
-    "    highp float d_in = u_focus.x - ax;\n"
-    "    float m_out = clamp(d_out * (u_focus.w * 36.0) + 0.5, 0.0, 1.0);\n"
-    "    float m_in = clamp(d_in * u_focus.w + 0.5, 0.0, 1.0);\n"
-    "    float e_out = max(0.0, 1.0 - abs(d_out) * (u_focus.w * 12.0));\n"
-    "    float e_in = max(0.0, 1.0 - abs(d_in) * (u_focus.w * 1.8));\n"
-    "    vec3 c_old = texture2D(u_old, v_uv).rgb;\n"
-    "    vec3 c_blur = texture2D(u_blur, v_uv).rgb;\n"
-    "    vec3 c_new = texture2D(u_new, v_uv).rgb;\n"
-    "    vec3 inner = mix(c_blur, c_new, m_in) + vec3(0.11, 0.14, 0.18) * (e_in * e_in * u_focus.z);\n"
-    "    vec3 col = mix(c_old, inner, m_out) + vec3(0.22, 0.26, 0.32) * (e_out * e_out * u_focus.y);\n"
-    "    gl_FragColor = vec4(col, 1.0);\n"
+    "    vec3 next_rgb = texture2D(u_image, v_uv).rgb;\n"
+    "    vec3 old_rgb = texture2D(u_old, v_uv).rgb;\n"
+    "    float t = smoothstep(0.0, 1.0, v_t);\n"
+    "    float light = 0.035 * max(0.0, 1.0 - 28.0 * abs(v_t - 0.5));\n"
+    "    gl_FragColor = vec4(mix(next_rgb, old_rgb, t) + vec3(light), 1.0);\n"
     "}\n";
 
-static int ensure_wall_wipe_program(Shared *s)
+static GLuint wall_program(const char *fragment, int *edges)
 {
-    if (s->wall_wipe_prog && s->wall_quad_vbo) return 1;
     if (!gl.glCreateShader || !gl.glCreateProgram) return 0;
     GLuint vs = compile_shader(GL_VERTEX_SHADER, WALL_WIPE_VS);
-    GLuint fs = compile_shader(GL_FRAGMENT_SHADER, WALL_WIPE_FS);
+    GLuint fs = compile_shader(GL_FRAGMENT_SHADER, fragment);
     if (!vs || !fs) {
         if (vs) gl.glDeleteShader(vs);
         if (fs) gl.glDeleteShader(fs);
@@ -1875,8 +1863,7 @@ static int ensure_wall_wipe_program(Shared *s)
     GLuint prog = gl.glCreateProgram();
     gl.glAttachShader(prog, vs);
     gl.glAttachShader(prog, fs);
-    gl.glBindAttribLocation(prog, 0, "a_pos");
-    gl.glBindAttribLocation(prog, 1, "a_uv");
+    gl.glBindAttribLocation(prog, 0, "a_corner");
     gl.glLinkProgram(prog);
     gl.glDeleteShader(vs);
     gl.glDeleteShader(fs);
@@ -1885,29 +1872,28 @@ static int ensure_wall_wipe_program(Shared *s)
     if (!ok) {
         char log[1024] = {0};
         gl.glGetProgramInfoLog(prog, (int)sizeof(log), NULL, log);
-        fprintf(stderr, "omarchy theme reveal link failed: %s\n", log);
+        fprintf(stderr, "omarchy wallpaper link failed: %s\n", log);
         gl.glDeleteProgram(prog);
         return 0;
     }
-    static const float quad[16] = {
-        -1.0f,  1.0f, 0.0f, 0.0f,
-         1.0f,  1.0f, 1.0f, 0.0f,
-         1.0f, -1.0f, 1.0f, 1.0f,
-        -1.0f, -1.0f, 0.0f, 1.0f,
-    };
-    GLuint vbo = 0;
-    gl.glGenBuffers(1, &vbo);
-    if (!vbo) { gl.glDeleteProgram(prog); return 0; }
-    gl.glBindBuffer(GL_ARRAY_BUFFER, vbo);
-    gl.glBufferData(GL_ARRAY_BUFFER, (ptrdiff_t)sizeof(quad), quad, GL_STATIC_DRAW);
+    *edges = gl.glGetUniformLocation(prog, "u_edges");
+    gl.glUseProgram(prog);
+    gl.glUniform1i(gl.glGetUniformLocation(prog, "u_image"), 0);
+    if (fragment == WALL_WIPE_FS) gl.glUniform1i(gl.glGetUniformLocation(prog, "u_old"), 1);
+    return prog;
+}
 
-    s->wall_wipe_prog = prog;
-    s->wall_quad_vbo = vbo;
-    s->wall_wipe_u_old = gl.glGetUniformLocation(prog, "u_old");
-    s->wall_wipe_u_blur = gl.glGetUniformLocation(prog, "u_blur");
-    s->wall_wipe_u_new = gl.glGetUniformLocation(prog, "u_new");
-    s->wall_wipe_u_wipe = gl.glGetUniformLocation(prog, "u_wipe");
-    s->wall_wipe_u_focus = gl.glGetUniformLocation(prog, "u_focus");
+static int ensure_wall_wipe_program(Shared *s)
+{
+    if (!s->wall_copy_prog) s->wall_copy_prog = wall_program(WALL_COPY_FS, &s->wall_copy_edges);
+    if (!s->wall_wipe_prog) s->wall_wipe_prog = wall_program(WALL_WIPE_FS, &s->wall_wipe_edges);
+    if (!s->wall_copy_prog || !s->wall_wipe_prog) return 0;
+    if (s->wall_quad_vbo) return 1;
+    static const float quad[] = { 0,0, 1,0, 1,1, 0,1 };
+    gl.glGenBuffers(1, &s->wall_quad_vbo);
+    if (!s->wall_quad_vbo) return 0;
+    gl.glBindBuffer(GL_ARRAY_BUFFER, s->wall_quad_vbo);
+    gl.glBufferData(GL_ARRAY_BUFFER, sizeof(quad), quad, GL_STATIC_DRAW);
     return 1;
 }
 
@@ -1919,105 +1905,6 @@ static void bgra_to_rgba_rows(const uint8_t *src, uint8_t *dst, size_t nbytes)
         dst[i + 2] = src[i + 0];
         dst[i + 3] = 255;
     }
-}
-
-#define WALL_BLUR_W 256u
-#define WALL_BLUR_H 192u
-
-static void box_blur_h(const uint8_t *src, uint8_t *dst, uint32_t w, uint32_t h, int r)
-{
-    uint32_t div = (uint32_t)(2 * r + 1);
-    for (uint32_t y = 0; y < h; ++y) {
-        const uint8_t *row = src + (size_t)y * w * 4;
-        uint8_t *out = dst + (size_t)y * w * 4;
-        uint32_t s0 = 0, s1 = 0, s2 = 0;
-        for (int k = -r; k <= r; ++k) {
-            int sx = k < 0 ? 0 : (k >= (int)w ? (int)w - 1 : k);
-            const uint8_t *p = row + (size_t)sx * 4;
-            s0 += p[0]; s1 += p[1]; s2 += p[2];
-        }
-        for (uint32_t x = 0; x < w; ++x) {
-            out[x * 4 + 0] = (uint8_t)(s0 / div);
-            out[x * 4 + 1] = (uint8_t)(s1 / div);
-            out[x * 4 + 2] = (uint8_t)(s2 / div);
-            out[x * 4 + 3] = 255;
-            int rm = (int)x - r; if (rm < 0) rm = 0;
-            int ad = (int)x + r + 1; if (ad >= (int)w) ad = (int)w - 1;
-            const uint8_t *pr = row + (size_t)rm * 4;
-            const uint8_t *pa = row + (size_t)ad * 4;
-            s0 += pa[0] - pr[0]; s1 += pa[1] - pr[1]; s2 += pa[2] - pr[2];
-        }
-    }
-}
-
-static void box_blur_v(const uint8_t *src, uint8_t *dst, uint32_t w, uint32_t h, int r)
-{
-    uint32_t div = (uint32_t)(2 * r + 1);
-    size_t stride = (size_t)w * 4;
-    for (uint32_t x = 0; x < w; ++x) {
-        uint32_t s0 = 0, s1 = 0, s2 = 0;
-        for (int k = -r; k <= r; ++k) {
-            int sy = k < 0 ? 0 : (k >= (int)h ? (int)h - 1 : k);
-            const uint8_t *p = src + (size_t)sy * stride + (size_t)x * 4;
-            s0 += p[0]; s1 += p[1]; s2 += p[2];
-        }
-        for (uint32_t y = 0; y < h; ++y) {
-            uint8_t *o = dst + (size_t)y * stride + (size_t)x * 4;
-            o[0] = (uint8_t)(s0 / div);
-            o[1] = (uint8_t)(s1 / div);
-            o[2] = (uint8_t)(s2 / div);
-            o[3] = 255;
-            int rm = (int)y - r; if (rm < 0) rm = 0;
-            int ad = (int)y + r + 1; if (ad >= (int)h) ad = (int)h - 1;
-            const uint8_t *pr = src + (size_t)rm * stride + (size_t)x * 4;
-            const uint8_t *pa = src + (size_t)ad * stride + (size_t)x * 4;
-            s0 += pa[0] - pr[0]; s1 += pa[1] - pr[1]; s2 += pa[2] - pr[2];
-        }
-    }
-}
-
-static void upload_wall_blur_tex(Shared *s, const uint8_t *src, uint32_t sw, uint32_t sh)
-{
-    size_t nbytes = (size_t)WALL_BLUR_W * WALL_BLUR_H * 4;
-    uint8_t *buf_a = malloc(nbytes);
-    uint8_t *buf_b = malloc(nbytes);
-    if (!buf_a || !buf_b) { free(buf_a); free(buf_b); return; }
-    for (uint32_t y = 0; y < WALL_BLUR_H; ++y) {
-        uint32_t sy = (uint32_t)(((uint64_t)y * sh) / WALL_BLUR_H);
-        if (sy >= sh) sy = sh - 1;
-        const uint8_t *srow = src + (size_t)sy * sw * 4;
-        uint8_t *drow = buf_a + (size_t)y * WALL_BLUR_W * 4;
-        for (uint32_t x = 0; x < WALL_BLUR_W; ++x) {
-            uint32_t sx = (uint32_t)(((uint64_t)x * sw) / WALL_BLUR_W);
-            if (sx >= sw) sx = sw - 1;
-            const uint8_t *p = srow + (size_t)sx * 4;
-            if (s->has_bgra) {
-                drow[x * 4 + 0] = p[0]; drow[x * 4 + 1] = p[1]; drow[x * 4 + 2] = p[2]; drow[x * 4 + 3] = 255;
-            } else {
-                drow[x * 4 + 0] = p[2]; drow[x * 4 + 1] = p[1]; drow[x * 4 + 2] = p[0]; drow[x * 4 + 3] = 255;
-            }
-        }
-    }
-    /* Two separable passes (r=4) on 256x192 -> smooth ~14 logical-px Gaussian frost in ~1 ms */
-    box_blur_h(buf_a, buf_b, WALL_BLUR_W, WALL_BLUR_H, 4);
-    box_blur_v(buf_b, buf_a, WALL_BLUR_W, WALL_BLUR_H, 4);
-    box_blur_h(buf_a, buf_b, WALL_BLUR_W, WALL_BLUR_H, 4);
-    box_blur_v(buf_b, buf_a, WALL_BLUR_W, WALL_BLUR_H, 4);
-    free(buf_b);
-
-    if (!s->wall_blur_tex) gl.glGenTextures(1, &s->wall_blur_tex);
-    if (s->wall_blur_tex) {
-        GLenum fmt = s->has_bgra ? GL_BGRA_EXT : GL_RGBA;
-        gl.glActiveTexture(GL_TEXTURE0);
-        gl.glBindTexture(GL_TEXTURE_2D, s->wall_blur_tex);
-        gl.glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-        gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        gl.glTexImage2D(GL_TEXTURE_2D, 0, (int)fmt, (int)WALL_BLUR_W, (int)WALL_BLUR_H, 0, fmt, GL_UNSIGNED_BYTE, buf_a);
-    }
-    free(buf_a);
 }
 
 int32_t omarchy_gl_wall_begin_transition(uint64_t win, int32_t fd, uint32_t w, uint32_t h, int32_t animate)
@@ -2033,115 +1920,46 @@ int32_t omarchy_gl_wall_begin_transition(uint64_t win, int32_t fd, uint32_t w, u
     const uint8_t *src = mmap(NULL, len, PROT_READ, MAP_PRIVATE, fd, 0);
     if (src == MAP_FAILED) return 0;
 
-    if (s->wall_stage_tex) {
-        gl.glDeleteTextures(1, &s->wall_stage_tex);
-        s->wall_stage_tex = s->wall_stage_w = s->wall_stage_h = 0;
+    // A superseded wipe never needs three resident Retina textures.
+    if (window->wall_old_tex) {
+        gl.glDeleteTextures(1, &window->wall_old_tex);
+        window->wall_old_tex = 0;
     }
-    if (animate && s->wall_cur_tex) {
-        if (s->wall_old_tex) gl.glDeleteTextures(1, &s->wall_old_tex);
-        s->wall_old_tex = s->wall_cur_tex;
-        s->wall_old_w = s->wall_cur_w;
-        s->wall_old_h = s->wall_cur_h;
-        s->wall_cur_tex = 0;
-    } else if (s->wall_old_tex) {
-        gl.glDeleteTextures(1, &s->wall_old_tex);
-        s->wall_old_tex = s->wall_old_w = s->wall_old_h = 0;
-    }
-
-    if (!s->wall_cur_tex) gl.glGenTextures(1, &s->wall_cur_tex);
-    if (!s->wall_cur_tex) { munmap((void *)src, len); return 0; }
+    GLuint tex = 0;
+    gl.glGenTextures(1, &tex);
+    if (!tex) { munmap((void *)src, len); return 0; }
     gl.glActiveTexture(GL_TEXTURE0);
-    gl.glBindTexture(GL_TEXTURE_2D, s->wall_cur_tex);
+    gl.glBindTexture(GL_TEXTURE_2D, tex);
     gl.glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
 
     if (s->has_bgra) {
         gl.glTexImage2D(GL_TEXTURE_2D, 0, GL_BGRA_EXT, (int)w, (int)h, 0, GL_BGRA_EXT, GL_UNSIGNED_BYTE, src);
     } else {
         uint8_t *tmp = malloc(len);
-        if (!tmp) { munmap((void *)src, len); return 0; }
+        if (!tmp) { gl.glDeleteTextures(1, &tex); munmap((void *)src, len); return 0; }
         bgra_to_rgba_rows(src, tmp, len);
         gl.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (int)w, (int)h, 0, GL_RGBA, GL_UNSIGNED_BYTE, tmp);
         free(tmp);
     }
-    if (animate && s->wall_old_tex) {
-        upload_wall_blur_tex(s, src, w, h);
-    } else if (s->wall_blur_tex) {
-        gl.glDeleteTextures(1, &s->wall_blur_tex);
-        s->wall_blur_tex = 0;
-    }
     munmap((void *)src, len);
-    if (debug_errors && gl.glGetError()) return 0;
-    s->wall_cur_w = w;
-    s->wall_cur_h = h;
+    if (gl.glGetError()) {
+        gl.glDeleteTextures(1, &tex);
+        return 0;
+    }
+    if (animate) window->wall_old_tex = window->wall_cur_tex;
+    else if (window->wall_cur_tex) gl.glDeleteTextures(1, &window->wall_cur_tex);
+    window->wall_cur_tex = tex;
     return 1;
 }
 
-int32_t omarchy_gl_wall_upload_band(uint64_t win, int32_t fd, uint32_t w, uint32_t h,
-                                    uint32_t band, uint32_t total_bands)
+static void wall_quad(int edges, float left_top, float right_top, float left_bottom, float right_bottom)
 {
-    Window *window = PTR(win);
-    if (!window || !valid_size(w, h) || SIZE_MAX / 4 / w < h || fd < 0 || !total_bands || band >= total_bands)
-        return 0;
-    Shared *s = window->shared;
-    if (!make_current(window)) return 0;
-
-    size_t len = (size_t)w * h * 4;
-    struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size < (off_t)len) return 0;
-    const uint8_t *src = mmap(NULL, len, PROT_READ, MAP_PRIVATE, fd, 0);
-    if (src == MAP_FAILED) return 0;
-
-    GLenum fmt = s->has_bgra ? GL_BGRA_EXT : GL_RGBA;
-    gl.glActiveTexture(GL_TEXTURE0);
-    if (band == 0 || !s->wall_stage_tex || s->wall_stage_w != w || s->wall_stage_h != h) {
-        if (!s->wall_stage_tex) gl.glGenTextures(1, &s->wall_stage_tex);
-        if (!s->wall_stage_tex) { munmap((void *)src, len); return 0; }
-        gl.glBindTexture(GL_TEXTURE_2D, s->wall_stage_tex);
-        gl.glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-        gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        gl.glTexImage2D(GL_TEXTURE_2D, 0, (int)fmt, (int)w, (int)h, 0, fmt, GL_UNSIGNED_BYTE, NULL);
-        s->wall_stage_w = w;
-        s->wall_stage_h = h;
-    } else {
-        gl.glBindTexture(GL_TEXTURE_2D, s->wall_stage_tex);
-        gl.glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    }
-
-    uint32_t y0 = (uint32_t)(((uint64_t)h * band) / total_bands);
-    uint32_t y1 = (uint32_t)(((uint64_t)h * (band + 1)) / total_bands);
-    uint32_t bh = y1 - y0;
-    if (bh > 0) {
-        const uint8_t *band_src = src + (size_t)y0 * w * 4;
-        if (s->has_bgra) {
-            gl.glTexSubImage2D(GL_TEXTURE_2D, 0, 0, (int)y0, (int)w, (int)bh, GL_BGRA_EXT, GL_UNSIGNED_BYTE, band_src);
-        } else {
-            size_t bbytes = (size_t)bh * w * 4;
-            uint8_t *tmp = malloc(bbytes);
-            if (!tmp) { munmap((void *)src, len); return 0; }
-            bgra_to_rgba_rows(band_src, tmp, bbytes);
-            gl.glTexSubImage2D(GL_TEXTURE_2D, 0, 0, (int)y0, (int)w, (int)bh, GL_RGBA, GL_UNSIGNED_BYTE, tmp);
-            free(tmp);
-        }
-    }
-    munmap((void *)src, len);
-    if (debug_errors && gl.glGetError()) return 0;
-
-    if (band + 1 == total_bands) {
-        if (s->wall_cur_tex) gl.glDeleteTextures(1, &s->wall_cur_tex);
-        s->wall_cur_tex = s->wall_stage_tex;
-        s->wall_cur_w = s->wall_stage_w;
-        s->wall_cur_h = s->wall_stage_h;
-        s->wall_stage_tex = s->wall_stage_w = s->wall_stage_h = 0;
-        return 2;
-    }
-    return 1;
+    gl.glUniform4f(edges, left_top, right_top, left_bottom, right_bottom);
+    gl.glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, (const void *)0);
 }
 
 int32_t omarchy_gl_wall_present(uint64_t win, float progress, float slant)
@@ -2149,7 +1967,7 @@ int32_t omarchy_gl_wall_present(uint64_t win, float progress, float slant)
     Window *w = PTR(win);
     if (!w || !w->width || !w->height) return 0;
     Shared *s = w->shared;
-    if (!s->wall_cur_tex || !make_current(w) || !ensure_wall_wipe_program(s)) return 0;
+    if (!w->wall_cur_tex || !make_current(w) || !ensure_wall_wipe_program(s)) return 0;
 
     gl.glViewport(0, 0, (int)w->width, (int)w->height);
     gl.glDisable(GL_SCISSOR_TEST);
@@ -2158,94 +1976,61 @@ int32_t omarchy_gl_wall_present(uint64_t win, float progress, float slant)
     gl.glDisable(GL_CULL_FACE);
     gl.glColorMask(1, 1, 1, 1);
 
-    gl.glUseProgram(s->wall_wipe_prog);
-    GLuint tex_blur = (s->wall_blur_tex && progress < 1.0f) ? s->wall_blur_tex : s->wall_cur_tex;
-    GLuint tex_old = (s->wall_old_tex && progress < 0.62f) ? s->wall_old_tex : tex_blur;
-    gl.glActiveTexture(GL_TEXTURE0);
-    gl.glBindTexture(GL_TEXTURE_2D, tex_old);
-    gl.glUniform1i(s->wall_wipe_u_old, 0);
-    gl.glActiveTexture(GL_TEXTURE1);
-    gl.glBindTexture(GL_TEXTURE_2D, tex_blur);
-    gl.glUniform1i(s->wall_wipe_u_blur, 1);
-    gl.glActiveTexture(GL_TEXTURE2);
-    gl.glBindTexture(GL_TEXTURE_2D, s->wall_cur_tex);
-    gl.glUniform1i(s->wall_wipe_u_new, 2);
-
-    float fw = (float)w->width, fh = (float)w->height;
-    float feather = fw * 0.055f;
-    if (feather < 4.0f) feather = 4.0f;
-    float inv_feather = 1.0f / feather;
-    float spread_out, spread_in, eg_out = 0.0f, eg_in = 0.0f;
-    if (!s->wall_old_tex || progress >= 1.0f) {
-        spread_out = fw + fh + 64.0f;
-        spread_in = fw + fh + 64.0f;
-    } else {
-        float p = progress < 0.0f ? 0.0f : progress;
-        float half_span = fw * 0.5f + slant * fh * 0.5f + 4.0f;
-        /* Outer split (0.00 -> 0.613): old theme parts to frosted blur (cubic-out) */
-        float u_out = p / 0.613f;
-        if (u_out > 1.0f) u_out = 1.0f;
-        float inv_o = 1.0f - u_out;
-        float e_out = 1.0f - inv_o * inv_o * inv_o;
-        spread_out = half_span * e_out;
-        if (spread_out > 1.0f && u_out < 0.995f) {
-            float u2 = u_out * u_out;
-            eg_out = 1.0f - u2 * u2;
-        }
-        /* Inner focus push (0.226 -> 1.00): sharp full-res widens from middle, pushing blur outward */
-        float u_in = (p - 0.226f) / 0.774f;
-        if (u_in < 0.0f) u_in = 0.0f;
-        if (u_in > 1.0f) u_in = 1.0f;
-        float e_in = u_in * u_in * (3.0f - 2.0f * u_in);
-        spread_in = -feather + (half_span + 2.0f * feather) * e_in;
-        if (u_in > 0.01f && u_in < 0.99f) eg_in = 4.0f * u_in * (1.0f - u_in);
-    }
-    gl.glUniform4f(s->wall_wipe_u_wipe, spread_out, slant, fw, fh);
-    gl.glUniform4f(s->wall_wipe_u_focus, spread_in, eg_out, eg_in, inv_feather);
-
     gl.glBindBuffer(GL_ARRAY_BUFFER, s->wall_quad_vbo);
     gl.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, s->quad_ebo);
     gl.glEnableVertexAttribArray(0);
-    gl.glEnableVertexAttribArray(1);
+    gl.glDisableVertexAttribArray(1);
     gl.glDisableVertexAttribArray(2);
     gl.glDisableVertexAttribArray(3);
     gl.glDisableVertexAttribArray(4);
-    gl.glVertexAttribPointer(0, 2, GL_FLOAT, 0, 16, (const void *)0);
-    gl.glVertexAttribPointer(1, 2, GL_FLOAT, 0, 16, (const void *)8);
-    gl.glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, (const void *)0);
-    gl.glActiveTexture(GL_TEXTURE0);
+    gl.glVertexAttribPointer(0, 2, GL_FLOAT, 0, 8, (const void *)0);
 
+    gl.glUseProgram(s->wall_copy_prog);
+    gl.glActiveTexture(GL_TEXTURE0);
+    if (!w->wall_old_tex || progress >= 1.0f || progress <= 0.0f) {
+        GLuint tex = progress <= 0.0f && w->wall_old_tex ? w->wall_old_tex : w->wall_cur_tex;
+        gl.glBindTexture(GL_TEXTURE_2D, tex);
+        wall_quad(s->wall_copy_edges, 0, 1, 0, 1);
+    } else {
+        // Extend the outside edges past the viewport. Hardware clipping keeps
+        // the seam straight and exactly 28 physical pixels wide at the corners.
+        float tilt = slant * w->height / w->width;
+        float band = 28.0f / w->width;
+        float span = 1.0f + fabsf(tilt) + band;
+        float top = progress * span - band + fminf(tilt, 0.0f);
+        float bottom = top - tilt;
+        float right_top = top + band, right_bottom = bottom + band;
+        gl.glBindTexture(GL_TEXTURE_2D, w->wall_cur_tex);
+        wall_quad(s->wall_copy_edges, 1 - span, top, 1 - span, bottom);
+        gl.glBindTexture(GL_TEXTURE_2D, w->wall_old_tex);
+        wall_quad(s->wall_copy_edges, right_top, span, right_bottom, span);
+
+        gl.glUseProgram(s->wall_wipe_prog);
+        gl.glBindTexture(GL_TEXTURE_2D, w->wall_cur_tex);
+        gl.glActiveTexture(GL_TEXTURE1);
+        gl.glBindTexture(GL_TEXTURE_2D, w->wall_old_tex);
+        wall_quad(s->wall_wipe_edges, top, right_top, bottom, right_bottom);
+        gl.glActiveTexture(GL_TEXTURE0);
+    }
     return gl.eglSwapBuffers(w->display->egl, w->surface) ? 1 : 0;
 }
 
 void omarchy_gl_wall_finish_transition(uint64_t win)
 {
     Window *w = PTR(win);
-    if (!w) return;
-    Shared *s = w->shared;
-    if ((s->wall_old_tex || s->wall_blur_tex) && make_current(w)) {
-        if (s->wall_old_tex) gl.glDeleteTextures(1, &s->wall_old_tex);
-        if (s->wall_blur_tex) gl.glDeleteTextures(1, &s->wall_blur_tex);
-    }
-    s->wall_old_tex = s->wall_old_w = s->wall_old_h = 0;
-    s->wall_blur_tex = 0;
+    if (!w || !w->wall_old_tex || !make_current(w)) return;
+    gl.glDeleteTextures(1, &w->wall_old_tex);
+    w->wall_old_tex = 0;
 }
 
 void omarchy_gl_wall_destroy_textures(uint64_t win)
 {
     Window *w = PTR(win);
-    if (!w) return;
-    Shared *s = w->shared;
-    if (make_current(w)) {
-        if (s->wall_cur_tex) gl.glDeleteTextures(1, &s->wall_cur_tex);
-        if (s->wall_old_tex) gl.glDeleteTextures(1, &s->wall_old_tex);
-        if (s->wall_stage_tex) gl.glDeleteTextures(1, &s->wall_stage_tex);
-        if (s->wall_blur_tex) gl.glDeleteTextures(1, &s->wall_blur_tex);
-    }
-    s->wall_cur_tex = s->wall_old_tex = s->wall_stage_tex = s->wall_blur_tex = 0;
-    s->wall_cur_w = s->wall_cur_h = s->wall_old_w = s->wall_old_h = s->wall_stage_w = s->wall_stage_h = 0;
+    if (!w || !make_current(w)) return;
+    omarchy_gl_wall_finish_transition(win);
+    if (w->wall_cur_tex) gl.glDeleteTextures(1, &w->wall_cur_tex);
+    w->wall_cur_tex = 0;
 }
-
 
 /* -------------------------------------------------------------------------
  * Wave 13.5: Blood-Hex orb_wrap_optics Liquid Glass Rim GLES2 Overlay

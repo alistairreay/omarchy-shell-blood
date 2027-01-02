@@ -748,7 +748,7 @@ static int jpeg_decode_ex(Image *im, const byte *data, size_t n, u32 tw, u32 th,
         memset(&j, 0, sizeof(j));
         ok = jpeg_read(80, im, data, n, &j);
     }
-    if (ok && direct_out && im->rgba && im->w == tw && im->h == th && !im->bgra) {
+    if (ok && want_rgba && direct_out && im->rgba && im->w == tw && im->h == th && !im->bgra) {
         memcpy(direct_out, im->rgba, pixels(tw, th));
         free(im->rgba);
         im->rgba = NULL;
@@ -1843,77 +1843,14 @@ static int omwall_read_header(int fd, u32 w, u32 h, OmWallHeader *hdr, off_t *fi
     return 1;
 }
 
-int32_t omarchy_img_load_omwall_fast(const byte *path, size_t len, u32 w, u32 h,
-                                     int32_t *out_fds, size_t fds_len,
-                                     u32 *out_meta, size_t meta_len)
+static int omarchy_img_decode_omwall_full(int fd, const OmWallHeader *hdr)
 {
-    if (!out_fds || fds_len < 2 || !out_meta || meta_len < 6) return 0;
-    out_fds[0] = -1; out_fds[1] = -1;
-    char cache_path[PATH_MAX];
-    if (!omwall_resolve(path, len, w, h, cache_path)) return 0;
-    int fd = open(cache_path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return 0;
-    OmWallHeader hdr;
-    if (!omwall_read_header(fd, w, h, &hdr, NULL)) { close(fd); return 0; }
-
-    byte *blur_dst = NULL;
-    size_t blur_total = (size_t)BAR_BLUR_BYTES * 2;
-    int blur_fd = map_frame(blur_total, &blur_dst);
-    byte *fast_dst = NULL;
-    int fast_fd = map_frame(hdr.fast_len, &fast_dst);
-    if (blur_fd < 0 || fast_fd < 0) {
-        if (blur_fd >= 0) { munmap(blur_dst, blur_total); close(blur_fd); }
-        if (fast_fd >= 0) { munmap(fast_dst, hdr.fast_len); close(fast_fd); }
-        close(fd);
-        return 0;
-    }
-
-    int ok = pread_all(fd, blur_dst, BAR_BLUR_BYTES, (off_t)hdr.top_blur_off)
-          && pread_all(fd, blur_dst + BAR_BLUR_BYTES, BAR_BLUR_BYTES, (off_t)hdr.bot_blur_off)
-          && pread_all(fd, fast_dst, hdr.fast_len, (off_t)hdr.fast_off);
-    close(fd);
-    if (!ok) {
-        munmap(blur_dst, blur_total); close(blur_fd);
-        munmap(fast_dst, hdr.fast_len); close(fast_fd);
-        return 0;
-    }
-
-    u32 top_rgb = 0, bot_rgb = 0, top_luma = 0, bot_luma = 0;
-    strip_rgb_luma(blur_dst, &top_rgb, &top_luma);
-    strip_rgb_luma(blur_dst + BAR_BLUR_BYTES, &bot_rgb, &bot_luma);
-
-    if (munmap(blur_dst, blur_total) != 0 || munmap(fast_dst, hdr.fast_len) != 0) {
-        close(blur_fd); close(fast_fd);
-        return 0;
-    }
-
-    out_fds[0] = fast_fd;
-    out_fds[1] = blur_fd;
-    out_meta[0] = hdr.fast_w;
-    out_meta[1] = hdr.fast_h;
-    out_meta[2] = top_rgb;
-    out_meta[3] = bot_rgb;
-    out_meta[4] = top_luma;
-    out_meta[5] = bot_luma;
-    return 1;
-}
-
-int32_t omarchy_img_decode_omwall_full(const byte *path, size_t len, u32 w, u32 h)
-{
+    u32 w = hdr->full_w, h = hdr->full_h;
     size_t out_size = pixels(w, h);
-    if (!out_size) return -1;
-    char cache_path[PATH_MAX];
-    if (!omwall_resolve(path, len, w, h, cache_path)) return -1;
-    int fd = open(cache_path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return -1;
-    OmWallHeader hdr;
-    if (!omwall_read_header(fd, w, h, &hdr, NULL) || hdr.jpeg_len > 32u * 1024u * 1024u) {
-        close(fd); return -1;
-    }
-    byte *jpg = malloc(hdr.jpeg_len);
-    if (!jpg) { close(fd); return -1; }
-    int ok = pread_all(fd, jpg, hdr.jpeg_len, (off_t)hdr.jpeg_off);
-    close(fd);
+    if (!out_size || hdr->jpeg_len > 32u * 1024u * 1024u) return -1;
+    byte *jpg = malloc(hdr->jpeg_len);
+    if (!jpg) return -1;
+    int ok = pread_all(fd, jpg, hdr->jpeg_len, (off_t)hdr->jpeg_off);
     if (!ok) { free(jpg); return -1; }
 
     byte *dst = NULL;
@@ -1921,7 +1858,7 @@ int32_t omarchy_img_decode_omwall_full(const byte *path, size_t len, u32 w, u32 
     if (out_fd < 0) { free(jpg); return -1; }
 
     Image im = {0};
-    int dec_ok = jpeg_decode_ex(&im, jpg, hdr.jpeg_len, w, h, 0, dst);
+    int dec_ok = jpeg_decode_ex(&im, jpg, hdr->jpeg_len, w, h, 0, dst);
     free(jpg);
     if (dec_ok && im.rgba) {
         int rc = cover(im.rgba, pixels(im.w, im.h), im.w, im.h, dst, out_size, w, h, im.bgra ? 0 : 2);
@@ -1933,4 +1870,37 @@ int32_t omarchy_img_decode_omwall_full(const byte *path, size_t len, u32 w, u32 
         return -1;
     }
     return out_fd;
+}
+
+int32_t omarchy_img_load_omwall_full_with_bars(const byte *path, size_t len, u32 w, u32 h,
+                                              int32_t *out_fds, size_t fds_len,
+                                              u32 *stats, size_t stats_len)
+{
+    if (!out_fds || fds_len < 2 || !stats || stats_len < 4) return 0;
+    out_fds[0] = out_fds[1] = -1;
+    char cache_path[PATH_MAX];
+    if (!omwall_resolve(path, len, w, h, cache_path)) return 0;
+    int fd = open(cache_path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    OmWallHeader hdr;
+    if (!omwall_read_header(fd, w, h, &hdr, NULL)) { close(fd); return 0; }
+
+    byte *bars = NULL;
+    size_t size = 2 * BAR_BLUR_BYTES;
+    int bar_fd = map_frame(size, &bars);
+    if (bar_fd < 0) { close(fd); return 0; }
+    int ok = pread_all(fd, bars, BAR_BLUR_BYTES, hdr.top_blur_off)
+          && pread_all(fd, bars + BAR_BLUR_BYTES, BAR_BLUR_BYTES, hdr.bot_blur_off);
+    if (ok) {
+        strip_rgb_luma(bars, &stats[0], &stats[2]);
+        strip_rgb_luma(bars + BAR_BLUR_BYTES, &stats[1], &stats[3]);
+    }
+    if (munmap(bars, size) != 0 || !ok) { close(bar_fd); close(fd); return 0; }
+
+    int full_fd = omarchy_img_decode_omwall_full(fd, &hdr);
+    close(fd);
+    if (full_fd < 0) { close(bar_fd); return 0; }
+    out_fds[0] = full_fd;
+    out_fds[1] = bar_fd;
+    return 1;
 }
