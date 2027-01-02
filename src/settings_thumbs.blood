@@ -1,9 +1,12 @@
 namespace omarchy_shell
 
-priv const THUMB_W: u32 = 320
-priv const THUMB_H: u32 = 240
-priv const THUMB_BYTES: u64 = 307200
-priv const THUMB_SLOTS: u64 = 64
+// Full-Retina card thumbnails: 640x480 covers the largest Settings card 1:1 in
+// physical pixels (~490x322 px landscape). 32 slots x 1.23 MB = ~39 MB of GL
+// texture memory while Settings is open, released to 0 on close.
+priv const THUMB_W: u32 = 640
+priv const THUMB_H: u32 = 480
+priv const THUMB_BYTES: u64 = 1228800
+priv const THUMB_SLOTS: u64 = 32
 priv const THUMB_MAX_INFLIGHT: u32 = 4
 
 priv struct ThumbJob {
@@ -111,33 +114,31 @@ priv fn thumb_append_icons(a: SettingsState, mut list: Vec<str>, mut seen: std.S
     for p in a.icon_previews { thumb_push_unique(mut list, mut seen, p.clone()) }
 }
 
-// Prioritize visible active-page paths first, then prefetch other tabs into spare slots
-// of the 64-slot pool (23 themes + 3 icons + up to 38 wallpapers fit simultaneously).
+// Visible active-page paths come first, then other tabs prefetch into the 32-slot
+// pool. The list is capped at THUMB_SLOTS and the whole wanted set is protected
+// from eviction, so only slots holding unwanted paths are reclaimed. That keeps
+// prefetch entries from evicting each other forever (reload thrash).
 priv fn thumb_desired_paths(a: SettingsState) -> (Vec<str>, std.Set<str>) {
     let list: Vec<str> = []
     let seen = std.Set.new<str>()
-    let primary = std.Set.new<str>()
     match a.page {
         .Background => {
             thumb_append_bgs(a, mut list, mut seen)
-            for p in list { let _ = primary.insert(p.clone()) }
             thumb_append_themes(a, mut list, mut seen)
             thumb_append_icons(a, mut list, mut seen)
         },
         .Appearance => {
             thumb_append_icons(a, mut list, mut seen)
-            for p in list { let _ = primary.insert(p.clone()) }
             thumb_append_themes(a, mut list, mut seen)
             thumb_append_bgs(a, mut list, mut seen)
         },
         _ => {
             thumb_append_themes(a, mut list, mut seen)
-            for p in list { let _ = primary.insert(p.clone()) }
             thumb_append_bgs(a, mut list, mut seen)
             thumb_append_icons(a, mut list, mut seen)
         },
     }
-    (move list, move primary)
+    (move list, move seen)
 }
 
 priv fn thumb_alloc_slot(a: SettingsState, protect: std.Set<str>, busy_slots: Vec<u32>) -> Option<u32> {
@@ -185,7 +186,7 @@ priv fn thumb_accept(mut s: Shell, move result: ThumbResult) -> bool needs { GlS
 }
 
 // Pipeline up to 4 thumbnail decodes/uploads per frame and preload as soon as
-// Settings opens. Retain the 64-slot GL pool across tab switches; release on close.
+// Settings opens. Retain the 32-slot GL pool across tab switches; release on close.
 priv fn thumb_update(mut s: Shell,mut worker: SettingsThumbWorker) needs { GlSys } {
     let active = shell_has(s,.Settings) && thumb_window(s) != 0
     if !active && worker.gen == s.model.settings.thumb_gen {
@@ -225,13 +226,13 @@ priv fn thumb_update(mut s: Shell,mut worker: SettingsThumbWorker) needs { GlSys
     }
     if !active { return }
     thumb_ensure_slots(mut s.model.settings)
-    let (desired, primary) = thumb_desired_paths(s.model.settings)
+    let (desired, wanted) = thumb_desired_paths(s.model.settings)
     for path in desired {
         if worker.in_flight >= THUMB_MAX_INFLIGHT { break }
         if s.model.settings.thumb_path_map.contains(path)
             || s.model.settings.thumb_failed.contains(path)
             || worker.inflight_paths.contains(path) { continue }
-        let .Some(slot) = thumb_alloc_slot(s.model.settings, primary, worker.inflight_slots) else { break }
+        let .Some(slot) = thumb_alloc_slot(s.model.settings, wanted, worker.inflight_slots) else { break }
         let job = ThumbJob { gen, slot, path: path.clone() }
         if worker.jobs.try_send(move job).is_ok() {
             worker.in_flight += 1
