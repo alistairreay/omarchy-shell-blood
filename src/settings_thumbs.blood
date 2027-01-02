@@ -40,7 +40,7 @@ priv fn thumb_run(ep: ThumbEndpoints) needs { ImgSys,OsSys } {
 
 priv fn settings_visible(s: Shell,page: SettingsPage) -> bool {
     shell_has(s,.Settings) && s.model.settings.page == page &&
-        !settings_list(s.model,settings_card(s.model,s.model.home.w,s.model.home.h))
+        !settings_list(s.model,settings_host_card(s))
 }
 
 priv fn thumb_window(s: Shell) -> u64 {
@@ -194,7 +194,7 @@ priv fn thumb_update(mut s: Shell,mut worker: SettingsThumbWorker) needs { GlSys
         thumb_reset(mut s)
     }
     if active && settings_visible(s,.Background) {
-        let pane = settings_pane(settings_card(s.model,s.model.home.w,s.model.home.h))
+        let pane = settings_pane(settings_host_card(s))
         let cols = settings_cols(.Background,pane)
         let step = wallpaper_height(settings_body(s.model,pane),cols)+12.0
         let first = (std.f32.max(0.0,s.model.settings.scroll_y-70.0)/step).to_u64()*cols

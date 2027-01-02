@@ -51,6 +51,7 @@ priv fn output_logical(o: OutputInfo) -> (u32, u32) {
 priv enum SurfaceRole {
     Layer { proxy: u64 },
     SessionLock { proxy: u64 },
+    XdgToplevel { xdg_surface: u64, toplevel: u64, decoration: u64 },
 }
 
 priv fn empty_toast_size() -> (u32,u32) { (0,0) }
@@ -182,6 +183,10 @@ priv struct Shell {
     priv registry: u64,
     priv compositor: u64 = 0,
     priv layers: u64 = 0,
+    priv xdg_wm_base: u64 = 0,
+    priv xdg_wm_base_name: u32 = 0,
+    priv xdg_decoration_mgr: u64 = 0,
+    priv xdg_decoration_mgr_name: u32 = 0,
     priv shm: u64 = 0,
     priv viewporter: u64 = 0,
     priv viewporter_name: u32 = 0,
@@ -260,6 +265,58 @@ priv struct Shell {
     priv perf_frames: Vec<u64> = [],
 }
 
+priv fn host_is_xdg(h: Host) -> bool {
+    h.role is .XdgToplevel { .. }
+}
+
+priv fn settings_is_xdg(s: Shell) -> bool {
+    s.hosts.any { h => h.kind == .Settings && host_is_xdg(h) }
+}
+
+priv fn settings_is_layer_overlay(s: Shell) -> bool {
+    s.hosts.any { h => h.kind == .Settings && !host_is_xdg(h) }
+}
+
+priv fn settings_is_active(s: Shell) -> bool {
+    if !shell_has(s, .Settings) { return false }
+    if toplevel_find_settings(s.toplevels) is .Some((_, state)) {
+        return (state & 2) == 0 && (state & 4) != 0
+    }
+    s.hosts.any { h => h.kind == .Settings && h.id == s.input.focus }
+}
+
+priv fn settings_is_minimized(s: Shell) -> bool {
+    if !settings_is_xdg(s) { return false }
+    if toplevel_find_settings(s.toplevels) is .Some((_, state)) {
+        return (state & 2) != 0
+    }
+    false
+}
+
+priv fn settings_activate_existing(s: Shell) -> bool needs { WlSys } {
+    let (handle, state) = toplevel_find_settings(s.toplevels) ?? return false
+    if (state & 2) != 0 { WlSys.toplevel_set_minimized(c_u64(handle), 0) }
+    if s.seat != 0 { WlSys.toplevel_activate(c_u64(handle), c_u64(s.seat)) }
+    if s.display != 0 { let _ = WlSys.flush(c_u64(s.display)) }
+    true
+}
+
+priv fn settings_host_card(s: Shell) -> Rect {
+    for h in s.hosts {
+        if h.kind != .Settings { continue }
+        if h.configured is .Some((cw, ch)) && cw > 0 && ch > 0 {
+            let full = host_is_xdg(h) || h.scrim.handle != 0
+            return settings_card_for(s.model, cw.to_f32(), ch.to_f32(), full)
+        }
+    }
+    settings_card(s.model, s.model.home.w, s.model.home.h)
+}
+
+priv fn settings_bounds_host(mut s: Shell) {
+    let card = settings_host_card(s)
+    settings_bounds_card(mut s.model, card)
+}
+
 priv fn shell_has(s: Shell, kind: SurfaceKind) -> bool {
     for h in s.hosts {
         if h.kind == kind { return true }
@@ -272,7 +329,7 @@ priv fn shell_panel(s: Shell) -> Option<SurfaceKind> {
         if h.kind is .Control | .Notif { return .Some(h.kind) }
     }
     for h in s.hosts {
-        if surface_kind_is_panel(h.kind) { return .Some(h.kind) }
+        if surface_kind_is_panel(h.kind) && !host_is_xdg(h) { return .Some(h.kind) }
     }
     .None
 }
@@ -329,7 +386,7 @@ priv fn settings_theme_reveal_cancel(mut s: Shell) needs { GlSys } {
 }
 
 priv fn settings_theme_reveal_begin(mut s: Shell, accent_rgb: u32) needs { GlSys, OsSys } {
-    if !shell_has(s, .Settings) || shell_reduce_motion_active(s.model.low_power, s.model.labwc_style) {
+    if !shell_has(s, .Settings) || settings_is_minimized(s) || shell_reduce_motion_active(s.model.low_power, s.model.labwc_style) {
         s.model.settings.theme_reveal_has_tap = false
         return
     }
@@ -455,6 +512,11 @@ priv fn destroy_host(mut h: Host) needs { WlSys, GlSys } {
     match h.role {
         .Layer(proxy) => WlSys.layer_destroy(c_u64(proxy)),
         .SessionLock(proxy) => WlSys.lock_surface_destroy(c_u64(proxy)),
+        .XdgToplevel { xdg_surface, toplevel, decoration } => {
+            if decoration != 0 { WlSys.xdg_decoration_destroy(c_u64(decoration)) }
+            if toplevel != 0 { WlSys.xdg_toplevel_destroy(c_u64(toplevel)) }
+            if xdg_surface != 0 { WlSys.xdg_surface_destroy(c_u64(xdg_surface)) }
+        },
     }
     WlSys.destroy_surface(c_u64(h.surface))
     destroy_scrim(h.scrim)
@@ -620,7 +682,8 @@ priv fn open_panel_host(mut s: Shell, kind: SurfaceKind) needs { WlSys, GlSys, O
         let compact = h.scrim.handle != 0
         let (w,height,_) = panel_dimensions(kind,s.model)
         let scale = output.scale.to_u32()
-        if h.output == output.name && compact == (s.shm != 0 && s.viewporter != 0)
+        if (kind != .Settings || s.xdg_wm_base == 0)
+            && h.output == output.name && compact == (s.shm != 0 && s.viewporter != 0)
             && (!compact || (h.renderer.phys_w == w*scale && h.renderer.phys_h == height*scale))
             && h.power_menu == s.model.power_menu && h.clock_panel == s.model.clock_panel
             && h.omarchy_menu == s.model.omarchy_menu.open && h.role is .Layer(proxy) {
@@ -714,10 +777,50 @@ priv fn configure_layer(layer_proxy: u64, surface: u64, kind: SurfaceKind, at_bo
     if commit { WlSys.surface_commit(c_u64(surface)) }
 }
 
+priv fn settings_should_maximize(m: Model) -> bool {
+    workspace_active_mode(m.workspaces) == .Windowed
+        && m.labwc_style.maximize_windows
+        && m.window_mode != .Floating
+}
+
+priv fn settings_xdg_default_size(m: Model) -> (u32, u32) {
+    let (pw, ph, _) = panel_dimensions(.Settings, m)
+    if !settings_should_maximize(m) && std.num.min(pw, ph) >= 600 {
+        return (std.num.min(pw, 880u32), std.num.min(ph, 620u32))
+    }
+    (pw, ph)
+}
+
+priv fn create_settings_xdg(s: Shell, surface: u64) -> Option<SurfaceRole> needs { WlSys } {
+    let xdg_surface = WlSys.xdg_wm_base_get_surface(c_u64(s.xdg_wm_base), c_u64(surface), c_u64(s.serial)).to_u64()
+    if xdg_surface == 0 { return .None }
+    let toplevel = WlSys.xdg_surface_get_toplevel(c_u64(xdg_surface), c_u64(s.serial)).to_u64()
+    if toplevel == 0 {
+        WlSys.xdg_surface_destroy(c_u64(xdg_surface))
+        return .None
+    }
+    WlSys.xdg_toplevel_set_app_id(c_u64(toplevel), std.bytes.of_str("org.omarchy.settings"))
+    WlSys.xdg_toplevel_set_title(c_u64(toplevel), std.bytes.of_str("Settings"))
+    WlSys.xdg_toplevel_set_min_size(c_u64(toplevel), 360, 400)
+    let decoration = 0u64
+    if s.xdg_decoration_mgr != 0 {
+        decoration = WlSys.xdg_decoration_get_toplevel(c_u64(s.xdg_decoration_mgr), c_u64(toplevel)).to_u64()
+        if decoration != 0 {
+            WlSys.xdg_decoration_set_mode(c_u64(decoration), WL_XDG_DECORATION_CLIENT_SIDE)
+        }
+    }
+    if settings_should_maximize(s.model) {
+        WlSys.xdg_toplevel_set_maximized(c_u64(toplevel))
+    }
+    WlSys.surface_commit(c_u64(surface))
+    .Some(.XdgToplevel { xdg_surface, toplevel, decoration })
+}
+
 priv fn create_host(mut s: Shell, kind: SurfaceKind, index: u64) needs { WlSys } {
     if !s.failure.is_empty() { return }
     let output = s.outputs[index]
-    let scrim = if kind is .Control | .Settings | .Notif { create_scrim(mut s,output.proxy,kind) } else { PanelScrim {} }
+    let use_xdg = kind == .Settings && s.xdg_wm_base != 0
+    let scrim = if (kind is .Control | .Notif) || (kind == .Settings && !use_xdg) { create_scrim(mut s,output.proxy,kind) } else { PanelScrim {} }
     let surface = WlSys.create_surface(c_u64(s.compositor)).to_u64()
     if surface == 0 {
         destroy_scrim(scrim)
@@ -726,20 +829,30 @@ priv fn create_host(mut s: Shell, kind: SurfaceKind, index: u64) needs { WlSys }
     }
     if overlay_passthrough(kind) { WlSys.surface_set_empty_input_rect(c_u64(s.compositor),c_u64(surface)) }
     s.serial += 1
-    // A session lock surface cannot receive even an empty initial commit.
-    let session_role = kind == .Lock && s.session != 0
-    let proxy = if session_role {
-        WlSys.session_lock_get_surface(c_u64(s.session), c_u64(surface), c_u64(output.proxy), c_u64(s.serial)).to_u64()
+    let role: SurfaceRole = if use_xdg {
+        let .Some(r) = create_settings_xdg(s, surface) else {
+            WlSys.destroy_surface(c_u64(surface))
+            destroy_scrim(scrim)
+            s.failure = "Could not assign Wayland xdg_toplevel role"
+            return
+        }
+        r
     } else {
-        create_layer(s, kind, surface, output.proxy,scrim.handle != 0)
+        // A session lock surface cannot receive even an empty initial commit.
+        let session_role = kind == .Lock && s.session != 0
+        let proxy = if session_role {
+            WlSys.session_lock_get_surface(c_u64(s.session), c_u64(surface), c_u64(output.proxy), c_u64(s.serial)).to_u64()
+        } else {
+            create_layer(s, kind, surface, output.proxy,scrim.handle != 0)
+        }
+        if proxy == 0 {
+            WlSys.destroy_surface(c_u64(surface))
+            destroy_scrim(scrim)
+            s.failure = "Could not assign Wayland surface role"
+            return
+        }
+        if session_role { .SessionLock(proxy) } else { .Layer(proxy) }
     }
-    if proxy == 0 {
-        WlSys.destroy_surface(c_u64(surface))
-        destroy_scrim(scrim)
-        s.failure = "Could not assign Wayland surface role"
-        return
-    }
-    let role: SurfaceRole = if session_role { .SessionLock(proxy) } else { .Layer(proxy) }
     s.hosts.push(move Host {
         scrim, power_menu: s.model.power_menu, clock_panel: s.model.clock_panel,
         omarchy_menu: s.model.omarchy_menu.open, reply_level: panel_layer_for(kind, s.model),
@@ -983,7 +1096,7 @@ priv fn close_panel_kind(mut s: Shell, kind: SurfaceKind) needs { std.sys.Fs, Os
     }
     osk_close_auto(mut s)
     let _ = WlSys.flush(c_u64(s.display))
-    write_center_notes(s.opts, shell_has(s, .Control), shell_has(s, .Notif), shell_has(s, .Settings))
+    write_center_notes(s.opts, shell_has(s, .Control), shell_has(s, .Notif), settings_is_layer_overlay(s))
     if kind == .Launcher || !shell_has(s, .Settings) {
         s.model.search = ""
         s.model.page = 0
@@ -1012,7 +1125,18 @@ priv fn panel_mode(mut s: Shell, kind: SurfaceKind, mode: IpcMode, power_menu: b
     }
     if shell_has(s, kind) {
         if mode != .Open {
-            if kind == .Settings { close_panel_kind(mut s, .Settings) } else if kind == .Notif { center_close(mut s) } else { control_close(mut s) }
+            if kind == .Settings {
+                if mode == .Toggle && settings_is_xdg(s) && !settings_is_active(s)
+                    && toplevel_find_settings(s.toplevels).is_some() {
+                    close_all_panels(mut s)
+                    let _ = settings_activate_existing(s)
+                } else {
+                    close_panel_kind(mut s, .Settings)
+                }
+            } else if kind == .Notif { center_close(mut s) } else { control_close(mut s) }
+        } else if kind == .Settings {
+            close_all_panels(mut s)
+            let _ = settings_activate_existing(s)
         } else if kind == .Control && s.model.control.reveal.target == 0.0 {
             control_snap(mut s.model.control,true,0.0,OsSys.monotonic_ms(),shell_reduce_motion_active(s.model.low_power, s.model.labwc_style))
             shell_dirty(mut s,.Control)
@@ -1063,7 +1187,7 @@ priv fn panel_mode(mut s: Shell, kind: SurfaceKind, mode: IpcMode, power_menu: b
     let _ = WlSys.flush(c_u64(s.display))
     if kind == .Control && !omarchy_menu { s.refresh_hardware = true }
     if s.failure.is_empty() {
-        write_center_notes(s.opts, shell_has(s, .Control), shell_has(s, .Notif), shell_has(s, .Settings))
+        write_center_notes(s.opts, shell_has(s, .Control), shell_has(s, .Notif), settings_is_layer_overlay(s))
     }
 }
 
@@ -1117,6 +1241,8 @@ priv fn shell_cover(mut s: Shell, preview: bool) needs { std.sys.Fs, std.sys.Std
     remove_kind(mut s,.LaunchCard)
     s.model.launch = LaunchState {}
     close_all_panels(mut s)
+    stop_bt_scan(mut s)
+    settings_theme_reveal_cancel(mut s)
     discard_warm(mut s.warm)
     osk_close_immediate(mut s)
     s.input = ShellInput { repeat_rate: s.input.repeat_rate, repeat_delay: s.input.repeat_delay }
@@ -1187,6 +1313,7 @@ priv fn shell_shutdown(mut s: Shell, now: u64) -> bool needs { std.sys.Fs, OsSys
     if s.shutdown_deadline == 0 {
         s.shutdown_deadline = now + 2000
         close_all_panels(mut s)
+        close_panel_kind(mut s, .Settings)
         osk_close_immediate(mut s)
         shell_unlock(mut s)
     }
@@ -1325,7 +1452,7 @@ priv fn panel_key(host: Host, m: Model, p: Painter, w: u32, h: u32, scale: i32, 
         hw_status_tag:match m.hw.status {
             "Charging" => 1, "Discharging" => 2, "Full" => 3, "Not charging" => 4, _ => 0,
         },
-        kind:host.kind, width:w, height:h, scale, separate_scrim:host.scrim.handle != 0,
+        kind:host.kind, width:w, height:h, scale, separate_scrim:host.scrim.handle != 0 || (host.kind == .Settings && host_is_xdg(host)),
         output_w:m.home.w, output_h:m.home.h,
         glyph_gen:text_atlas_gen(p.text), glyph_rev:text_atlas_rev(p.text), glyph_height:text_atlas_height(p.text),
         icon_gen:icon_texture_generation(m.icons), icon_rev:m.icons.revision, shaders:GlSys.shader_generation().to_u64(), catalog:m.catalog_revision,
@@ -1525,6 +1652,7 @@ priv fn draw_host(
         if h == 0 { h = if want_h != 0 { want_h } else { full_h } }
     }
     if w == 0 || h == 0 { return true }
+    let xdg_settings = host.kind == .Settings && host_is_xdg(host)
     let compact = host.scrim.handle != 0
     if compact && !draw_panel_scrim(mut host.scrim,host.kind,model) { return true }
     WlSys.surface_set_buffer_scale(c_u64(host.surface), output.scale)
@@ -1533,11 +1661,11 @@ priv fn draw_host(
     }
     let hover = hovered_hit(input,host)
     let pressed = pressed_hit(input,host.id)
-    if compact && panel_cacheable(host.kind,model) {
+    if (compact || xdg_settings) && panel_cacheable(host.kind,model) {
         let pw = w * output.scale.to_u32()
         let ph = h * output.scale.to_u32()
         if !surface_prepare(mut host.renderer,display,host.surface,pw,ph,true,software,false) { return false }
-        let settings_opaque = host.kind == .Settings && !model.settings.reveal.active
+        let settings_opaque = xdg_settings || (host.kind == .Settings && !model.settings.reveal.active)
         let area = if settings_opaque { (w.to_i32(),h.to_i32()) } else { (0i32,0i32) }
         if host.opaque_rect != area {
             WlSys.surface_set_opaque_rect(c_u64(compositor),c_u64(host.surface),area.0,area.1)
@@ -1723,7 +1851,12 @@ priv fn shell_draw(mut s: Shell) -> bool needs { std.sys.Env, std.sys.Fs, OsSys,
                 let _ = overlay_frame(mut s.model,h.kind,OsSys.monotonic_ms())
             }
             if h.kind == .Settings {
-                settings_bounds(mut s.model)
+                let card = if h.configured is .Some((cw, ch)) && cw > 0 && ch > 0 {
+                    settings_card_for(s.model, cw.to_f32(), ch.to_f32(), host_is_xdg(h) || h.scrim.handle != 0)
+                } else {
+                    settings_card(s.model, s.model.home.w, s.model.home.h)
+                }
+                settings_bounds_card(mut s.model, card)
                 if s.model.settings.theme_reveal_active {
                     s.model.settings.theme_reveal_progress = if h.theme_reveal_started {
                         settings_theme_reveal_ease(OsSys.monotonic_ms(), s.model.settings.theme_reveal_start_ms)
@@ -1978,6 +2111,12 @@ priv fn bind_shell_global(mut s: Shell, ev: WlEvent) needs { WlSys } {
     } else if iface == WL_IFACE_LAYER_SHELL && s.layers == 0 {
         s.layers = WlSys.bind_global(c_u64(s.registry), name, iface, std.num.min(version, 4)).to_u64()
         if s.model.hw.night_light { nightlight_apply(mut s, true) }
+    } else if iface == WL_IFACE_XDG_WM_BASE && s.xdg_wm_base == 0 {
+        s.xdg_wm_base_name = name
+        s.xdg_wm_base = WlSys.bind_global(c_u64(s.registry), name, iface, std.num.min(version, 2)).to_u64()
+    } else if iface == WL_IFACE_XDG_DECORATION_MGR && s.xdg_decoration_mgr == 0 {
+        s.xdg_decoration_mgr_name = name
+        s.xdg_decoration_mgr = WlSys.bind_global(c_u64(s.registry), name, iface, 1).to_u64()
     } else if iface == WL_IFACE_VIEWPORTER && s.viewporter == 0 {
         s.viewporter = WlSys.bind_global(c_u64(s.registry),name,iface,1).to_u64()
         s.viewporter_name = name
@@ -2035,6 +2174,17 @@ priv fn remove_global(mut s: Shell, name: u32) needs { std.sys.Fs, OsSys, WlSys,
         } else { s.shm = 0 }
         return
     }
+    if s.xdg_wm_base != 0 && name == s.xdg_wm_base_name {
+        if settings_is_xdg(s) { close_panel_kind(mut s, .Settings) }
+        WlSys.xdg_wm_base_destroy(c_u64(s.xdg_wm_base))
+        s.xdg_wm_base = 0
+        return
+    }
+    if s.xdg_decoration_mgr != 0 && name == s.xdg_decoration_mgr_name {
+        WlSys.xdg_decoration_mgr_destroy(c_u64(s.xdg_decoration_mgr))
+        s.xdg_decoration_mgr = 0
+        return
+    }
     if s.top_mgr != 0 && name == s.top_name {
         toplevel_release(mut s.toplevels)
         shell_running(mut s)
@@ -2063,6 +2213,7 @@ priv fn remove_global(mut s: Shell, name: u32) needs { std.sys.Fs, OsSys, WlSys,
         if s.outputs[i].name != name { continue }
         if i == 0 {
             close_all_panels(mut s)
+            if shell_has(s, .Settings) { close_panel_kind(mut s, .Settings) }
             discard_warm(mut s.warm)
             shell_home_close(mut s)
             shell_cancel_launch(mut s,OsSys.monotonic_ms())
@@ -2082,6 +2233,18 @@ priv fn remove_global(mut s: Shell, name: u32) needs { std.sys.Fs, OsSys, WlSys,
         WlSys.output_release(c_u64(output.proxy))
         if s.initialized && !s.locked { shell_desktop(mut s) }
         return
+    }
+}
+
+priv fn xdg_closed(mut s: Shell, tag: u64, handle: u64) needs { std.sys.Fs, OsSys, WlSys, GlSys } {
+    for i in 0..s.hosts.len() {
+        if s.hosts[i].id != tag { continue }
+        if s.hosts[i].role is .XdgToplevel { toplevel, .. } && toplevel == handle {
+            let kind = s.hosts[i].kind
+            s.hosts[i].presented = false
+            close_panel_kind(mut s, kind)
+            return
+        }
     }
 }
 
@@ -2178,6 +2341,12 @@ priv fn output_event(mut s: Shell, ev: WlEvent) needs { WlSys, GlSys } {
             }
             if h.kind == .Osd && h.role is .Layer(proxy) && proxy != 0 {
                 configure_layer(proxy,h.surface,.Osd,s.bottom,s.model)
+            }
+            if host_is_xdg(h) {
+                h.hits.clear()
+                h.waiting = false
+                h.dirty = true
+                continue
             }
             // The layer configure and wl_output.done may arrive in either order.
             if h.scrim.handle != 0 {
@@ -2788,7 +2957,10 @@ priv fn osk_output(mut s: Shell,mut worker: HwWorker,key: OskKey,mods: u32)
         if s.display != 0 { let _ = WlSys.flush(c_u64(s.display)) }
         return
     }
-    if key == .Esc && shell_has(s,.Settings) && !shell_has(s,.Control) && !shell_has(s,.Notif) {
+    let settings_esc_ok = shell_has(s,.Settings) && !shell_has(s,.Control) && !shell_has(s,.Notif)
+        && !shell_has(s,.Launcher) && !s.model.home.search_open && s.model.notes.reply_id == 0
+        && (!settings_is_xdg(s) || settings_is_active(s))
+    if key == .Esc && settings_esc_ok {
         return close_panel_kind(mut s, .Settings)
     }
     if omarchy_menu_active(s) {
@@ -2955,7 +3127,7 @@ priv fn settings_select(mut s: Shell, page: SettingsPage, list: bool) needs { Gl
     s.model.settings.nav_scroll_vel = 0.0
     s.model.settings.scroll_last_ms = 0
     s.model.settings.revision += 1
-    settings_bounds(mut s.model)
+    settings_bounds_host(mut s)
     if settings_visible(s,.Wifi) && s.model.hw.wifi { list_networks(mut s,true) }
     if settings_visible(s,.Bluetooth) && s.model.hw.bluetooth { s.requests.push(move DeviceRequest.BtRefresh) }
     if settings_visible(s,.About) { settings_resources(mut s.model.settings) }
@@ -3001,7 +3173,14 @@ priv fn shell_settings(mut s: Shell, mode: IpcMode, path: str)
         thumb_reconcile(mut s)
         s.model.settings.backgrounds_dirty = false
     }
-    settings_select(mut s,page,list)
+    if was_open && path.trim().is_empty() {
+        settings_bounds_host(mut s)
+        for h in mut s.hosts {
+            if h.kind == .Settings { h.hits.clear(); h.dirty = true }
+        }
+    } else {
+        settings_select(mut s,page,list)
+    }
     s.refresh_hardware = true
 }
 
@@ -3123,7 +3302,7 @@ priv fn shell_action(mut s: Shell, mut worker: HwWorker, action: UiAction)
             }
         },
         .SettingsOpenWifi | .SettingsOpenBt => {
-            close_panel(mut s)
+            if !settings_is_xdg(s) { close_panel(mut s) }
             control_route(mut s,if action == .SettingsOpenWifi { "network" } else { "bluetooth" },.Open)
         },
         .SettingsTheme(index) => {
@@ -3179,7 +3358,7 @@ priv fn shell_action(mut s: Shell, mut worker: HwWorker, action: UiAction)
         },
         .SetBarBackground(mode) => shell_set_bar(mut s,mode),
         .ToggleBatteryPercentage => shell_percentage(mut s),
-        .Close => if shell_has(s,.Notif) { center_close(mut s) } else if shell_has(s,.Control) { control_close(mut s) } else { close_panel(mut s) },
+        .Close => if shell_has(s,.Notif) { center_close(mut s) } else if shell_has(s,.Control) { control_close(mut s) } else if shell_panel(s) is .Some(kind) { close_panel_kind(mut s, kind) } else if shell_has(s,.Settings) { close_panel_kind(mut s, .Settings) },
         .Toggle(.Settings) => shell_settings(mut s,.Toggle,""),
         .Toggle(kind) => panel_mode(mut s, kind, .Toggle),
         .Lock => shell_lock(mut s),
@@ -3476,7 +3655,7 @@ priv fn shell_action(mut s: Shell, mut worker: HwWorker, action: UiAction)
             if settings_visible(s,.Wifi) && s.model.hw.wifi && s.model.wifi_modal.busy_ssid.is_none() {
                 let net = s.model.wifi_modal.networks.get_cloned(index) ?? return
                 if wifi_net_is_secured(net) && !s.model.wifi_modal.saved_ssids.contains(net.ssid) {
-                    close_panel(mut s)
+                    if !settings_is_xdg(s) { close_panel(mut s) }
                     control_route(mut s,"network",.Open)
                     if shell_has(s,.Control) {
                         s.model.wifi_modal.begin_password(net.ssid)
@@ -3546,7 +3725,7 @@ priv fn power_poll_active(s: Shell) -> bool {
     if s.locked || s.quit { return false }
     // overlay_sync removes a finished closing spring after this tick.
     if shell_has(s,.Control) && !panel_in_motion(.Control,s.model) && s.model.control.reveal.target == 1.0 { return true }
-    if settings_visible(s,.Power) && !panel_in_motion(.Settings,s.model) { return true }
+    if settings_visible(s,.Power) && !panel_in_motion(.Settings,s.model) && !settings_is_minimized(s) { return true }
     today_active(s) && (s.model.today.ids.contains("omarchy.power") || s.model.today.ids.contains("omarchy.monitor"))
 }
 
@@ -4010,7 +4189,8 @@ priv fn shell_press(mut s: Shell, mut worker: HwWorker, host: u64, finger: Optio
             if kind == .Control { control_outside = true }
         } else if kind == .Settings {
             let area = control_canvas(s.hosts[i],s.model)
-            if !rect_contains(settings_card(s.model,area.w,area.h),x,y) { hit = .Some(Hit { bounds:area,action:.Close }) }
+            let full = host_is_xdg(s.hosts[i]) || s.hosts[i].scrim.handle != 0
+            if !rect_contains(settings_card_for(s.model,area.w,area.h,full),x,y) { hit = .Some(Hit { bounds:area,action:.Close }) }
         } else if kind == .Control {
             let area = control_canvas(s.hosts[i],s.model)
             let card = control_layout(s.model,area.w,area.h).card
@@ -4079,7 +4259,7 @@ priv fn settings_origin(s: Shell,id: u64,x: f32) -> f32 {
     for h in s.hosts {
         if h.id != id { continue }
         let area = control_canvas(h,s.model)
-        let card = settings_card(s.model,area.w,area.h)
+        let card = settings_card_for(s.model,area.w,area.h,host_is_xdg(h) || h.scrim.handle != 0)
         if settings_wide(card) && x < settings_pane(card).x { return s.model.settings.nav_scroll_y }
     }
     s.model.settings.scroll_y
@@ -4090,7 +4270,7 @@ priv fn settings_scroll(mut s: Shell, id: u64, x: f32, y: f32, offset: f32) need
     for h in mut s.hosts {
         if h.id != id || h.kind != .Settings { continue }
         let area = control_canvas(h,s.model)
-        let card = settings_card(s.model,area.w,area.h)
+        let card = settings_card_for(s.model,area.w,area.h,host_is_xdg(h) || h.scrim.handle != 0)
         let pane = settings_pane(card)
         if !rect_contains(card,x,y) || y < pane.y || y >= pane.y+pane.h { return }
         if settings_wide(card) && x < pane.x {
@@ -4130,7 +4310,8 @@ priv fn shell_motion(mut s: Shell, mut worker: HwWorker, finger: Option<i32>, x:
             p.cancelled = true
             shell_dirty(mut s, p.kind)
         }
-        let settings_bottom_zone = p.kind == .Settings && p.start_y >= settings_surface_height(s, p.host) - 32.0
+        let settings_bottom_zone = p.kind == .Settings && settings_is_layer_overlay(s)
+            && p.start_y >= settings_surface_height(s, p.host) - 32.0
         if settings_bottom_zone && dy <= -36.0 && -dy >= std.f32.abs(dx) * 1.1 {
             p.hit = .None
             p.cancelled = true
@@ -4219,7 +4400,7 @@ priv fn shell_release(mut s: Shell, mut worker: HwWorker, finger: Option<i32>, c
             for h in s.hosts {
                 if h.id != p.host { continue }
                 let area = control_canvas(h, s.model)
-                let card = settings_card(s.model, area.w, area.h)
+                let card = settings_card_for(s.model, area.w, area.h, host_is_xdg(h) || h.scrim.handle != 0)
                 if settings_wide(card) && p.start_x < settings_pane(card).x { is_nav = true }
             }
             if is_nav { s.model.settings.nav_scroll_vel = vel }
@@ -4331,7 +4512,8 @@ priv fn shell_key(mut s: Shell, mut worker: HwWorker, key: u32, down: bool, tran
     }
     if !down { return }
     if !s.locked && key == 57 && (s.input.mods & 16) != 0 { return shell_search(mut s,.Toggle) }
-    if !s.locked && key == KEY_ESC && shell_has(s,.Settings) && !shell_has(s,.Control) && !shell_has(s,.Notif) {
+    let settings_focused = !settings_is_xdg(s) || (s.hosts.any { h => h.kind == .Settings && h.id == s.input.focus })
+    if !s.locked && key == KEY_ESC && shell_has(s,.Settings) && settings_focused && !shell_has(s,.Control) && !shell_has(s,.Notif) {
         return close_panel_kind(mut s, .Settings)
     }
     if !s.locked && key == KEY_ESC && s.model.launch.active { return shell_cancel_launch(mut s,OsSys.monotonic_ms()) }
@@ -4401,6 +4583,7 @@ priv fn shell_key(mut s: Shell, mut worker: HwWorker, key: u32, down: bool, tran
                 if s.model.control.confirm != 0 { return shell_action(mut s,mut worker,.CancelPower) }
                 return control_close(mut s)
             }
+            if kind == .Settings { return close_panel_kind(mut s, .Settings) }
             close_panel(mut s)
         } else if key == 104 || key == 109 {
             let delta: i32 = if key == 104 { -1 } else { 1 }
@@ -4462,6 +4645,26 @@ priv fn configure_host(mut s: Shell, event: WlEvent) needs { WlSys } {
             .SessionLock(proxy) => {
                 if ev.kind != WL_EV_LOCK_SURFACE_CONFIGURE || proxy != ev.handle.to_u64() { return }
                 WlSys.lock_surface_ack_configure(c_u64(proxy), ev.u0)
+            },
+            .XdgToplevel { xdg_surface, .. } => {
+                if ev.kind != WL_EV_XDG_CONFIGURE || xdg_surface != ev.handle.to_u64() { return }
+                WlSys.xdg_surface_ack_configure(c_u64(xdg_surface), ev.u0)
+                let (def_w, def_h) = settings_xdg_default_size(s.model)
+                if ev.u1 == 0 { ev.u1 = def_w }
+                if ev.u2 == 0 { ev.u2 = def_h }
+                if h.configured != .Some((ev.u1, ev.u2)) {
+                    h.hits.clear()
+                    if s.model.settings.theme_reveal_active {
+                        s.model.settings.theme_reveal_active = false
+                        s.model.settings.theme_reveal_progress = 0.0
+                        s.model.settings.theme_reveal_has_tap = false
+                    }
+                }
+                h.awaiting_configure = false
+                h.configured = .Some((ev.u1, ev.u2))
+                h.dirty = true
+                h.waiting = false
+                return
             },
         }
         if h.scrim.handle != 0 {
@@ -4554,8 +4757,10 @@ priv fn dispatch_shell_event(mut s: Shell, mut worker: HwWorker, ev: WlEvent)
         }
     } else if kind == WL_EV_OUTPUT_SCALE || kind == WL_EV_OUTPUT_MODE || kind == WL_EV_OUTPUT_TRANSFORM || kind == WL_EV_OUTPUT_DONE {
         output_event(mut s, ev)
-    } else if kind == WL_EV_LAYER_CONFIGURE || kind == WL_EV_LOCK_SURFACE_CONFIGURE {
+    } else if kind == WL_EV_LAYER_CONFIGURE || kind == WL_EV_LOCK_SURFACE_CONFIGURE || kind == WL_EV_XDG_CONFIGURE {
         configure_host(mut s, ev)
+    } else if kind == WL_EV_XDG_CLOSE {
+        xdg_closed(mut s, ev.tag.to_u64(), ev.handle.to_u64())
     } else if kind == WL_EV_LAYER_CLOSED {
         layer_closed(mut s, ev.tag.to_u64())
     } else if kind == WL_EV_LOCK_LOCKED || kind == WL_EV_LOCK_FINISHED {
@@ -4654,7 +4859,7 @@ priv fn dispatch_shell_event(mut s: Shell, mut worker: HwWorker, ev: WlEvent)
         shell_swipe(mut s, outcome)
         shell_release(mut s, mut worker, .Some(ev.i0), consumed,ev.u1.to_u64())
     } else if kind == WL_EV_TOUCH_CANCEL {
-        let dismiss_settings = !s.locked && (s.input.contacts.any { p =>
+        let dismiss_settings = !s.locked && settings_is_layer_overlay(s) && (s.input.contacts.any { p =>
             p.finger.is_some() && p.kind == .Settings
                 && p.start_y >= settings_surface_height(s, p.host) - 32.0
         })
@@ -4717,7 +4922,7 @@ priv fn shell_command(mut s: Shell, mut worker: HwWorker, command: IpcCommand) -
             shell_home_effect(mut s,.LabwcOverview)
         },
         .OverviewChanged(opened) => {
-            if opened && shell_has(s, .Settings) {
+            if opened && settings_is_layer_overlay(s) {
                 close_panel_kind(mut s, .Settings)
             }
             overview_changed(mut s.overview,opened,toplevel_count(s.toplevels),OsSys.monotonic_ms())
@@ -4945,7 +5150,7 @@ priv fn shell_device_event(mut s: Shell, move event: DeviceEvent) -> bool {
             s.model.settings.fonts = move families
             s.model.settings.current_font = if current.is_empty() { s.model.theme.font_spec.family.clone() } else { move current }
             s.model.settings.revision += 1
-            if s.model.settings.page == .Font { settings_bounds(mut s.model) }
+            if s.model.settings.page == .Font { settings_bounds_host(mut s) }
             false
         },
         .FontResult { family, ok, missing } => {
@@ -5138,7 +5343,7 @@ priv fn shell_tick(mut s: Shell, mut worker: HwWorker, devices: DeviceWorker, no
         s.model.settings.font_busy = false
         s.model.settings.revision += 1
         s.model.settings.font_error = !(ok || (missing && persist_font(family)))
-        if s.model.settings.page == .Font { settings_bounds(mut s.model) }
+        if s.model.settings.page == .Font { settings_bounds_host(mut s) }
         if !s.model.settings.font_error {
             shell_spawn(mut s, move ["fc-cache"])
             let before = shell_layout(s)
@@ -5801,6 +6006,8 @@ priv fn shell_cleanup(mut s: Shell) needs { std.sys.Fs, WlSys, GlSys, OsSys, Img
         wallpaper_remove(mut s.wallpapers, i)
     }
     if s.viewporter != 0 { WlSys.viewporter_destroy(c_u64(s.viewporter)) }
+    if s.xdg_decoration_mgr != 0 { WlSys.xdg_decoration_mgr_destroy(c_u64(s.xdg_decoration_mgr)) }
+    if s.xdg_wm_base != 0 { WlSys.xdg_wm_base_destroy(c_u64(s.xdg_wm_base)) }
     toplevel_release(mut s.toplevels)
     vkbd_destroy(mut s.vk)
     shell_devices(mut s, 0)

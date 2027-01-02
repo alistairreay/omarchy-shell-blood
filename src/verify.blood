@@ -813,6 +813,7 @@ priv fn verify_suite() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std
     report_group(mut summary, "Wave 14.1 fixes: Settings top-bar swipe, bottom-edge Home/Overview dismiss & 420 ms radial theme reveal", check_wave14_1_fixes())
     report_group(mut summary, "Wave 14.2: decoupled OSK themes, Super key, 5-row Terminal, CapsLock isolation, swipe-dismiss & Omarchy Menu", check_wave14_2_osk_and_menu())
     report_group(mut summary, "Stay Awake idle-only inhibitor and 30s respawn backoff", check_inhibit_idle_and_backoff())
+    report_group(mut summary, "Settings native xdg_toplevel window, ping/pong, resize, switcher & deep-link activation", check_settings_xdg_toplevel())
     let executable = wallpaper_readable("/proc/self/exe")
     if OsSys.stat_mtime_size(std.bytes.of_str(executable),mut size.slice_mut(0,2)) == 0 {
         let _ = try std.sys.Stdio.write_out("$executable ${size[1].to_i64()} bytes\n")
@@ -12620,4 +12621,246 @@ pub fn check_wave14_2_osk_and_menu() -> bool
         let _ = shell_command(mut s, mut worker, .OmarchyMenu { mode: .Toggle, menu: "root" })
         s.model.control.reveal.target == 0.0
     }
+}
+
+priv fn drain_wl_events(mut s: Shell, mut worker: HwWorker)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, OsSys, WlSys, GlSys } {
+    let ev = wl_event_zero()
+    while WlSys.poll_event(mut ev) > 0 {
+        dispatch_shell_event(mut s, mut worker, ev)
+    }
+}
+
+priv fn verify_settings_xdg_toplevel(mut s: Shell, mut worker: HwWorker, root: str) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, OsSys, WlSys, GlSys } {
+    s.opts.runtime = root.clone()
+    s.display = 1
+    s.registry = 2
+    s.compositor = 3
+    s.seat = 4
+    s.top_mgr = 5
+    s.outputs.push(OutputInfo { name: 1, proxy: 6, scale: 2, width: 2048, height: 1536 })
+    s.model.home.w = 1024.0
+    s.model.home.h = 768.0
+    s.model.catalog.apps[0].id = "foot"
+    s.model.catalog.apps[0].desktop_id = "foot"
+    s.model.catalog.apps[0].name = "Terminal"
+    s.model.catalog.apps[3].id = "org.omarchy.settings"
+    s.model.catalog.apps[3].desktop_id = "org.omarchy.settings"
+    s.model.catalog.apps[3].name = "Settings"
+    s.model.catalog.dock.retain { idx => idx != 3 }
+
+    // 1. Bind xdg_wm_base + zxdg_decoration_manager_v1 and verify immediate ping -> pong.
+    let g_wm = wl_event_zero()
+    g_wm.kind = WL_EV_GLOBAL
+    g_wm.u0 = WL_IFACE_XDG_WM_BASE
+    g_wm.u1 = 40
+    g_wm.u2 = 6
+    dispatch_shell_event(mut s, mut worker, g_wm)
+    let g_dec = wl_event_zero()
+    g_dec.kind = WL_EV_GLOBAL
+    g_dec.u0 = WL_IFACE_XDG_DECORATION_MGR
+    g_dec.u1 = 41
+    g_dec.u2 = 1
+    dispatch_shell_event(mut s, mut worker, g_dec)
+    if s.xdg_wm_base == 0 || s.xdg_decoration_mgr == 0 { return false }
+
+    WlSys.trace_xdg_ping(c_u64(s.xdg_wm_base), 777)
+    let stats = Vec.filled<i32>(15, 0)
+    if WlSys.trace_xdg_stats(mut stats.slice_mut(0, 15)) != 1 || stats[0] != 1 || stats[1] != 777 { return false }
+
+    // 2. Open Settings in Windowed + maximize_windows mode: creates xdg_surface + xdg_toplevel + CLIENT_SIDE decoration.
+    s.model.workspaces = workspace_state_with_mode(.Windowed)
+    s.model.labwc_style.maximize_windows = true
+    s.model.window_mode = .TabletMaximized
+    shell_settings(mut s, .Open, "theme")
+    let settings_note = std.path.join(root, "omarchy-settings-open")
+    if !shell_has(s, .Settings) || !settings_is_xdg(s) || settings_is_layer_overlay(s)
+        || shell_panel(s).is_some() || (std.sys.Fs.exists(settings_note) ?? true) { return false }
+
+    let xdg_surface = 0u64
+    let toplevel = 0u64
+    let decoration = 0u64
+    let host_id = 0u64
+    for h in s.hosts {
+        if h.kind != .Settings { continue }
+        if h.scrim.handle != 0 { return false }
+        host_id = h.id
+        if h.role is .XdgToplevel { xdg_surface: xs, toplevel: tl, decoration: dc } {
+            xdg_surface = xs
+            toplevel = tl
+            decoration = dc
+        }
+    }
+    if xdg_surface == 0 || toplevel == 0 || decoration == 0 || host_id == 0 { return false }
+    if WlSys.trace_xdg_stats(mut stats.slice_mut(0, 15)) != 1
+        || stats[4] != WL_XDG_DECORATION_CLIENT_SIDE.to_i32()
+        || stats[5] != 1 || stats[6] != 1 || stats[7] != 1
+        || stats[10] != 360 || stats[11] != 400
+        || stats[12] != 1 || stats[13] != 0 { return false }
+
+    // 3. Configure across (0,0) fallback, narrow tiled (512x740), portrait (768x996), and wide landscape (1024x740).
+    WlSys.trace_xdg_configure(c_u64(toplevel), c_u64(xdg_surface), 0, 0, WL_XDG_STATE_ACTIVATED, 101)
+    drain_wl_events(mut s, mut worker)
+    if WlSys.trace_xdg_stats(mut stats.slice_mut(0, 15)) != 1 || stats[2] != 1 || stats[3] != 101 { return false }
+    if s.hosts[0].configured != .Some((1024, 740)) { return false }
+
+    // Narrow tiled window (512x740): responsive narrow mode, edge-to-edge card, clean render & hits.
+    WlSys.trace_xdg_configure(c_u64(toplevel), c_u64(xdg_surface), 512, 740, WL_XDG_STATE_ACTIVATED, 102)
+    drain_wl_events(mut s, mut worker)
+    if WlSys.trace_xdg_stats(mut stats.slice_mut(0, 15)) != 1 || stats[2] != 2 || stats[3] != 102 { return false }
+    if s.hosts[0].configured != .Some((512, 740)) || settings_wide(settings_host_card(s)) { return false }
+    let narrow_hits: Vec<Hit> = []
+    painter_begin(mut s.painter, 512, 740, 2)
+    s.painter.separate_scrim = true
+    ui_settings_draw(mut s.painter, s.model, mut narrow_hits)
+    if !(narrow_hits.any { hit => hit.action == .Close }) || !(narrow_hits.any { hit => hit.action == .SettingsBack }) { return false }
+
+    // Portrait resize (768x996) + output rotation must never freeze awaiting_configure.
+    let rot = wl_event_zero()
+    rot.handle = c_u64(6)
+    rot.tag = c_u64(1)
+    rot.kind = WL_EV_OUTPUT_TRANSFORM
+    rot.i0 = 1
+    output_event(mut s, rot)
+    rot.kind = WL_EV_OUTPUT_DONE
+    output_event(mut s, rot)
+    if s.hosts[0].awaiting_configure || !s.hosts[0].dirty { return false }
+    WlSys.trace_xdg_configure(c_u64(toplevel), c_u64(xdg_surface), 768, 996, WL_XDG_STATE_ACTIVATED, 103)
+    drain_wl_events(mut s, mut worker)
+    if s.hosts[0].configured != .Some((768, 996)) || !settings_wide(settings_host_card(s)) { return false }
+    // Restore landscape output transform & 1024x740 configure.
+    rot.kind = WL_EV_OUTPUT_TRANSFORM
+    rot.i0 = 0
+    output_event(mut s, rot)
+    rot.kind = WL_EV_OUTPUT_DONE
+    output_event(mut s, rot)
+    WlSys.trace_xdg_configure(c_u64(toplevel), c_u64(xdg_surface), 1024, 740, WL_XDG_STATE_ACTIVATED | WL_XDG_STATE_MAXIMIZED, 104)
+    drain_wl_events(mut s, mut worker)
+    if s.hosts[0].configured != .Some((1024, 740)) { return false }
+
+    // 4. Opaque xdg_toplevel render + 420 ms GPU radial theme reveal works on Settings' EGL surface!
+    let gl_win = GlSys.trace_window().to_u64()
+    if gl_win == 0 { return false }
+    s.hosts[0].renderer.gl_win = gl_win
+    s.hosts[0].renderer.phys_w = 2048
+    s.hosts[0].renderer.phys_h = 1480
+    s.model.theme = verify_theme(VERIFY_COLORS, "")
+    s.model.labwc_style.animations = true
+    let out0 = s.outputs[0]
+    let gl_ok = draw_host(mut s.hosts[0], out0, s.display, s.compositor, true, mut s.painter, s.model, s.input, s.wallpapers)
+        && s.hosts[0].presented && s.hosts[0].opaque_rect == (1024, 740)
+    if gl_ok {
+        settings_theme_reveal_begin(mut s, 0x4ea1f3)
+        s.model.theme = verify_theme(VERIFY_LATTE, "")
+        gl_ok = s.model.settings.theme_reveal_active
+            && draw_host(mut s.hosts[0], out0, s.display, s.compositor, true, mut s.painter, s.model, s.input, s.wallpapers)
+            && s.hosts[0].theme_reveal_live && s.hosts[0].theme_reveal_new_ready
+        let t0 = s.model.settings.theme_reveal_start_ms
+        gl_ok = gl_ok && overlay_frame(mut s.model, .Settings, t0 + SETTINGS_THEME_REVEAL_MS)
+            && !s.model.settings.theme_reveal_active
+            && draw_host(mut s.hosts[0], out0, s.display, s.compositor, true, mut s.painter, s.model, s.input, s.wallpapers)
+            && !s.hosts[0].theme_reveal_live
+    }
+    surface_renderer_release(mut s.hosts[0].renderer)
+    let _ = GlSys.trace_window_end()
+    if !gl_ok { return false }
+
+    // 5. Foreign toplevel tracking, Dock running dot + dynamic_dock dedup, and switching away preserves Settings!
+    let settings_ft = WlSys.trace_foreign_toplevel(c_u64(s.top_mgr), std.bytes.of_str("org.omarchy.settings"), std.bytes.of_str("Settings"), 5).to_u64()
+    drain_wl_events(mut s, mut worker)
+    if settings_ft == 0 || s.model.running.lookup(3) != .Some(false) || s.model.active_app != .Some(3)
+        || !s.model.dynamic_dock.contains(3) { return false }
+    // Pinning Settings removes it from dynamic_dock so the Dock never shows duplicate Settings icons.
+    s.model.catalog.dock.push(3)
+    shell_running(mut s, 100)
+    if s.model.running.lookup(3) != .Some(false) || s.model.dynamic_dock.contains(3) { return false }
+
+    // Navigate to Power and scroll down; switch away to Foot (minimizing Settings).
+    settings_select(mut s, .Power, false)
+    s.model.settings.scroll_y = 180.0
+    let foot_ft = WlSys.trace_foreign_toplevel(c_u64(s.top_mgr), std.bytes.of_str("foot"), std.bytes.of_str("Terminal"), 5).to_u64()
+    drain_wl_events(mut s, mut worker)
+    if foot_ft == 0 { return false }
+    for w in mut s.toplevels.windows {
+        if w.handle == settings_ft { w.state = 2 }
+    }
+    shell_running(mut s, 200)
+    if s.model.running.lookup(3) != .Some(true) || s.model.active_app != .Some(0) || power_poll_active(s) { return false }
+
+    // Overview, Home, Home button, unfocused Esc, and OSK Esc (while Foot active) MUST keep Settings open & preserve page/scroll!
+    let _ = shell_command(mut s, mut worker, .Overview)
+    let _ = shell_command(mut s, mut worker, .OverviewChanged(true))
+    let _ = shell_command(mut s, mut worker, .OverviewChanged(false))
+    let _ = shell_command(mut s, mut worker, .GoHome)
+    shell_home_press(mut s, "0", 500)
+    s.home_press.pending_home_at = .None
+    s.input.focus = 0
+    shell_key(mut s, mut worker, KEY_ESC, true, 0)
+    s.model.osk.visible = true
+    osk_output(mut s, mut worker, .Esc, 0)
+    s.model.osk.visible = false
+    if !shell_has(s, .Settings) || s.model.settings.page != .Power || s.model.settings.scroll_y != 180.0
+        || toplevel_find_settings(s.toplevels).is_none() { return false }
+
+    // 6. Re-opening Settings while already open in background activates/unminimizes existing toplevel with zero duplicates!
+    if !settings_reply_ok(mut s, mut worker, "omarchy.settings\x1fopen") { return false }
+    if WlSys.trace_xdg_stats(mut stats.slice_mut(0, 15)) != 1
+        || stats[8] != 1 || stats[9] != 1 || stats[12] != 1
+        || stats[14].to_u64() != (settings_ft & 0x7fffffffu64) { return false }
+    if s.model.settings.page != .Power || s.model.settings.scroll_y != 180.0 { return false }
+
+    // Deep-link re-open switches to requested page AND activates existing toplevel without creating a duplicate!
+    if !settings_reply_ok(mut s, mut worker, "omarchy.settings\x1fopen\x1fdisplay") { return false }
+    if WlSys.trace_xdg_stats(mut stats.slice_mut(0, 15)) != 1
+        || stats[8] != 2 || stats[9] != 2 || stats[12] != 1
+        || s.model.settings.page != .Display { return false }
+
+    // Bottom-edge swipe & touch-cancel on xdg_toplevel Settings MUST NOT kill Settings (labwc handles Home Indicator!).
+    shell_press(mut s, mut worker, host_id, .Some(5), 512.0, 725.0, 5000)
+    shell_motion(mut s, mut worker, .Some(5), 512.0, 665.0, 5080)
+    let ev_cancel = wl_event_zero()
+    ev_cancel.kind = WL_EV_TOUCH_CANCEL
+    dispatch_shell_event(mut s, mut worker, ev_cancel)
+    if !shell_has(s, .Settings) { return false }
+
+    // 7. Compositor xdg_toplevel.close cleanly tears down Settings in strict protocol order!
+    WlSys.trace_xdg_close(c_u64(toplevel))
+    drain_wl_events(mut s, mut worker)
+    if shell_has(s, .Settings) || WlSys.trace_xdg_stats(mut stats.slice_mut(0, 15)) != 1 || stats[13] != 0 { return false }
+
+    // Opening in Tiling mode must NOT force set_maximized; tapping Close cleanly tears down again!
+    workspace_set_mode_local(mut s.model.workspaces, 1, .Tiling)
+    shell_settings(mut s, .Open, "appearance")
+    if !shell_has(s, .Settings) || !settings_is_xdg(s) || s.model.settings.page != .Appearance { return false }
+    if WlSys.trace_xdg_stats(mut stats.slice_mut(0, 15)) != 1 || stats[7] != 1 || stats[12] != 2 || stats[13] != 0 { return false }
+    shell_action(mut s, mut worker, .Close)
+    !shell_has(s, .Settings) && WlSys.trace_xdg_stats(mut stats.slice_mut(0, 15)) == 1 && stats[13] == 0
+}
+
+pub fn check_settings_xdg_toplevel() -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, OsSys, WlSys, GlSys } {
+    let tmp = std.r#test.TempDir.new_in("/tmp", "settings-xdg-") ?? return false
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let root = tmp.path()
+    let env = verify_env(root) ?? return false
+    if WlSys.trace_xdg_begin() != 1 { return false }
+    let s = verify_shell_new()
+    let worker = HwWorker { jobs: std.sync.Channel.new<HwJob>(0), samples: std.sync.Channel.new<HwSample>(0), thread: .None, sequence: 0 }
+    let ok = provide { std.sys.Env.Fixed(move env) } { verify_settings_xdg_toplevel(mut s, mut worker, root) }
+    close_panel_kind(mut s, .Settings)
+    close_all_panels(mut s)
+    toplevel_release(mut s.toplevels)
+    if s.xdg_decoration_mgr != 0 {
+        WlSys.xdg_decoration_mgr_destroy(c_u64(s.xdg_decoration_mgr))
+        s.xdg_decoration_mgr = 0
+    }
+    if s.xdg_wm_base != 0 {
+        WlSys.xdg_wm_base_destroy(c_u64(s.xdg_wm_base))
+        s.xdg_wm_base = 0
+    }
+    hw_worker_stop(move worker)
+    painter_destroy(mut s.painter)
+    let wl_ok = WlSys.trace_xdg_end() == 1
+    ok && wl_ok
 }
