@@ -472,6 +472,10 @@ priv fn shell_launch(mut s: Shell, index: u64, action: Option<u64>) needs { std.
         if s.seat != 0 { WlSys.toplevel_activate(c_u64(handle), c_u64(s.seat)) }
         return
     }
+    if action.is_none() && std.text.eq_ignore_ascii_case(app.id, "org.omarchy.settings") && shell_has(s, .Settings) {
+        let _ = settings_activate_existing(s)
+        return
+    }
     s.model.launch = launch_start(s.toplevels, app, index, origin, OsSys.monotonic_ms())
     if s.model.launch.card && !s.outputs.is_empty() {
         create_host(mut s, .LaunchCard, 0)

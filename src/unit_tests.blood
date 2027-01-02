@@ -1101,6 +1101,11 @@ test "Stay Awake idle-only inhibitor and 30s respawn backoff" {
     assert ok
 }
 
+test "Settings native xdg_toplevel window, ping/pong, resize, switcher & deep-link activation" {
+    let ok = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, OsSys, WlSys, GlSys } { check_settings_xdg_toplevel() }
+    assert ok
+}
+
 test "Panel and modal elevation separate contact from ambient and respect palette mode" {
     let t = theme_default()
     let flat = theme_elevation(t, .None)

@@ -28,6 +28,10 @@ priv fn settings_card(m: Model, w: f32, h: f32) -> Rect {
     rect((w-width)*0.5,if dims.2 == 0 { (h-height)*0.5 } else { h-height },width,height)
 }
 
+priv fn settings_card_for(m: Model, w: f32, h: f32, full_window: bool) -> Rect {
+    if full_window { rect(0.0, 0.0, w, h) } else { settings_card(m, w, h) }
+}
+
 priv fn settings_wide(card: Rect) -> bool {
     card.w >= 600.0 && card.h >= 406.0
 }
@@ -126,7 +130,7 @@ priv fn settings_theme_label(slug: str) -> str {
 
 pub fn ui_settings_draw(mut p: Painter, m: Model, mut hits: Vec<Hit>) needs { GlSys } {
     let t: view Theme = m.theme
-    let card = settings_card(m,p.w,p.h)
+    let card = settings_card_for(m,p.w,p.h,p.separate_scrim)
     let g = ground_panel(.Settings,t)
     let look = t.menu
     if !p.separate_scrim {
@@ -242,8 +246,7 @@ priv fn settings_height(m: Model,pane: Rect) -> f32 {
     rows+28.0
 }
 
-priv fn settings_bounds(mut m: Model) {
-    let card = settings_card(m,m.home.w,m.home.h)
+priv fn settings_bounds_card(mut m: Model, card: Rect) {
     let pane = settings_pane(card)
     let nav: f32 = 592.0
     let height = if settings_list(m,card) { nav } else { settings_height(m,pane) }
@@ -251,6 +254,11 @@ priv fn settings_bounds(mut m: Model) {
     m.settings.scroll_y = std.num.clamp(m.settings.scroll_y,0.0,m.settings.max_scroll)
     m.settings.nav_max_scroll = if settings_wide(card) { std.f32.max(0.0,nav-pane.h) } else { 0.0 }
     m.settings.nav_scroll_y = std.num.clamp(m.settings.nav_scroll_y,0.0,m.settings.nav_max_scroll)
+}
+
+priv fn settings_bounds(mut m: Model) {
+    let card = settings_card(m,m.home.w,m.home.h)
+    settings_bounds_card(mut m, card)
 }
 
 priv fn settings_mark(mut p: Painter,page: SettingsPage,x: f32,y: f32,c: u32,bg: u32) {
