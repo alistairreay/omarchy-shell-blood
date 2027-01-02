@@ -5,6 +5,7 @@ pub enum SurfaceKind {
     Bar,
     Dock,
     Home,
+    HomeBar,
     LaunchCard,
     Lock,
     Control, Settings,
@@ -22,6 +23,7 @@ pub fn surface_kind_size(k: SurfaceKind, dock_count: u64) -> (u32, u32) {
         .Bar => (0, 28),
         .Dock => ((std.num.min(dock_count, 9).to_u32() + 1) * 70 + 30, 58),
         .Home | .Lock => (0, 0),
+        .HomeBar => (0, HOME_BAR_SURFACE_H),
         .LaunchCard => (280, 200),
         .Control | .Settings => (0, 0),
         .Notif | .Flash => (0,0),
@@ -161,6 +163,7 @@ pub struct Model {
     priv catalog_revision: u64 = 0,
     pub settings: SettingsState = SettingsState {},
     pub home: HomeState = HomeState {},
+    pub home_bar: HomeBarState = home_bar_state_default(),
     pub today: TodayState = TodayState {},
     pub desktop_layout: DesktopLayout = DesktopLayout {},
     pub grid: Vec<u64> = [],
@@ -295,6 +298,7 @@ pub fn ui_paint(kind: SurfaceKind, mut p: Painter, m: Model, pressed: Option<Hit
     }
     match kind {
         .Home => ui_home_draw(mut p, m, mut hits),
+        .HomeBar => ui_home_bar_draw(mut p, m),
         .LaunchCard => ui_launch_draw_card(mut p, m, mut hits),
         .Osk => {
             if pressed_hits.is_empty() && pressed is .Some(k) { ui_osk_draw(mut p,m,[k],mut hits,effects) }
@@ -324,7 +328,7 @@ pub struct Feedback {
 
 priv fn ui_feedback(mut p: Painter, kind: SurfaceKind, t: Theme, hits: Vec<Hit>) {
     let down = p.feedback.pressed.is_some()
-    if down && (kind is .Osk | .Bar | .Lock | .Dock) { return }
+    if down && (kind is .Osk | .Bar | .Lock | .Dock | .HomeBar) { return }
     let selected = if down { p.feedback.pressed } else { p.feedback.hovered }
     let .Some(hit) = selected else { return }
     if hit.bounds.w >= p.w && hit.bounds.h >= p.h { return }

@@ -1239,6 +1239,18 @@ void omarchy_wl_surface_set_empty_input_rect(uint64_t compositor, uint64_t surfa
     release(region, 0, 1);
 }
 
+void omarchy_wl_surface_set_input_rect(uint64_t compositor, uint64_t surface,
+                                       int32_t x, int32_t y, int32_t w, int32_t h)
+{
+    if (!compositor || !surface || !wl.proxy_marshal_flags || !wl.region_interface) return;
+    void *region = new_object(compositor, 1, wl.region_interface);
+    if (!region) { dispatch_error = ENOMEM; return; }
+    if (w > 0 && h > 0)
+        wl.proxy_marshal_flags(region, 1, NULL, wl.proxy_get_version(region), 0, x, y, w, h);
+    wl.proxy_marshal_flags(PTR(surface), 5, NULL, omarchy_wl_proxy_version(surface), 0, region);
+    release(region, 0, 1);
+}
+
 static void on_buffer_release(void *data, void *buf)
 {
     ((ProxyData *)data)->busy = 0;

@@ -215,6 +215,13 @@ priv struct Shell {
     priv vk: VirtualKeyboard = vkbd_new(),
     priv dictation: DictationRuntime = dictation_runtime_new(),
     priv osk_auto_opened: bool = false,
+    priv osk_bound_apps: Vec<u64> = [],
+    priv last_focused_toplevel: u64 = 0,
+    priv toplevel_mru: Vec<u64> = [],
+    priv home_bar_switch_order: Vec<u64> = [],
+    priv home_bar_switch_until_ms: u64 = 0,
+    priv home_bar_last_switch: u64 = 0,
+    priv home_bar_pending_wake: bool = false,
     priv haptic_checked: bool = false,
     priv haptic_available: bool = false,
     priv commands: Vec<Vec<str>> = [],
@@ -411,6 +418,7 @@ priv fn sync_bar_inhibitor(mut s: Shell) needs { WlSys } {
 priv fn remove_host(mut s: Shell, index: u64) needs { WlSys, GlSys } {
     let .Some(h) = s.hosts.try_remove(index) else { return }
     if h.kind == .Bar { drop_inhibitor(mut s) }
+    if h.kind == .HomeBar { home_bar_hide_immediate(mut s.model.home_bar) }
     release_input(mut s,h.id)
     release_input(mut s,h.scrim.id)
     destroy_host(mut h)
@@ -474,6 +482,7 @@ priv fn layer_spec(kind: SurfaceKind, bottom: bool, height: u32, keyboard: f32 =
     match kind {
         .Bar => (WL_LAYER_TOP, "omarchy-bar", edge | WL_ANCHOR_LEFT | WL_ANCHOR_RIGHT, height.to_i32()),
         .Home => (WL_LAYER_BOTTOM, "omarchy-home", WL_ANCHOR_ALL, -1),
+        .HomeBar => (WL_LAYER_OVERLAY, "omarchy-home-bar", WL_ANCHOR_BOTTOM | WL_ANCHOR_LEFT | WL_ANCHOR_RIGHT, -1),
         .LaunchCard => (WL_LAYER_OVERLAY, "omarchy-launch-card", 0, -1),
         .Dock => (WL_LAYER_BOTTOM, "omarchy-dock", WL_ANCHOR_BOTTOM, 0),
         .Lock => (WL_LAYER_OVERLAY, "omarchy-lock", WL_ANCHOR_ALL, -1),
@@ -725,6 +734,10 @@ priv fn create_host(mut s: Shell, kind: SurfaceKind, index: u64) needs { WlSys }
         return
     }
     if overlay_passthrough(kind) { WlSys.surface_set_empty_input_rect(c_u64(s.compositor),c_u64(surface)) }
+    if kind == .HomeBar {
+        let (ow, _) = output_logical(output)
+        home_bar_set_input_rect(s.compositor, surface, ow, HOME_BAR_SURFACE_H)
+    }
     s.serial += 1
     // A session lock surface cannot receive even an empty initial commit.
     let session_role = kind == .Lock && s.session != 0
@@ -776,6 +789,10 @@ priv fn osk_visibility_changed(mut s: Shell) needs { WlSys, OsSys, std.sys.Fs } 
         }
     }
     reply_layers(mut s)
+    if s.model.osk.visible {
+        home_bar_hide_immediate(mut s.model.home_bar)
+        shell_dirty(mut s, .HomeBar)
+    }
     shell_dirty(mut s,.Control)
     shell_dirty(mut s,.Notif)
     if s.model.home.search_open { shell_dirty(mut s,.Home) }
@@ -793,13 +810,229 @@ priv fn osk_zone(mut s: Shell) needs { WlSys } {
     }
 }
 
+priv fn shell_osk_modal_active(s: Shell) -> bool {
+    s.model.home.search_open || shell_has(s, .Launcher) || password_focused(s)
+        || s.model.notes.reply_id != 0 || omarchy_menu_active(s)
+}
+
+priv fn shell_current_osk_owner(s: Shell) -> OskOwner {
+    if shell_osk_modal_active(s) { return .ShellModal }
+    let active = toplevel_focused_visible_handle(s.toplevels)
+    if active != 0 && !s.overview.overview_open && !shell_has(s, .Settings) {
+        return .App(active)
+    }
+    .None
+}
+
+priv fn osk_remember_app(mut s: Shell, handle: u64) {
+    if handle == 0 { return }
+    if !s.osk_bound_apps.contains(handle) { s.osk_bound_apps.push(handle) }
+}
+
+priv fn osk_forget_app(mut s: Shell, handle: u64) {
+    if handle == 0 { return }
+    s.osk_bound_apps.retain { h => h != handle }
+}
+
+priv fn osk_notify_daemon(s: Shell, action: str) needs { OsSys } {
+    if !s.opts.runtime.is_empty() {
+        OsSys.keyboard_notify(std.bytes.of_str("${s.opts.runtime}/omarchy-keyboard.sock"), std.bytes.of_str(action))
+    }
+}
+
+priv fn osk_suspend_for_app_leave(mut s: Shell, remember: bool) needs { std.sys.Fs, WlSys, GlSys, OsSys } {
+    if !s.model.osk.visible { return }
+    if s.model.osk.owner is .App(handle) {
+        if remember { osk_remember_app(mut s, handle) }
+        else { osk_forget_app(mut s, handle) }
+        s.model.osk.owner = .None
+        osk_close(mut s)
+        osk_notify_daemon(s, "hide")
+    }
+}
+
+priv fn osk_dismiss_for_navigation(mut s: Shell) needs { std.sys.Fs, WlSys, GlSys, OsSys } {
+    if !s.model.osk.visible { return }
+    match s.model.osk.owner {
+        .App(handle) => {
+            osk_remember_app(mut s, handle)
+            s.model.osk.owner = .None
+            osk_close(mut s)
+            osk_notify_daemon(s, "hide")
+        },
+        .ShellModal => {
+            if !shell_osk_modal_active(s) {
+                s.model.osk.owner = .None
+                osk_close(mut s)
+                osk_notify_daemon(s, "hide")
+            }
+        },
+        .None => {
+            osk_close(mut s)
+            osk_notify_daemon(s, "hide")
+        },
+    }
+}
+
+priv fn home_bar_allowed(s: Shell) -> bool {
+    !s.locked && !s.quit && !s.outputs.is_empty()
+        && !s.model.osk.visible && !shell_has(s, .Osk)
+        && !s.overview.overview_open
+        && shell_panel(s).is_none()
+        && !home_keyboard(s.model.home)
+        && !s.model.launch.active
+        && toplevel_has_visible_window(s.toplevels)
+}
+
+priv fn home_bar_set_input_rect(compositor: u64, surface: u64, w: u32, h: u32) needs { WlSys } {
+    if compositor == 0 || surface == 0 || w == 0 || h == 0 { return }
+    let ih = std.num.min(h.to_i32(), HOME_BAR_INPUT_H)
+    let iy = h.to_i32() - ih
+    WlSys.surface_set_input_rect(c_u64(compositor), c_u64(surface), 0, iy, w.to_i32(), ih)
+}
+
+priv fn home_bar_wake(mut s: Shell, now: u64) {
+    if s.locked || s.quit || s.model.osk.visible || shell_has(s, .Osk)
+        || s.overview.overview_open || shell_panel(s).is_some()
+        || home_keyboard(s.model.home) || !toplevel_has_visible_window(s.toplevels) {
+        return
+    }
+    home_bar_wake_state(mut s.model.home_bar, now, shell_reduce_motion_active(s.model.low_power, s.model.labwc_style))
+    shell_dirty(mut s, .HomeBar)
+}
+
+priv fn home_bar_sync_host(mut s: Shell) needs { WlSys, GlSys } {
+    let allowed = home_bar_allowed(s)
+    if !allowed {
+        home_bar_hide_immediate(mut s.model.home_bar)
+        remove_kind(mut s, .HomeBar)
+        return
+    }
+    if !shell_has(s, .HomeBar) && s.compositor != 0 && s.layers != 0 && !s.outputs.is_empty() {
+        create_host(mut s, .HomeBar, 0)
+    }
+}
+
+priv fn shell_home_bar_switch_app(mut s: Shell, forward: bool, now: u64)
+    needs { std.sys.Fs, WlSys, GlSys, OsSys } {
+    let current = toplevel_focused_visible_handle(s.toplevels)
+    if s.home_bar_switch_order.is_empty() || now >= s.home_bar_switch_until_ms {
+        s.home_bar_switch_order = toplevel_build_order(s.toplevels, s.toplevel_mru)
+    } else {
+        toplevel_prune_handles(mut s.home_bar_switch_order, s.toplevels, true)
+        for w in s.toplevels.windows {
+            if w.ready && !s.home_bar_switch_order.contains(w.handle) {
+                s.home_bar_switch_order.push(w.handle)
+            }
+        }
+    }
+    let target = toplevel_cycle_order(s.home_bar_switch_order, current, forward) ?? return
+    s.home_bar_switch_until_ms = now + 2500
+    s.home_bar_last_switch = target
+    if s.model.osk.visible && s.model.osk.owner is .App(oh) && oh != target {
+        osk_suspend_for_app_leave(mut s, true)
+    }
+    for w in s.toplevels.windows {
+        if w.handle == target && (w.state & 2) != 0 {
+            WlSys.toplevel_set_minimized(c_u64(target), 0)
+            break
+        }
+    }
+    if s.seat != 0 { WlSys.toplevel_activate(c_u64(target), c_u64(s.seat)) }
+    home_bar_wake(mut s, now)
+}
+
+priv fn shell_home_bar_action(mut s: Shell, action: HomeBarAction, now: u64)
+    needs { std.sys.Fs, WlSys, GlSys, OsSys } {
+    if s.locked || s.quit { return }
+    match action {
+        .None | .Wake => (),
+        .GoHome => {
+            s.home_bar_switch_order.clear()
+            s.home_bar_switch_until_ms = 0
+            osk_dismiss_for_navigation(mut s)
+            close_all_panels(mut s)
+            shell_cancel_launch(mut s, now)
+            shell_home_effect(mut s, .GoHome)
+            home_bar_sync_host(mut s)
+        },
+        .Overview => {
+            s.home_bar_switch_order.clear()
+            s.home_bar_switch_until_ms = 0
+            osk_dismiss_for_navigation(mut s)
+            close_all_panels(mut s)
+            shell_home_close(mut s)
+            shell_home_effect(mut s, .LabwcOverview)
+            home_bar_sync_host(mut s)
+        },
+        .SwitchPrev => shell_home_bar_switch_app(mut s, false, now),
+        .SwitchNext => shell_home_bar_switch_app(mut s, true, now),
+    }
+}
+
+priv fn shell_toplevel_focus_changed(mut s: Shell, closed_handle: u64, now: u64)
+    needs { std.sys.Fs, WlSys, GlSys, OsSys } {
+    if closed_handle != 0 {
+        osk_forget_app(mut s, closed_handle)
+        s.toplevel_mru.retain { h => h != closed_handle }
+        s.home_bar_switch_order.retain { h => h != closed_handle }
+    }
+    toplevel_prune_handles(mut s.osk_bound_apps, s.toplevels, false)
+    toplevel_prune_handles(mut s.toplevel_mru, s.toplevels, false)
+
+    let active = toplevel_focused_visible_handle(s.toplevels)
+    let prev = s.last_focused_toplevel
+
+    if active != 0 {
+        s.toplevel_mru.retain { h => h != active }
+        let _ = try s.toplevel_mru.insert(0, active)
+    }
+
+    if s.model.osk.visible && s.model.osk.owner is .App(owner_h) {
+        let owner_closed = closed_handle == owner_h || !(s.toplevels.windows.any { w => w.handle == owner_h })
+        if owner_closed {
+            osk_suspend_for_app_leave(mut s, false)
+        } else if active != owner_h {
+            osk_suspend_for_app_leave(mut s, true)
+        }
+    }
+
+    if active != 0 && active != prev {
+        if !s.locked && !s.overview.overview_open && !shell_has(s, .Settings)
+            && !shell_osk_modal_active(s) && !s.model.osk.visible
+            && s.osk_bound_apps.contains(active)
+            && (shell_has(s, .Osk) || (s.compositor != 0 && s.layers != 0)) {
+            osk_open(mut s)
+            if s.model.osk.visible {
+                s.model.osk.owner = .App(active)
+                osk_notify_daemon(s, "show")
+            }
+        }
+        if !s.model.osk.visible {
+            if shell_has(s, .Osk) {
+                s.home_bar_pending_wake = true
+            } else {
+                s.home_bar_pending_wake = false
+                home_bar_wake(mut s, now)
+            }
+        } else {
+            s.home_bar_pending_wake = false
+        }
+    }
+
+    s.last_focused_toplevel = active
+    home_bar_sync_host(mut s)
+}
+
 priv fn osk_open(mut s: Shell) needs { WlSys, OsSys, std.sys.Fs } {
     if s.locked || s.quit || s.outputs.is_empty() || s.model.osk.visible { return }
+    let owner = shell_current_osk_owner(s)
     home_prepare_layout(mut s.model,mut s.input,.None,s.outputs[0])
     let pos = s.model.osk.reveal.pos
     s.model.osk = osk_state_default()
     s.model.osk.theme = s.model.osk_theme
     s.model.osk.layout = s.model.osk_layout
+    s.model.osk.owner = owner
     s.model.osk.visible = true
     s.model.osk.reveal = spring_start_motion(s.model.osk.reveal,pos,1.0,0.0,shell_reduce_motion_active(s.model.low_power, s.model.labwc_style))
     s.model.osk.frame_ms = OsSys.monotonic_ms()
@@ -841,6 +1074,10 @@ priv fn osk_close(mut s: Shell) needs { WlSys, GlSys, OsSys, std.sys.Fs } {
     osk_release_contacts(mut s)
     s.osk_auto_opened = false
     s.model.osk.visible = false
+    s.model.osk.owner = .None
+    s.model.osk.sticky = 0
+    s.model.osk.locked = 0
+    s.model.osk.shift = .Off
     let now = OsSys.monotonic_ms()
     s.model.osk.frame_ms = now
     let rm = shell_reduce_motion_active(s.model.low_power, s.model.labwc_style)
@@ -854,6 +1091,11 @@ priv fn osk_expire(mut s: Shell, now: u64) needs { WlSys, GlSys } {
     let k = s.model.osk
     if k.close_by != 0 && (now >= k.close_by || (!k.reveal.active && k.reveal.pos <= 0.001)) {
         osk_finish_close(mut s)
+        if s.home_bar_pending_wake {
+            s.home_bar_pending_wake = false
+            home_bar_wake(mut s, now)
+        }
+        home_bar_sync_host(mut s)
     }
 }
 
@@ -890,22 +1132,25 @@ priv fn osk_release_contacts(mut s: Shell) {
 }
 
 priv fn osk_close_auto(mut s: Shell) needs { std.sys.Fs, OsSys, WlSys, GlSys } {
-    if s.osk_auto_opened { osk_close(mut s) }
-    else { osk_release_contacts(mut s) }
+    if s.osk_auto_opened || (s.model.osk.owner == .ShellModal && !shell_osk_modal_active(s)) {
+        osk_close(mut s)
+    } else {
+        osk_release_contacts(mut s)
+    }
 }
 
 // Only explicit shell gestures change listener policy. An IPC open may
 // itself originate from the listener and must keep its automatic ownership.
 priv fn osk_person(mut s: Shell, mode: IpcMode) needs { std.sys.Fs, WlSys, GlSys, OsSys } {
     osk_mode(mut s,mode)
-    if !s.opts.runtime.is_empty() {
-        let action = if s.model.osk.visible { "show" } else if mode == .Toggle { "disable" } else { "hide" }
-        OsSys.keyboard_notify(std.bytes.of_str("${s.opts.runtime}/omarchy-keyboard.sock"),std.bytes.of_str(action))
-    }
+    let action = if s.model.osk.visible { "show" } else if mode == .Toggle { "disable" } else { "hide" }
+    osk_notify_daemon(s, action)
 }
 
 priv fn osk_mode(mut s: Shell, mode: IpcMode) needs { std.sys.Fs, WlSys, GlSys, OsSys } {
     if mode == .Close || (mode == .Toggle && s.model.osk.visible) {
+        if s.model.osk.owner is .App(handle) { osk_forget_app(mut s, handle) }
+        osk_forget_app(mut s, toplevel_focused_visible_handle(s.toplevels))
         osk_close(mut s)
     } else {
         osk_open(mut s)
@@ -982,6 +1227,19 @@ priv fn close_panel_kind(mut s: Shell, kind: SurfaceKind) needs { std.sys.Fs, Os
         }
     }
     osk_close_auto(mut s)
+    if kind == .Settings && !s.locked && !s.overview.overview_open
+        && shell_panel(s).is_none() && !shell_osk_modal_active(s) && !s.model.osk.visible {
+        let active = toplevel_focused_visible_handle(s.toplevels)
+        if active != 0 && s.osk_bound_apps.contains(active)
+            && (shell_has(s, .Osk) || (s.compositor != 0 && s.layers != 0)) {
+            osk_open(mut s)
+            if s.model.osk.visible {
+                s.model.osk.owner = .App(active)
+                osk_notify_daemon(s, "show")
+            }
+        }
+    }
+    home_bar_sync_host(mut s)
     let _ = WlSys.flush(c_u64(s.display))
     write_center_notes(s.opts, shell_has(s, .Control), shell_has(s, .Notif), shell_has(s, .Settings))
     if kind == .Launcher || !shell_has(s, .Settings) {
@@ -1060,6 +1318,10 @@ priv fn panel_mode(mut s: Shell, kind: SurfaceKind, mode: IpcMode, power_menu: b
     s.model.clock_panel = clock_panel
     s.model.omarchy_menu.open = omarchy_menu
     open_panel_host(mut s,kind)
+    if kind == .Settings && s.model.osk.visible && s.model.osk.owner is .App(_) {
+        osk_suspend_for_app_leave(mut s, true)
+    }
+    home_bar_sync_host(mut s)
     let _ = WlSys.flush(c_u64(s.display))
     if kind == .Control && !omarchy_menu { s.refresh_hardware = true }
     if s.failure.is_empty() {
@@ -1094,7 +1356,13 @@ priv fn shell_cover(mut s: Shell, preview: bool) needs { std.sys.Fs, std.sys.Std
     if s.locked && !s.preview { return }
     if s.preview { remove_kind(mut s,.Lock) }
     reply_finish(mut s)
-    for kind in [SurfaceKind.Toast,.Osd,.Flash] { remove_kind(mut s,kind) }
+    for kind in [SurfaceKind.Toast,.Osd,.Flash,.HomeBar] { remove_kind(mut s,kind) }
+    home_bar_hide_immediate(mut s.model.home_bar)
+    s.osk_bound_apps.clear()
+    s.home_bar_switch_order.clear()
+    s.home_bar_switch_until_ms = 0
+    s.home_bar_pending_wake = false
+    s.last_focused_toplevel = 0
     s.model.notes.toast = 0
     for n in mut s.model.notes.items { n.banner = false }
     s.model.notes.items.retain { n => !n.transient }
@@ -1689,7 +1957,7 @@ priv fn home_prepare_layout(mut model: Model, mut input: ShellInput, configured:
 priv fn draw_priority(kind: SurfaceKind) -> u32 {
     match kind {
         .Lock | .Control | .Settings | .Notif => 0,
-        .Osk | .Toast | .Osd | .Flash | .LaunchCard | .Launcher => 1,
+        .Osk | .HomeBar | .Toast | .Osd | .Flash | .LaunchCard | .Launcher => 1,
         .Bar | .Home | .Dock => 2,
     }
 }
@@ -1778,6 +2046,7 @@ priv fn shell_frame(mut s: Shell, tag: u64, now: u64, stamp: Option<u32> = .None
             let _ = spring_tick(mut s.model.osk.reveal,dt.to_f32()/1000.0)
             h.dirty = true
         }
+        if h.kind == .HomeBar && home_bar_anim_step(mut s.model.home_bar, now) { h.dirty = true }
         if overlay_frame(mut s.model,h.kind,now) { h.dirty = true }
         panel_flush_refresh(mut h,s.model)
         if h.kind == .Home && home_tick(mut s.model.home,mut s.model.today,now) { h.dirty = true }
@@ -2037,6 +2306,16 @@ priv fn remove_global(mut s: Shell, name: u32) needs { std.sys.Fs, OsSys, WlSys,
     }
     if s.top_mgr != 0 && name == s.top_name {
         toplevel_release(mut s.toplevels)
+        s.osk_bound_apps.clear()
+        s.toplevel_mru.clear()
+        s.home_bar_switch_order.clear()
+        s.home_bar_switch_until_ms = 0
+        s.home_bar_pending_wake = false
+        s.last_focused_toplevel = 0
+        if s.model.osk.visible && s.model.osk.owner is .App(_) {
+            osk_suspend_for_app_leave(mut s, false)
+        }
+        home_bar_sync_host(mut s)
         shell_running(mut s)
         s.top_mgr = 0
         return
@@ -2067,6 +2346,7 @@ priv fn remove_global(mut s: Shell, name: u32) needs { std.sys.Fs, OsSys, WlSys,
             shell_home_close(mut s)
             shell_cancel_launch(mut s,OsSys.monotonic_ms())
             osk_close_immediate(mut s)
+            home_bar_hide_immediate(mut s.model.home_bar)
             gesture_reset(mut s.gestures)
             lock_drag_reset(mut s.model.lock_drag)
             drop_inhibitor(mut s)
@@ -2113,13 +2393,14 @@ priv fn layer_closed(mut s: Shell, tag: u64) needs { std.sys.Fs, OsSys, WlSys, G
 }
 
 priv fn host_needs_output_configure(kind: SurfaceKind) -> bool {
-    kind is .Bar | .Osk | .Lock | .Home | .Flash | .Notif | .Control | .Settings
+    kind is .Bar | .Osk | .HomeBar | .Lock | .Home | .Flash | .Notif | .Control | .Settings
 }
 
 priv fn host_size_matches_output(kind: SurfaceKind, size: (u32, u32), out_w: u32, out_h: u32) -> bool {
     match kind {
         .Bar => size.0 == out_w,
         .Osk => (size.0 == 0 || size.0 == out_w) && (size.1 == 0 || size.1 == osk_height_for(out_w.to_f32(),out_h.to_f32()).to_u32()),
+        .HomeBar => (size.0 == 0 || size.0 == out_w) && (size.1 == 0 || size.1 == HOME_BAR_SURFACE_H),
         .Lock | .Home | .Flash | .Notif | .Control | .Settings => size == (out_w, out_h),
         _ => true,
     }
@@ -2173,6 +2454,14 @@ priv fn output_event(mut s: Shell, ev: WlEvent) needs { WlSys, GlSys } {
                 h.waiting = false
                 h.awaiting_configure = !(h.configured is .Some(size) && host_size_matches_output(.Osk,size,out_w,out_h))
                 if h.role is .Layer(proxy) && proxy != 0 { configure_layer(proxy,h.surface,.Osk,s.bottom,s.model) }
+                h.dirty = !h.awaiting_configure
+                continue
+            }
+            if h.kind == .HomeBar {
+                h.waiting = false
+                h.awaiting_configure = !(h.configured is .Some(size) && host_size_matches_output(.HomeBar,size,out_w,out_h))
+                if h.role is .Layer(proxy) && proxy != 0 { configure_layer(proxy,h.surface,.HomeBar,s.bottom,s.model) }
+                home_bar_set_input_rect(s.compositor, h.surface, out_w, HOME_BAR_SURFACE_H)
                 h.dirty = !h.awaiting_configure
                 continue
             }
@@ -3922,6 +4211,9 @@ priv fn cancel_contacts(mut s: Shell, touch: bool) needs { OsSys } {
         home_cancel_input(mut s.model.home,mut s.model.today)
         shell_dirty(mut s,.Home)
     }
+    if home_bar_cancel(mut s.model.home_bar, touch, OsSys.monotonic_ms(), shell_reduce_motion_active(s.model.low_power, s.model.labwc_style)) {
+        shell_dirty(mut s, .HomeBar)
+    }
     let layer_cancel = false
     for p in s.input.contacts {
         if p.finger.is_some() == touch && p.layer_from is .Some(layer) {
@@ -3999,6 +4291,16 @@ priv fn shell_press(mut s: Shell, mut worker: HwWorker, host: u64, finger: Optio
         if (kind == .Lock) != s.locked { return }
         if kind == .Osk && !s.model.osk.visible {
             let _ = gesture_up(mut s.gestures,finger ?? POINTER_GESTURE_FINGER,stamp)
+            return
+        }
+        if kind == .HomeBar {
+            if s.model.home_bar.dragging { return }
+            let now = if stamp != 0 && s.opts.self_test { stamp } else { OsSys.monotonic_ms() }
+            let rm = shell_reduce_motion_active(s.model.low_power, s.model.labwc_style)
+            home_bar_down(mut s.model.home_bar, finger, x, y, now, rm)
+            s.input.contacts.retain { p => p.finger != finger }
+            s.input.contacts.push(Press { finger, host, kind, hit: .None, x, y, stamp: now, start_x: x, start_y: y })
+            shell_dirty(mut s, .HomeBar)
             return
         }
         let hit = if kind == .Osk {
@@ -4117,6 +4419,15 @@ priv fn shell_motion(mut s: Shell, mut worker: HwWorker, finger: Option<i32>, x:
         let dx = x-p.start_x
         let dy = y-p.start_y
         if p.kind == .Osk { return osk_motion(mut s,i,x,y,stamp) }
+        if p.kind == .HomeBar {
+            let now = if stamp != 0 && s.opts.self_test { stamp } else { OsSys.monotonic_ms() }
+            if home_bar_motion(mut s.model.home_bar, finger, x, y, now) {
+                shell_dirty(mut s, .HomeBar)
+            }
+            s.input.contacts[i].x = x
+            s.input.contacts[i].y = y
+            return
+        }
         if p.consumed {
             p.x = x
             p.y = y
@@ -4209,6 +4520,14 @@ priv fn shell_release(mut s: Shell, mut worker: HwWorker, finger: Option<i32>, c
                 }
             }
             if !consumed && !p.chord { osk_commit(mut s,mut worker,p) }
+            return
+        }
+        if p.kind == .HomeBar {
+            let now = if stamp != 0 && s.opts.self_test { stamp } else { OsSys.monotonic_ms() }
+            let rm = shell_reduce_motion_active(s.model.low_power, s.model.labwc_style)
+            let action = home_bar_up(mut s.model.home_bar, finger, now, rm)
+            shell_dirty(mut s, .HomeBar)
+            shell_home_bar_action(mut s, action, now)
             return
         }
         if p.kind == .Home && shell_home_up(mut s,p,OsSys.monotonic_ms()) { return }
@@ -4476,6 +4795,16 @@ priv fn configure_host(mut s: Shell, event: WlEvent) needs { WlSys } {
         }
         h.awaiting_configure = false
         if overlay_passthrough(h.kind) { WlSys.surface_set_empty_input_rect(c_u64(s.compositor),c_u64(h.surface)) }
+        if h.kind == .HomeBar {
+            let bw = ev.u1
+            let bh = ev.u2
+            if (bw == 0 || bh == 0) && output_for(s.outputs, h.output) is .Some(o) {
+                let (ow, _) = output_logical(o)
+                if bw == 0 { bw = ow }
+                if bh == 0 { bh = HOME_BAR_SURFACE_H }
+            }
+            home_bar_set_input_rect(s.compositor, h.surface, bw, bh)
+        }
         h.configured = .Some((ev.u1, ev.u2))
         h.dirty = true
         h.waiting = false
@@ -4534,6 +4863,16 @@ priv fn dispatch_shell_event(mut s: Shell, mut worker: HwWorker, ev: WlEvent)
         shell_callback(mut s, ev)
     } else if kind == WL_EV_TOPLEVEL_FINISHED && ev.handle.to_u64() == s.top_mgr {
         toplevel_release(mut s.toplevels)
+        s.osk_bound_apps.clear()
+        s.toplevel_mru.clear()
+        s.home_bar_switch_order.clear()
+        s.home_bar_switch_until_ms = 0
+        s.home_bar_pending_wake = false
+        s.last_focused_toplevel = 0
+        if s.model.osk.visible && s.model.osk.owner is .App(_) {
+            osk_suspend_for_app_leave(mut s, false)
+        }
+        home_bar_sync_host(mut s)
         shell_running(mut s)
         s.top_mgr = 0
     } else if kind >= WL_EV_TOPLEVEL_NEW && kind <= WL_EV_TOPLEVEL_CLOSED {
@@ -4548,6 +4887,8 @@ priv fn dispatch_shell_event(mut s: Shell, mut worker: HwWorker, ev: WlEvent)
                     launch_begin_dismiss(mut s.model.launch,now)
                     shell_dirty(mut s,launch_surface(s.model.launch))
                 }
+                let closed_h: u64 = if kind == WL_EV_TOPLEVEL_CLOSED { ev.handle.to_u64() } else { 0 }
+                shell_toplevel_focus_changed(mut s, closed_h, now)
                 let effect = overview_update(mut s.overview,toplevel_count(s.toplevels),kind == WL_EV_TOPLEVEL_CLOSED,now)
                 shell_home_effect(mut s,effect)
             }
@@ -4707,20 +5048,34 @@ priv fn shell_command(mut s: Shell, mut worker: HwWorker, command: IpcCommand) -
         .HomeActive => return if !s.locked && !s.overview.overview_open && !toplevel_has_visible_window(s.toplevels) { "true" } else { "false" },
         .HomePage => if !s.locked { shell_home_reset(mut s) },
         .GoHome => if !s.locked {
+            osk_dismiss_for_navigation(mut s)
             close_all_panels(mut s)
             shell_cancel_launch(mut s,OsSys.monotonic_ms())
             shell_home_effect(mut s,.GoHome)
+            home_bar_sync_host(mut s)
         },
         .Overview => if !s.locked {
+            osk_dismiss_for_navigation(mut s)
             close_all_panels(mut s)
             shell_home_close(mut s)
             shell_home_effect(mut s,.LabwcOverview)
+            home_bar_sync_host(mut s)
         },
         .OverviewChanged(opened) => {
-            if opened && shell_has(s, .Settings) {
-                close_panel_kind(mut s, .Settings)
+            let now = OsSys.monotonic_ms()
+            if opened {
+                if shell_has(s, .Settings) {
+                    close_panel_kind(mut s, .Settings)
+                }
+                osk_dismiss_for_navigation(mut s)
+                s.last_focused_toplevel = 0
             }
-            overview_changed(mut s.overview,opened,toplevel_count(s.toplevels),OsSys.monotonic_ms())
+            overview_changed(mut s.overview,opened,toplevel_count(s.toplevels),now)
+            if !opened {
+                shell_toplevel_focus_changed(mut s, 0, now)
+            } else {
+                home_bar_sync_host(mut s)
+            }
         },
         .WindowModeStatus => return window_mode_name(s.model.window_mode),
         .SetWindowMode(mode) => if !s.locked {
@@ -5083,6 +5438,9 @@ priv fn shell_tick(mut s: Shell, mut worker: HwWorker, devices: DeviceWorker, no
         }
     }
     osk_expire(mut s,now)
+    let (hb_dirty, hb_action) = home_bar_tick_state(mut s.model.home_bar, now, shell_reduce_motion_active(s.model.low_power, s.model.labwc_style))
+    if hb_dirty { shell_dirty(mut s, .HomeBar) }
+    if hb_action != .None { shell_home_bar_action(mut s, hb_action, now) }
     // A release exactly at the target can settle without a frame callback.
     for h in mut s.hosts { panel_flush_refresh(mut h,s.model) }
     power_poll_tick(mut s,mut worker,now)
@@ -5352,7 +5710,12 @@ priv fn shell_reload(mut s: Shell, changes: ReloadMask, force: bool = false)
     if changes.osk_visible {
         let visible = keyboard_visible(s.opts.runtime)
         if visible != s.model.osk.visible {
-            if visible { osk_open_auto(mut s) } else { osk_close(mut s) }
+            if visible {
+                if !s.overview.overview_open { osk_open_auto(mut s) }
+            } else {
+                if s.model.osk.owner is .App(handle) { osk_forget_app(mut s, handle) }
+                osk_close(mut s)
+            }
         }
     }
     if changes.rotation_lock || changes.display_state || changes.nightlight {
@@ -5501,6 +5864,9 @@ priv fn shell_deadline(s: Shell, now: u64, minute: u64) -> u64 {
     for h in s.warm { deadline = std.num.min(deadline,h.parked_at+WARM_IDLE_MS) }
     if s.home_suspend_at != 0 { deadline = std.num.min(deadline,s.home_suspend_at) }
     if s.model.osk.close_by != 0 { deadline = std.num.min(deadline,s.model.osk.close_by) }
+    if home_bar_deadline_state(s.model.home_bar, now) is .Some(at) {
+        deadline = std.num.min(deadline, at)
+    }
     if power_followup_allowed(s) { deadline = std.num.min(deadline,s.power_followup_at) }
     if power_poll_active(s) { deadline = std.num.min(deadline,if s.power_poll_at == 0 { now } else { s.power_poll_at }) }
     shell_home_deadlines(s,mut deadline)
