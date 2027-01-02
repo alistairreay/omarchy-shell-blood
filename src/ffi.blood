@@ -307,6 +307,7 @@ pub shareable extern service WlSys {
     fn surface_set_buffer_scale(surface: std.ffi.CU64, scale: i32) -> () = "omarchy_wl_surface_set_buffer_scale"
     fn surface_set_opaque_rect(compositor: std.ffi.CU64, surface: std.ffi.CU64, w: i32, h: i32) -> () = "omarchy_wl_surface_set_opaque_rect"
     fn surface_set_empty_input_rect(compositor: std.ffi.CU64, surface: std.ffi.CU64) -> () = "omarchy_wl_surface_set_empty_input_rect"
+    fn surface_set_input_rect(compositor: std.ffi.CU64, surface: std.ffi.CU64, x: i32, y: i32, w: i32, h: i32) -> () = "omarchy_wl_surface_set_input_rect"
     fn trace_panel_begin() -> i32 = "omarchy_wl_trace_panel_begin"
     fn trace_panel_end() -> i32 = "omarchy_wl_trace_panel_end"
     fn trace_scrim_commits() -> i32 = "omarchy_wl_trace_scrim_commits"

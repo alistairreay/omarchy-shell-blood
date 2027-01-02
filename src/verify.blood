@@ -354,7 +354,7 @@ priv fn expected_actions(kind: SurfaceKind, page: u64) -> Vec<UiAction> {
         .Notif => [.Close, .Dnd, .Clear],
         .Launcher => [.Close, .FocusSearch],
         .Settings => [.Close],
-        .Osk | .Home | .LaunchCard | .Toast | .Flash | .Osd => [],
+        .Osk | .Home | .HomeBar | .LaunchCard | .Toast | .Flash | .Osd => [],
     }
     if kind == .Launcher {
         if page == 0 {
@@ -812,6 +812,7 @@ priv fn verify_suite() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std
     report_group(mut summary, "Wave 14 Omarchy A shell: 37-agent filter, theme bg thumbs, Clock Panel, DNS switcher & dock dedup", check_wave14_shell_upgrade())
     report_group(mut summary, "Wave 14.1 fixes: Settings top-bar swipe, bottom-edge Home/Overview dismiss & 420 ms radial theme reveal", check_wave14_1_fixes())
     report_group(mut summary, "Wave 14.2: decoupled OSK themes, Super key, 5-row Terminal, CapsLock isolation, swipe-dismiss & Omarchy Menu", check_wave14_2_osk_and_menu())
+    report_group(mut summary, "App-bound OSK lifecycle and iPadOS Home Indicator pill gestures", check_osk_app_bind_and_home_bar())
     report_group(mut summary, "Stay Awake idle-only inhibitor and 30s respawn backoff", check_inhibit_idle_and_backoff())
     let executable = wallpaper_readable("/proc/self/exe")
     if OsSys.stat_mtime_size(std.bytes.of_str(executable),mut size.slice_mut(0,2)) == 0 {
@@ -12619,5 +12620,313 @@ pub fn check_wave14_2_osk_and_menu() -> bool
         if !omarchy_menu_active(s) || s.model.control.reveal.target != 1.0 || s.model.omarchy_menu.route != "root" { return false }
         let _ = shell_command(mut s, mut worker, .OmarchyMenu { mode: .Toggle, menu: "root" })
         s.model.control.reveal.target == 0.0
+    }
+}
+
+priv fn verify_toplevel_state(mut s: Shell, mut worker: HwWorker, handle: u64, state: u32)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, OsSys, WlSys, GlSys } {
+    let ev = wl_event_zero()
+    ev.handle = c_u64(handle)
+    ev.kind = WL_EV_TOPLEVEL_STATE
+    ev.u0 = state
+    dispatch_shell_event(mut s, mut worker, ev)
+    ev.kind = WL_EV_TOPLEVEL_DONE
+    dispatch_shell_event(mut s, mut worker, ev)
+}
+
+pub fn check_osk_app_bind_and_home_bar() -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, OsSys, ImgSys, GlSys, WlSys } {
+    let tmp = std.r#test.TempDir.new_in("/tmp", "osk-homebar-") ?? return false
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let root = tmp.path()
+    let env = verify_env(root) ?? return false
+    provide { std.sys.Env.Fixed(move env) } {
+        // --- Part B1: Home Indicator geometry, layer spec & Dark/Light rendering ---
+        let spec = layer_spec(.HomeBar, false, 28)
+        if spec.0 != WL_LAYER_OVERLAY || spec.1 != "omarchy-home-bar"
+            || spec.2 != (WL_ANCHOR_BOTTOM | WL_ANCHOR_LEFT | WL_ANCHOR_RIGHT) || spec.3 != -1
+            || surface_kind_size(.HomeBar, 0) != (0, HOME_BAR_SURFACE_H)
+            || HOME_BAR_INPUT_H != 22 { return false }
+        if home_bar_pill_width(1024.0, 768.0) != 134.0 || home_bar_pill_width(768.0, 1024.0) != 110.0 { return false }
+
+        let hb0 = home_bar_state_default()
+        let land_r = home_bar_pill_rect(1024.0, 44.0, 1024.0, 768.0, hb0)
+        if land_r.w != 134.0 || land_r.h != 5.0 || land_r.x != 445.0 || land_r.y != 31.0 { return false }
+        let port_r = home_bar_pill_rect(768.0, 44.0, 768.0, 1024.0, hb0)
+        if port_r.w != 110.0 || port_r.h != 5.0 || port_r.x != 329.0 || port_r.y != 31.0 { return false }
+
+        let p = verify_painter()
+        defer painter_destroy(mut p)
+        let m = layout_model()
+        m.home.w = 1024.0
+        m.home.h = 768.0
+        // Idle alpha=0 emits zero quads.
+        m.home_bar.alpha = 0.0
+        let hits: Vec<Hit> = []
+        painter_begin(mut p, 1024, HOME_BAR_SURFACE_H, 2)
+        ui_paint(.HomeBar, mut p, m, .None, mut hits)
+        if !p.rounded_quads.is_empty() || !hits.is_empty() { return false }
+        // Dark & Light adaptive dual-tone pill draws crisp halo + body in 1 batch.
+        m.home_bar.alpha = 1.0
+        for light in [false, true] {
+            m.theme = verify_theme(if light { VERIFY_LATTE } else { VERIFY_COLORS }, "")
+            painter_begin(mut p, 1024, HOME_BAR_SURFACE_H, 2)
+            ui_paint(.HomeBar, mut p, m, .None, mut hits)
+            if p.rounded_quads.len() != 2 || painter_batch_count(p) > 2 { return false }
+            let halo_q = p.rounded_quads[0]
+            let body_q = p.rounded_quads[1]
+            if light {
+                if halo_q.fr < 0.3 || body_q.fr > 0.2 { return false }
+            } else {
+                if halo_q.fr > 0.05 || body_q.fr < 0.7 { return false }
+            }
+        }
+
+        // --- Part B2: Visibility fade-in, 2800ms hold, 320ms fade-out & zero idle timers ---
+        let hb = home_bar_state_default()
+        if home_bar_deadline_state(hb, 1000).is_some() { return false }
+        home_bar_wake_state(mut hb, 1000, false)
+        if hb.fade_at != 3800 || !hb.alpha_track.active { return false }
+        let (d_mid, a_mid) = home_bar_tick_state(mut hb, 1080, false)
+        if !d_mid || a_mid != .None || hb.alpha <= 0.1 || hb.alpha >= 1.0 { return false }
+        let (_, _) = home_bar_tick_state(mut hb, 1160, false)
+        if hb.alpha != 1.0 || hb.alpha_track.active || home_bar_deadline_state(hb, 1200) != .Some(3800) { return false }
+        // At t=3800 auto-fade begins over 320ms -> settles at t=4120 with zero pending timers.
+        let (d_fade, _) = home_bar_tick_state(mut hb, 3800, false)
+        if !d_fade || !hb.alpha_track.active || hb.fade_at != 0 { return false }
+        let (_, _) = home_bar_tick_state(mut hb, 3960, false)
+        if hb.alpha <= 0.05 || hb.alpha >= 0.95 { return false }
+        let (_, _) = home_bar_tick_state(mut hb, 4120, false)
+        if hb.alpha != 0.0 || hb.alpha_track.active || home_bar_deadline_state(hb, 4120).is_some() { return false }
+
+        // --- Part C1-C4: Pure HomeBar gestures (tap, drag kinematics, swipe up, swipe up & hold, horizontal) ---
+        // C1: Short tap wakes pill, never triggers Home or Overview.
+        hb = home_bar_state_default()
+        home_bar_down(mut hb, .Some(1), 512.0, 34.0, 1000, false)
+        let _ = home_bar_motion(mut hb, .Some(1), 516.0, 29.0, 1040)
+        if home_bar_up(mut hb, .Some(1), 1080, false) != .Wake || hb.fade_at != 3880 { return false }
+
+        // C2: Live upward lift & horizontal glide stay bounded and spring back to (0,0).
+        hb = home_bar_state_default()
+        home_bar_down(mut hb, .Some(2), 512.0, 34.0, 2000, false)
+        let _ = home_bar_motion(mut hb, .Some(2), 592.0, -26.0, 2060)
+        if hb.offset_y.pos >= -10.0 || hb.offset_y.pos < -HOME_BAR_MAX_LIFT
+            || hb.offset_x.pos <= 15.0 || hb.offset_x.pos > HOME_BAR_MAX_GLIDE { return false }
+        let lifted = home_bar_pill_rect(1024.0, 44.0, 1024.0, 768.0, hb)
+        if lifted.w <= 134.0 || lifted.y >= 31.0 || lifted.y < 2.0 { return false }
+        if !home_bar_cancel(mut hb, true, 2100, false) || hb.dragging { return false }
+        let st = 2100u64
+        for _ in 0..80 {
+            st += 16
+            let _ = home_bar_anim_step(mut hb, st)
+            if !hb.offset_x.active && !hb.offset_y.active { break }
+        }
+        if hb.offset_x.pos != 0.0 || hb.offset_y.pos != 0.0 { return false }
+
+        // C3a: Fast upward flick (30pt in 40ms -> vel=0.75) -> GoHome.
+        hb = home_bar_state_default()
+        home_bar_down(mut hb, .Some(3), 512.0, 34.0, 3000, false)
+        let _ = home_bar_motion(mut hb, .Some(3), 514.0, 4.0, 3040)
+        if home_bar_up(mut hb, .Some(3), 3050, false) != .GoHome { return false }
+
+        // C3b: Upward drag > 44pt released immediately -> GoHome.
+        hb = home_bar_state_default()
+        home_bar_down(mut hb, .Some(4), 512.0, 34.0, 4000, false)
+        let _ = home_bar_motion(mut hb, .Some(4), 512.0, -18.0, 4120)
+        if home_bar_up(mut hb, .Some(4), 4135, false) != .GoHome { return false }
+
+        // C4a: Swipe up > 28pt and hold >= 160ms triggers Overview live via tick; lift does not double-fire.
+        hb = home_bar_state_default()
+        home_bar_down(mut hb, .Some(5), 512.0, 34.0, 5000, false)
+        let _ = home_bar_motion(mut hb, .Some(5), 512.0, 0.0, 5080)
+        let (_, act_early) = home_bar_tick_state(mut hb, 5239, false)
+        if act_early != .None || hb.consumed { return false }
+        let (_, act_hold) = home_bar_tick_state(mut hb, 5240, false)
+        if act_hold != .Overview || !hb.consumed { return false }
+        if home_bar_up(mut hb, .Some(5), 5280, false) != .None { return false }
+
+        // C4b: Drag up 50pt, pause 200ms, then release -> Overview (not GoHome).
+        hb = home_bar_state_default()
+        home_bar_down(mut hb, .Some(6), 512.0, 34.0, 6000, false)
+        let _ = home_bar_motion(mut hb, .Some(6), 512.0, -16.0, 6080)
+        if home_bar_up(mut hb, .Some(6), 6280, false) != .Overview { return false }
+
+        // C5a: Horizontal swipe left/right thresholds (|dx| > 42, |dx| > |dy|*1.4).
+        hb = home_bar_state_default()
+        home_bar_down(mut hb, .Some(7), 450.0, 34.0, 7000, false)
+        let _ = home_bar_motion(mut hb, .Some(7), 510.0, 30.0, 7090)
+        if home_bar_up(mut hb, .Some(7), 7100, false) != .SwitchPrev { return false }
+        hb = home_bar_state_default()
+        home_bar_down(mut hb, .Some(8), 550.0, 34.0, 7200, false)
+        let _ = home_bar_motion(mut hb, .Some(8), 490.0, 31.0, 7290)
+        if home_bar_up(mut hb, .Some(8), 7300, false) != .SwitchNext { return false }
+
+        // --- Part A + C5b + C6: Full Shell Integration (App-bound OSK + HomeBar + Settings/Home non-conflict) ---
+        let s = verify_shell_new()
+        defer painter_destroy(mut s.painter)
+        defer dictation_shutdown(mut s)
+        s.opts.runtime = root.clone()
+        s.outputs.push(OutputInfo { name: 1, proxy: 0, scale: 2, width: 2048, height: 1536 })
+        s.model.home.w = 1024.0
+        s.model.home.h = 768.0
+        let worker = HwWorker { jobs: std.sync.Channel.new<HwJob>(0), samples: std.sync.Channel.new<HwSample>(0), thread: .None, sequence: 0 }
+        defer hw_worker_stop(move worker)
+
+        // On Home with zero windows: HomeBar is disallowed.
+        if home_bar_allowed(s) { return false }
+
+        // Seed 3 apps: Foot (10), OmaTube (20), Folio (30). Focus Foot (10).
+        seed_toplevel(mut s.toplevels, 10, "foot", "Foot")
+        seed_toplevel(mut s.toplevels, 20, "omatube", "OmaTube")
+        seed_toplevel(mut s.toplevels, 30, "folio", "Folio")
+        verify_toplevel_state(mut s, mut worker, 10, 4)
+        if s.last_focused_toplevel != 10 || !home_bar_allowed(s) || s.model.home_bar.fade_at == 0 { return false }
+
+        // A1: Open OSK while Foot (10) is active -> bound to .App(10), HomeBar hides!
+        let osk_h = verify_headless_host(50, .Osk)
+        osk_h.presented = true
+        s.hosts.push(move osk_h)
+        s.hosts.push(verify_headless_host(51, .HomeBar))
+        osk_person(mut s, .Open)
+        s.model.osk.reveal.pos = 1.0
+        s.model.osk.sticky = MOD_CTRL
+        s.model.osk.shift = .OneShot
+        if !s.model.osk.visible || s.model.osk.owner != .App(10)
+            || home_bar_allowed(s) || s.model.home_bar.alpha != 0.0
+            || (std.sys.Fs.read_text("$root/omarchy-keyboard-visible") ?? "") != "1\n" { return false }
+
+        // Go Home -> immediately closes OSK, clears modifiers & exclusive state, remembers App 10!
+        let _ = shell_command(mut s, mut worker, .GoHome)
+        if s.model.osk.visible || s.model.osk.owner != .None
+            || s.model.osk.sticky != 0 || s.model.osk.locked != 0 || s.model.osk.shift != .Off
+            || !s.osk_bound_apps.contains(10)
+            || (std.sys.Fs.read_text("$root/omarchy-keyboard-visible") ?? "") != "0\n" { return false }
+        osk_expire(mut s, s.model.osk.close_by)
+        if shell_has(s, .Osk) { return false }
+        // Minimize all apps (simulating labwc --home) -> OSK stays closed & HomeBar stays hidden on Home!
+        verify_toplevel_state(mut s, mut worker, 10, 2)
+        verify_toplevel_state(mut s, mut worker, 20, 2)
+        verify_toplevel_state(mut s, mut worker, 30, 2)
+        if s.model.osk.visible || shell_has(s, .Osk) || home_bar_allowed(s) || shell_has(s, .HomeBar) { return false }
+
+        // A2: Activate OmaTube (20) -> OSK stays CLOSED, HomeBar allowed & wakes brightly!
+        verify_toplevel_state(mut s, mut worker, 20, 4)
+        if s.model.osk.visible || !home_bar_allowed(s) || s.model.home_bar.fade_at == 0 { return false }
+
+        // Return to Foot (10) -> Foot's app-bound OSK smoothly restores, HomeBar hides!
+        let osk_h2 = verify_headless_host(52, .Osk)
+        osk_h2.presented = true
+        s.hosts.push(move osk_h2)
+        verify_toplevel_state(mut s, mut worker, 20, 0)
+        verify_toplevel_state(mut s, mut worker, 10, 4)
+        if !s.model.osk.visible || s.model.osk.owner != .App(10) || home_bar_allowed(s) { return false }
+
+        // A3: Switch directly from Foot (10) to OmaTube (20) -> Foot's OSK immediately dismisses,
+        // OmaTube never inherits Foot's keyboard, and HomeBar wakes once OSK finishes closing!
+        s.model.osk.reveal.pos = 1.0
+        verify_toplevel_state(mut s, mut worker, 10, 0)
+        verify_toplevel_state(mut s, mut worker, 20, 4)
+        if s.model.osk.visible || s.model.osk.owner != .None || !s.home_bar_pending_wake { return false }
+        osk_expire(mut s, s.model.osk.close_by)
+        if shell_has(s, .Osk) || s.home_bar_pending_wake || s.model.home_bar.fade_at == 0 { return false }
+
+        // A4: Explicit Hide in Foot (10) clears remembered binding so switching away and back stays closed.
+        let osk_h3 = verify_headless_host(53, .Osk)
+        osk_h3.presented = true
+        s.hosts.push(move osk_h3)
+        verify_toplevel_state(mut s, mut worker, 20, 0)
+        verify_toplevel_state(mut s, mut worker, 10, 4)
+        if !s.model.osk.visible { return false }
+        osk_person(mut s, .Close)
+        osk_expire(mut s, s.model.osk.close_by)
+        if s.model.osk.visible || s.osk_bound_apps.contains(10) { return false }
+        verify_toplevel_state(mut s, mut worker, 10, 0)
+        verify_toplevel_state(mut s, mut worker, 20, 4)
+        let osk_h4 = verify_headless_host(54, .Osk)
+        s.hosts.push(move osk_h4)
+        verify_toplevel_state(mut s, mut worker, 20, 0)
+        verify_toplevel_state(mut s, mut worker, 10, 4)
+        if s.model.osk.visible { return false }
+        remove_kind(mut s, .Osk)
+
+        // A5: Overview dismisses app-bound OSK and suppresses inotify re-open while Overview is open.
+        let osk_h5 = verify_headless_host(55, .Osk)
+        osk_h5.presented = true
+        s.hosts.push(move osk_h5)
+        osk_person(mut s, .Open)
+        s.model.osk.reveal.pos = 1.0
+        if !s.model.osk.visible || s.model.osk.owner != .App(10) { return false }
+        let _ = shell_command(mut s, mut worker, .OverviewChanged(true))
+        if s.model.osk.visible || home_bar_allowed(s) { return false }
+        osk_expire(mut s, s.model.osk.close_by)
+        if !atomic_write_file("$root/omarchy-keyboard-visible", std.bytes.of_str("1\n")) { return false }
+        shell_reload(mut s, ReloadMask { osk_visible: true })
+        if s.model.osk.visible { return false }
+        let _ = shell_command(mut s, mut worker, .OverviewChanged(false))
+
+        // A6: Closing the owning app clears OSK and forgets its handle.
+        let osk_h6 = verify_headless_host(56, .Osk)
+        osk_h6.presented = true
+        s.hosts.push(move osk_h6)
+        osk_person(mut s, .Open)
+        s.model.osk.reveal.pos = 1.0
+        if !s.model.osk.visible || s.model.osk.owner != .App(10) { return false }
+        let ev_close = wl_event_zero()
+        ev_close.handle = c_u64(10)
+        ev_close.kind = WL_EV_TOPLEVEL_CLOSED
+        dispatch_shell_event(mut s, mut worker, ev_close)
+        osk_expire(mut s, s.model.osk.close_by)
+        if s.model.osk.visible || shell_has(s, .Osk) || s.osk_bound_apps.contains(10) { return false }
+
+        // A7: ShellModal owner closes cleanly when Home Spotlight Search closes (never leaks!).
+        s.model.home.search_open = true
+        let osk_h7 = verify_headless_host(57, .Osk)
+        s.hosts.push(move osk_h7)
+        osk_open(mut s)
+        if !s.model.osk.visible || s.model.osk.owner != .ShellModal { return false }
+        shell_home_close(mut s)
+        if s.model.osk.visible || shell_has(s, .Osk) { return false }
+
+        // C5b: Live horizontal HomeBar swipe cycles smoothly through open apps [20, 30, 40].
+        seed_toplevel(mut s.toplevels, 40, "omaweb", "OmaWeb")
+        verify_toplevel_state(mut s, mut worker, 30, 0)
+        verify_toplevel_state(mut s, mut worker, 40, 0)
+        verify_toplevel_state(mut s, mut worker, 20, 4)
+        s.hosts.push(verify_headless_host(60, .HomeBar))
+        // Swipe left (dx = -60) -> next open app in order (not 20).
+        shell_press(mut s, mut worker, 60, .Some(1), 540.0, 34.0, 8000)
+        shell_motion(mut s, mut worker, .Some(1), 480.0, 32.0, 8080)
+        shell_release(mut s, mut worker, .Some(1), false, 8090)
+        let first_next = s.home_bar_last_switch
+        if first_next == 0 || first_next == 20 { return false }
+        verify_toplevel_state(mut s, mut worker, 20, 0)
+        verify_toplevel_state(mut s, mut worker, first_next, 4)
+        // Swipe left again within 2.5s -> advances to the third app (no A<->B ping-pong!).
+        shell_press(mut s, mut worker, 60, .Some(2), 540.0, 34.0, 8400)
+        shell_motion(mut s, mut worker, .Some(2), 480.0, 32.0, 8480)
+        shell_release(mut s, mut worker, .Some(2), false, 8490)
+        let second_next = s.home_bar_last_switch
+        if second_next == 0 || second_next == 20 || second_next == first_next { return false }
+        verify_toplevel_state(mut s, mut worker, first_next, 0)
+        verify_toplevel_state(mut s, mut worker, second_next, 4)
+        // Swipe right (dx = +60) -> steps back to first_next!
+        shell_press(mut s, mut worker, 60, .Some(3), 480.0, 34.0, 8800)
+        shell_motion(mut s, mut worker, .Some(3), 540.0, 32.0, 8880)
+        shell_release(mut s, mut worker, .Some(3), false, 8890)
+        if s.home_bar_last_switch != first_next { return false }
+
+        // C6: Opening Settings hides/removes HomeBar so Settings bottom-32px dismiss has zero conflict.
+        s.warm.push(verify_parked_host(61, .Settings))
+        shell_settings(mut s, .Open, "theme")
+        if !shell_has(s, .Settings) || shell_has(s, .HomeBar) || home_bar_allowed(s) { return false }
+        close_panel_kind(mut s, .Settings)
+        if shell_has(s, .Settings) || !home_bar_allowed(s) { return false }
+
+        // Lock screen hides HomeBar cleanly.
+        s.hosts.push(verify_headless_host(62, .HomeBar))
+        s.locked = true
+        if home_bar_allowed(s) { return false }
+        s.locked = false
+        s.failure.is_empty()
     }
 }

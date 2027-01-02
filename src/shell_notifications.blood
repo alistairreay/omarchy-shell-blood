@@ -341,6 +341,7 @@ priv fn overlay_sync(mut s: Shell, now: u64) needs { WlSys, GlSys, OsSys, std.sy
     overlay_host(mut s,.Toast,s.model.notes.toast != 0)
     overlay_host(mut s,.Osd,s.model.display_osd.visible)
     overlay_host(mut s,.Flash,s.model.flash.active)
+    home_bar_sync_host(mut s)
 }
 
 priv fn control_route(mut s: Shell, module: str, mode: IpcMode, power_menu: bool = false) needs { std.sys.Fs, OsSys, WlSys, GlSys } {
