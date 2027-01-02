@@ -812,6 +812,7 @@ priv fn verify_suite() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std
     report_group(mut summary, "Wave 14 Omarchy A shell: 37-agent filter, theme bg thumbs, Clock Panel, DNS switcher & dock dedup", check_wave14_shell_upgrade())
     report_group(mut summary, "Wave 14.1 fixes: Settings top-bar swipe, bottom-edge Home/Overview dismiss & 420 ms radial theme reveal", check_wave14_1_fixes())
     report_group(mut summary, "Wave 14.2: decoupled OSK themes, Super key, 5-row Terminal, CapsLock isolation, swipe-dismiss & Omarchy Menu", check_wave14_2_osk_and_menu())
+    report_group(mut summary, "Stay Awake idle-only inhibitor and 30s respawn backoff", check_inhibit_idle_and_backoff())
     let executable = wallpaper_readable("/proc/self/exe")
     if OsSys.stat_mtime_size(std.bytes.of_str(executable),mut size.slice_mut(0,2)) == 0 {
         let _ = try std.sys.Stdio.write_out("$executable ${size[1].to_i64()} bytes\n")
@@ -11982,6 +11983,41 @@ priv fn verify_wave13_13_stay_awake(root: str) -> bool
     if hw_compute_restore_idle_cmd(hs) != "idle-config 600 120" { return false }
     if !atomic_write_file("$cfg_dir/omarchy/lowpower.json", std.bytes.of_str("{\"enabled\":true,\"aggressive_sleep\":true}")) { return false }
     if hw_compute_restore_idle_cmd(hs) != "idle-config 90 90" { return false }
+
+    true
+}
+
+pub fn check_inhibit_idle_and_backoff() -> bool needs { OsSys } {
+    // 1. C shim must request --what=idle (not --what=idle:sleep, which polkit rejects for non-root users)
+    let buf = Vec.filled<u8>(64, 0)
+    let n = OsSys.inhibit_what(mut buf.slice_mut(0, 64))
+    if n <= 0 { return false }
+    let what = std.text.from_utf8_lossy(buf.view_of()[0..n.to_u64()])
+    if what != "--what=idle" { return false }
+
+    // 2. Minimum 30s backoff constant
+    if INHIBIT_RETRY_BACKOFF_MS < 30000 { return false }
+
+    // 3. Unexpected child exit sets a 30s cooldown and blocks immediate respawn on subsequent ticks
+    let hs = HwState { hw: hardware_default(), seq: 0, inhibitor: .Some((2147483647, -1)), want_inhibit: true }
+    hw_inhibit_maintain_at(mut hs, 1000)
+    let expected_retry = 1000u64 + INHIBIT_RETRY_BACKOFF_MS
+    if hs.inhibitor.is_some() || hs.inhibit_retry_after_ms != expected_retry { return false }
+    if hw_inhibit_can_retry(hs, 1000) || hw_inhibit_can_retry(hs, expected_retry - 1) { return false }
+
+    // Repeated ticks and duplicate Inhibit(true) during cooldown must not respawn or shorten backoff
+    hw_inhibit_maintain_at(mut hs, 1001)
+    hw_inhibit_maintain_at(mut hs, 15000)
+    hw_inhibit_maintain_at(mut hs, expected_retry - 1)
+    hw_inhibit_at(mut hs, true, 15000)
+    if hs.inhibitor.is_some() || hs.inhibit_retry_after_ms != expected_retry { return false }
+
+    // Once cooldown expires, retry is permitted again
+    if !hw_inhibit_can_retry(hs, expected_retry) { return false }
+
+    // Turning Stay Awake OFF clears want_inhibit and resets backoff for a future manual toggle ON
+    hw_inhibit_at(mut hs, false, 15000)
+    if hs.want_inhibit || hs.inhibit_retry_after_ms != 0 || hw_inhibit_can_retry(hs, expected_retry) { return false }
 
     true
 }

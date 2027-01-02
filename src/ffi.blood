@@ -569,9 +569,11 @@ pub shareable extern service OsSys {
     /// Sends a single control command to omarchy-powerd (`/run/omarchy-powerd.sock` or `$OMARCHY_POWERD_SOCK`).
     /// Returns 0 on `"ok"` reply, < 0 on connection/protocol error.
     fn powerd_send(cmd: [u8]) -> i32 = "omarchy_os_powerd_send"
-    /// Starts `systemd-inhibit --what=idle:sleep --mode=block --why="Omarchy Stay Awake" cat` with piped stdin.
+    /// Starts `systemd-inhibit --what=idle --mode=block --why="Omarchy Stay Awake" cat` with piped stdin.
     /// Writes `[pid, write_fd]` into `out_pair` (len >= 2). Returns 0 on success, < 0 on failure.
     fn inhibit_start(mut out_pair: [i32]) -> i32 = "omarchy_os_inhibit_start"
+    /// Writes the `--what=...` argument passed to `systemd-inhibit` into `out`. Returns byte length or < 0.
+    fn inhibit_what(mut out: [u8]) -> i32 = "omarchy_os_inhibit_what"
     /// Stops inhibitor by closing `write_fd` and checking/reaping `pid`.
     fn inhibit_stop(pid: i32, write_fd: i32) -> () = "omarchy_os_inhibit_stop"
     /// Returns 1 if `pid` is still alive, 0 if exited/reaped.

@@ -979,10 +979,20 @@ int32_t omarchy_os_powerd_send(const uint8_t *cmd, size_t len)
     return strncmp(reply, "ok", 2) == 0 ? 0 : -EIO;
 }
 
+static const char *const INHIBIT_WHAT = "--what=idle";
+
+int32_t omarchy_os_inhibit_what(uint8_t *out, size_t len)
+{
+    size_t n = strlen(INHIBIT_WHAT);
+    if (!out || len < n) return -EINVAL;
+    memcpy(out, INHIBIT_WHAT, n);
+    return (int32_t)n;
+}
+
 int32_t omarchy_os_inhibit_start(int32_t *pair, size_t len)
 {
     if (!pair || len < 2) return -EINVAL;
-    char *argv[] = { "systemd-inhibit", "--what=idle:sleep", "--mode=block",
+    char *argv[] = { "systemd-inhibit", (char *)INHIBIT_WHAT, "--mode=block",
                      "--why=Omarchy Stay Awake", "cat", NULL };
     int ends[2];
     int rc = make_pipe(ends);

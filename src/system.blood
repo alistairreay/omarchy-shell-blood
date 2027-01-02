@@ -569,6 +569,7 @@ priv struct HwState {
     priv seq: u64,
     priv inhibitor: Option<(i32, i32)>,
     priv want_inhibit: bool = false,
+    priv inhibit_retry_after_ms: u64 = 0,
     priv idle_restore_cmd: str = "idle-config 300 0",
     priv self_test: bool = false,
 }
@@ -606,18 +607,50 @@ priv fn hw_compute_restore_idle_cmd(state: HwState) -> str needs { std.sys.Fs } 
     if !state.idle_restore_cmd.is_empty() { state.idle_restore_cmd.clone() } else { "idle-config 300 0" }
 }
 
-priv fn hw_inhibit(mut state: HwState, on: bool) needs { OsSys } {
+pub const INHIBIT_RETRY_BACKOFF_MS: u64 = 30000
+
+priv fn hw_inhibit_can_retry(state: HwState, now_ms: u64) -> bool {
+    state.want_inhibit && state.inhibitor.is_none() && now_ms >= state.inhibit_retry_after_ms
+}
+
+priv fn hw_inhibit_note_exit(mut state: HwState, now_ms: u64) {
+    state.inhibitor = .None
+    state.inhibit_retry_after_ms = now_ms.saturating_add(INHIBIT_RETRY_BACKOFF_MS)
+}
+
+priv fn hw_inhibit_at(mut state: HwState, on: bool, now_ms: u64) needs { OsSys } {
+    let was_wanted = state.want_inhibit
     state.want_inhibit = on
-    if on && state.inhibitor.is_none() {
-        let pair = Vec.filled<i32>(2, -1)
-        if OsSys.inhibit_start(mut pair.slice_mut(0, 2)) == 0 {
-            state.inhibitor = .Some((pair[0], pair[1]))
+    if on {
+        if !was_wanted { state.inhibit_retry_after_ms = 0 }
+        if state.inhibitor.is_none() && now_ms >= state.inhibit_retry_after_ms {
+            let pair = Vec.filled<i32>(2, -1)
+            if OsSys.inhibit_start(mut pair.slice_mut(0, 2)) == 0 {
+                state.inhibitor = .Some((pair[0], pair[1]))
+            } else {
+                state.inhibit_retry_after_ms = now_ms.saturating_add(INHIBIT_RETRY_BACKOFF_MS)
+            }
         }
-    } else if !on {
+    } else {
+        state.inhibit_retry_after_ms = 0
         if state.inhibitor is .Some((pid, fd)) {
             OsSys.inhibit_stop(pid, fd)
             state.inhibitor = .None
         }
+    }
+}
+
+priv fn hw_inhibit(mut state: HwState, on: bool) needs { OsSys } {
+    hw_inhibit_at(mut state, on, OsSys.monotonic_ms())
+}
+
+priv fn hw_inhibit_maintain_at(mut state: HwState, now_ms: u64) needs { OsSys } {
+    if state.inhibitor is .Some((pid, fd)) && OsSys.child_alive(pid) == 0 {
+        OsSys.fd_close(fd)
+        hw_inhibit_note_exit(mut state, now_ms)
+    }
+    if hw_inhibit_can_retry(state, now_ms) {
+        hw_inhibit_at(mut state, true, now_ms)
     }
 }
 
@@ -785,13 +818,7 @@ priv fn hw_run(jobs: std.sync.Receiver<HwJob>, samples: std.sync.Sink<HwSample>,
             if batch.refresh || batch.mask != 0 {
                 hw_sample(mut state.hw,if batch.refresh { HW_ALL } else { batch.mask },home,state_root,config_root)
             }
-            if state.inhibitor is .Some((pid, fd)) && OsSys.child_alive(pid) == 0 {
-                OsSys.fd_close(fd)
-                state.inhibitor = .None
-            }
-            if state.want_inhibit && state.inhibitor.is_none() {
-                hw_inhibit(mut state, true)
-            }
+            hw_inhibit_maintain_at(mut state, OsSys.monotonic_ms())
             OsSys.reap_children()
         }
         state.hw.inhibited = state.inhibitor.is_some()
