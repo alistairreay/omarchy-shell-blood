@@ -397,11 +397,17 @@ priv fn settings_theme_card_fg(mut p: Painter, a: SettingsState, t: Theme, g: Gr
     let canvas = rect(cell.x, cell.y, cell.w, cell.h - 32.0)
     let rad = ui_rounded(t, canvas)
     if settings_thumb_slot(a, v.bg_path).is_some() {
-        // Two disjoint gradient strips: identical visual density, half the alpha-blend overdraw!
-        let wash_a = rect(canvas.x, canvas.y + canvas.h - 62.0, canvas.w, 16.0)
-        let wash_b = rect(canvas.x, canvas.y + canvas.h - 46.0, canvas.w, 46.0)
-        painter_rect_rgba(mut p, wash_a, 0.0, v.bg, 0.48)
-        painter_rect_rgba(mut p, wash_b, 0.0, v.bg, 0.78)
+        // Smooth 5-band vertical scrim (disjoint, zero overdraw, eliminates visible band step).
+        let bands: Vec<(f32, f32, f32)> = [
+            (72.0, 12.0, 0.14),
+            (60.0, 12.0, 0.30),
+            (48.0, 12.0, 0.50),
+            (36.0, 12.0, 0.68),
+            (24.0, 24.0, 0.82),
+        ]
+        for band in bands {
+            painter_rect_rgba(mut p, rect(canvas.x, canvas.y + canvas.h - band.0, canvas.w, band.1), 0.0, v.bg, band.2)
+        }
     }
     // Crisp Aa typography preview in the theme's foreground color.
     let aa_ink = theme_text_on(t, v.fg, v.bg)

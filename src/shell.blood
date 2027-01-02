@@ -1386,15 +1386,19 @@ priv fn panel_mode(mut s: Shell, kind: SurfaceKind, mode: IpcMode, power_menu: b
             if kind == .Settings {
                 if mode == .Toggle && settings_is_xdg(s) && !settings_is_active(s)
                     && toplevel_find_settings(s.toplevels).is_some() {
-                    close_all_panels(mut s)
+                    close_panel_kind(mut s, .Control)
+                    close_panel_kind(mut s, .Notif)
+                    close_panel_kind(mut s, .Launcher)
                     let _ = settings_activate_existing(s)
                 } else {
                     close_panel_kind(mut s, .Settings)
                 }
             } else if kind == .Notif { center_close(mut s) } else { control_close(mut s) }
         } else if kind == .Settings {
-            close_all_panels(mut s)
-            let _ = settings_activate_existing(s)
+            close_panel_kind(mut s, .Control)
+            close_panel_kind(mut s, .Notif)
+            close_panel_kind(mut s, .Launcher)
+            if settings_is_xdg(s) { let _ = settings_activate_existing(s) }
         } else if kind == .Control && s.model.control.reveal.target == 0.0 {
             control_snap(mut s.model.control,true,0.0,OsSys.monotonic_ms(),shell_reduce_motion_active(s.model.low_power, s.model.labwc_style))
             shell_dirty(mut s,.Control)
