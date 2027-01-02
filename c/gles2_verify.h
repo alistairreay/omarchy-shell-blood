@@ -46,7 +46,14 @@ static void trace_region(GLenum target, int level, int x, int y, int w, int h,
 {
     (void)target; (void)level; (void)x; (void)y; (void)element;
     if (trace.host) return;
-    if (w != 112 || h != 112 || !data || type != GL_RGBA) trace.invalid = 1;
+    // 112 px icons carry a transparent one-texel gutter unless they touch the edge.
+    if ((w != 112 && w != 113) || (h != 112 && h != 113) || !data || type != GL_RGBA) trace.invalid = 1;
+    else if (w == 113 || h == 113) {
+        const uint8_t *px = data;
+        for (int row = 0; row < h; ++row)
+            for (int col = 0; col < w; ++col)
+                if ((col >= 112 || row >= 112) && memcmp(px + ((size_t)row * w + col) * 4, "\0\0\0\0", 4)) trace.invalid = 1;
+    }
     ++trace.regions;
 }
 static void trace_view(int x, int y, int w, int h) { (void)x; (void)y; (void)w; (void)h; }
@@ -431,7 +438,10 @@ uint64_t omarchy_gl_trace_window(void)
     w->shared->atlas_filter = GL_NEAREST;
     w->shared->reveal_prog = 20;
     w->shared->reveal_quad_vbo = 21;
+    w->shared->reveal_blit_prog = 22;
+    w->shared->reveal_mesh_ibo = 23;
     w->shared->reveal_u_size = 2;
+    w->shared->reveal_blit_u_inv = 2;
     w->shared->reveal_u_center = 2;
     for (int i = 0; i < PROGRAM_COUNT; ++i)
         w->shared->programs[i] = (Program){i+1,0,textured(i) ? 1 : -1,generation,2,3,4};
@@ -550,6 +560,32 @@ int32_t omarchy_gl_verify_stream(void)
         omarchy_gl_begin_frame(win, 128, 128, 0, 0, 0, 1);
         omarchy_gl_draw_opaque(win, verts, 3, indices, 3, 128, 128);
         ok = !omarchy_gl_end_frame(win) && trace.arrays == 1 && !trace.full;
+    }
+    // A 56 px downscale and a 111 px near-miss form one linear run; two exact
+    // 112 px icons form a crisp run whose UVs reach the outer texel edges, and
+    // replay leaves the icon atlas on GL_NEAREST. The glass rim never discards.
+    if (ok) {
+        uint64_t win = HANDLE(current);
+        const float u0 = 0.5f / 1024.0f, u1 = 111.5f / 1024.0f;
+        RgbaQuad icons[4] = {
+            { .x = 2, .y = 2, .w = 56, .h = 56, .u0 = u0, .v0 = u0, .u1 = u1, .v1 = u1, .a = 1 },
+            { .x = 6, .y = 6, .w = 112, .h = 111, .u0 = u0, .v0 = u0, .u1 = u1, .v1 = u1, .a = 1 },
+            { .x = 4, .y = 4, .w = 112, .h = 112, .u0 = u0, .v0 = u0, .u1 = u1, .v1 = u1, .a = 1 },
+            { .x = 8, .y = 8, .w = 112, .h = 112, .u0 = u0, .v0 = u0, .u1 = u1, .v1 = u1, .a = 1 } };
+        memset(&trace, 0, sizeof(trace));
+        ok = omarchy_gl_begin_frame(win, 128, 128, 0, 0, 0, 1) && s->rgba_w == 1024 && s->rgba_h == 1024;
+        size_t first = s->count;
+        omarchy_gl_draw_rgba(win, icons, 4, 128, 128);
+        enum { VERT = sizeof(RgbaVert) / sizeof(float) };
+        const Draw *d = &s->draws[first];
+        const float *soft = (const float *)(s->vbuf + d[0].vertex_offset);
+        const float *sharp = (const float *)(s->vbuf + d[1].vertex_offset);
+        ok = ok && s->count == first + 2 && !d[0].crisp && d[1].crisp && d[0].count == 12 && d[1].count == 12 &&
+             soft[6] == u0 && soft[VERT + 6] == u1 && sharp[6] == 0.0f && sharp[7] == 0.0f &&
+             sharp[VERT + 6] == 112.0f / 1024.0f && sharp[2 * VERT + 7] == 112.0f / 1024.0f &&
+             !s->recording_crisp && crisp_du == 0.0f &&
+             omarchy_gl_end_frame(win) && s->rgba_filter == GL_NEAREST &&
+             !strstr(HEX_GLASS_FS, "discard");
     }
     if (ok) {
         extern int32_t omarchy_os_memfd_create(const uint8_t *, size_t);

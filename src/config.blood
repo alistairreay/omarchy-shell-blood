@@ -67,7 +67,7 @@ pub fn parse_options() -> Options needs { std.sys.Env, std.sys.Stdio } {
                 return move opts
             },
             "--version" | "-V" => {
-                let _ = try std.sys.Stdio.write_out("omarchy-shell-blood 0.2.1\n")
+                let _ = try std.sys.Stdio.write_out("omarchy-shell-blood 0.2.2\n")
                 opts.exit_early = true
                 return move opts
             },
@@ -239,6 +239,13 @@ pub struct ShellConfig {
     pub weather_unit: str,
     pub require_pin: bool,
     pub bar_background: BarBackgroundMode,
+    pub notif_stack: bool = false,
+}
+
+priv fn config_stack(data: std.json.Value) -> Option<bool> {
+    let notifications = data.get("notifications") ?? return .None
+    let stack = notifications.get("stack") ?? return .None
+    stack.as_bool()
 }
 
 priv fn config_pin(data: std.json.Value) -> Option<bool> {
@@ -327,7 +334,8 @@ priv fn shell_config_from_value(data: std.json.Value, standard: std.json.Value) 
     let lock = config_idle(data,"lock") ?? (config_idle(standard,"lock") ?? 300)
     let blank = config_idle(data,"blank") ?? (config_idle(standard,"blank") ?? 0)
     if lock > 0 && blank >= lock { blank = 0 }
-    ShellConfig { bottom, clock24, blank, lock, battery_percentage, dock: move dock, dock_size, dock_auto_hide, keyboard_theme, keyboard_layout, today: move today, weather_unit: move unit, require_pin, bar_background }
+    let notif_stack = config_stack(data) ?? (config_stack(standard) ?? false)
+    ShellConfig { bottom, clock24, blank, lock, battery_percentage, dock: move dock, dock_size, dock_auto_hide, keyboard_theme, keyboard_layout, today: move today, weather_unit: move unit, require_pin, bar_background, notif_stack }
 }
 
 pub fn parse_shell_config_json(text: str) -> ShellConfig {

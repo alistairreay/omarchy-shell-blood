@@ -112,8 +112,59 @@ pub fn toplevel_active_handle(t: ToplevelTracker) -> u64 {
     0
 }
 
+pub fn toplevel_focused_visible_handle(t: ToplevelTracker) -> u64 {
+    for w in t.windows {
+        if w.ready && (w.state & 2) == 0 && (w.state & 4) != 0 { return w.handle }
+    }
+    0
+}
+
 pub fn toplevel_has_visible_window(t: ToplevelTracker) -> bool {
     t.windows.any { w => w.ready && (w.state & 2) == 0 }
+}
+
+pub fn toplevel_build_order(t: ToplevelTracker, mru: Vec<u64>) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for h in mru {
+        if !order.contains(h) && (t.windows.any { w => w.ready && w.handle == h }) {
+            order.push(h)
+        }
+    }
+    for w in t.windows {
+        if w.ready && !order.contains(w.handle) {
+            order.push(w.handle)
+        }
+    }
+    move order
+}
+
+pub fn toplevel_cycle_order(order: Vec<u64>, current: u64, forward: bool) -> Option<u64> {
+    let n = order.len()
+    if n < 2 { return .None }
+    let idx = 0u64
+    for i in 0..n {
+        if order[i] == current { idx = i; break }
+    }
+    let next = if forward { (idx + 1) % n } else { (idx + n - 1) % n }
+    .Some(order[next])
+}
+
+pub fn toplevel_prune_handles(mut handles: Vec<u64>, t: ToplevelTracker, ready_only: bool) {
+    handles.retain { h => t.windows.any { w => w.handle == h && (!ready_only || w.ready) } }
+}
+
+pub fn toplevel_find_settings(t: ToplevelTracker) -> Option<(u64, u32)> {
+    let best: Option<(u64, u32)> = .None
+    let rank = 0u32
+    for w in t.windows {
+        if !w.ready || w.app_id.is_empty() { continue }
+        let id = desktop_id(w.app_id)
+        if std.text.eq_ignore_ascii_case(id, "org.omarchy.settings") {
+            let score: u32 = if (w.state & 2) != 0 { 1 } else if (w.state & 4) != 0 { 3 } else { 2 }
+            if score > rank { best = .Some((w.handle, w.state)); rank = score }
+        }
+    }
+    best
 }
 
 pub fn toplevel_find_for_app(t: ToplevelTracker, app: AppEntry) -> Option<u64> {

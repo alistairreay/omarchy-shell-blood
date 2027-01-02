@@ -1,8 +1,24 @@
 namespace omarchy_shell
 
+// Home and the Standard Dock draw 56 pt tiles: 112 physical pixels at the Retina
+// scale of 2, so the default raster is sampled 1:1. The Large Dock draws
+// round(56 pt x 1.18) = 66 pt tiles, so that mode rasterizes at 132 px instead.
 priv const ICON_PX: u32 = 112
 priv const ICON_BYTES: u64 = 50176
 priv const ICON_CAPACITY: u64 = 81
+
+priv fn icon_target_px(size: DockSize) -> u32 {
+    match size {
+        .Large => (std.f32.round(std.num.clamp(56.0 * dock_size_scale(.Large), 38.0, 72.0)) * 2.0).to_u32(),
+        _ => ICON_PX,
+    }
+}
+
+priv fn icon_bytes(px: u32) -> u64 { px.to_u64() * px.to_u64() * 4 }
+
+// 1024 x 1024 holds 9 x 9 = 81 icons of 112 px. Larger rasters need a 2048-wide
+// atlas: 15 x 7 = 105 icons of 132 px fit in 2048 x 1024 (8 MiB, SGX max 2048).
+priv fn icon_atlas_w(px: u32) -> u32 { if px > ICON_PX { 2048 } else { 1024 } }
 
 @derive(Copy)
 pub struct IconSlot {
@@ -19,6 +35,8 @@ pub struct IconCache {
     pub generation: u64 = 1,
     pub revision: u64 = 0,
     pub texture_gen: u64 = 1,
+    // Raster size of the generation being decoded. Records keep their own slot size.
+    pub px: u32 = ICON_PX,
     priv atlas: RgbaAtlas = rgba_atlas_new(1024, 512),
     priv slots: Map<str, u64> = Map.new<str, u64>(),
     priv records: Vec<IconRecord> = [],
@@ -42,7 +60,9 @@ priv fn icon_catalog_changed(before: Catalog, after: Catalog) -> bool {
 }
 
 priv fn icon_invalidate(mut cache: IconCache) {
-    cache = IconCache { generation: cache.generation + 1, texture_gen: cache.texture_gen + 1 }
+    let px = cache.px
+    cache = IconCache { generation: cache.generation + 1, texture_gen: cache.texture_gen + 1, px,
+        atlas: rgba_atlas_new(icon_atlas_w(px), 512), staging_atlas: rgba_atlas_new(icon_atlas_w(px), 512) }
 }
 
 // Keep currently visible icons rendered on screen while IconWorker decodes the new
@@ -55,10 +75,17 @@ priv fn icon_begin_refresh(mut cache: IconCache) {
     cache.generation += 1
     cache.queued = false
     cache.staging = true
-    cache.staging_atlas = rgba_atlas_new(1024, 512)
+    cache.staging_atlas = rgba_atlas_new(icon_atlas_w(cache.px), 512)
     cache.staging_slots = Map.new<str, u64>()
     cache.staging_records.clear()
     cache.staging_expected = 0
+}
+
+// Returns true when the raster size changed and the caller must refresh the atlas.
+priv fn icon_set_px(mut cache: IconCache, px: u32) -> bool {
+    if px == 0 || cache.px == px { return false }
+    cache.px = px
+    true
 }
 
 priv fn icon_commit_staging(mut cache: IconCache) {
@@ -68,13 +95,14 @@ priv fn icon_commit_staging(mut cache: IconCache) {
     cache.revision = cache.records.len()
     cache.texture_gen += 1
     cache.staging = false
-    cache.staging_atlas = rgba_atlas_new(1024, 512)
+    cache.staging_atlas = rgba_atlas_new(icon_atlas_w(cache.px), 512)
     cache.staging_expected = 0
 }
 
 priv struct IconJob {
     priv generation: u64,
     priv requests: Vec<(str, str)>,
+    priv px: u32 = ICON_PX,
     priv theme_dir: str = "",
     priv cache_dir: str = "",
 }
@@ -97,23 +125,25 @@ priv fn icon_slot(c: IconCache, key: str) -> Option<IconSlot> {
 }
 
 priv fn icon_pack_into(mut atlas: RgbaAtlas, mut slots: Map<str, u64>, mut records: Vec<IconRecord>,
-    move key: str, move pixels: Vec<u8>) -> bool {
-    if pixels.len() != ICON_BYTES || slots.contains(key) { return false }
-    let cell = rgba_atlas_pack(mut atlas, ICON_PX, ICON_PX)
+    px: u32, move key: str, move pixels: Vec<u8>) -> bool {
+    if px == 0 || px > atlas.w || pixels.len() != icon_bytes(px) || slots.contains(key) { return false }
+    let cell = rgba_atlas_pack(mut atlas, px, px)
     if cell.is_none() && atlas.h == 512 {
         atlas.h = 1024
         for r in mut records {
             r.slot.v0 *= 0.5
             r.slot.v1 *= 0.5
         }
-        cell = rgba_atlas_pack(mut atlas, ICON_PX, ICON_PX)
+        cell = rgba_atlas_pack(mut atlas, px, px)
     }
     let (x, y) = cell ?? return false
+    let width = atlas.w.to_f32()
     let height = atlas.h.to_f32()
     // Sample texel centres so linear filtering never reaches the uninitialised gutter.
-    let slot = IconSlot { x, y, w: ICON_PX, h: ICON_PX,
-        u0: (x.to_f32()+0.5)/1024.0, v0: (y.to_f32()+0.5)/height,
-        u1: ((x+ICON_PX).to_f32()-0.5)/1024.0, v1: ((y+ICON_PX).to_f32()-0.5)/height }
+    // The GL shim widens these by half a texel when it samples 1:1 with GL_NEAREST.
+    let slot = IconSlot { x, y, w: px, h: px,
+        u0: (x.to_f32()+0.5)/width, v0: (y.to_f32()+0.5)/height,
+        u1: ((x+px).to_f32()-0.5)/width, v1: ((y+px).to_f32()-0.5)/height }
     let index = records.len()
     slots.insert(move key, index)
     records.push(move IconRecord { slot, pixels: move pixels })
@@ -131,7 +161,7 @@ priv fn icon_accept(mut cache: IconCache, move result: IconResult) -> bool {
     }
     let IconResult { key, pixels, .. } = move result
     if cache.staging {
-        if !icon_pack_into(mut cache.staging_atlas, mut cache.staging_slots, mut cache.staging_records, move key, move pixels) {
+        if !icon_pack_into(mut cache.staging_atlas, mut cache.staging_slots, mut cache.staging_records, cache.px, move key, move pixels) {
             return false
         }
         if cache.staging_expected > 0 && cache.staging_records.len() >= cache.staging_expected {
@@ -140,7 +170,7 @@ priv fn icon_accept(mut cache: IconCache, move result: IconResult) -> bool {
         }
         return false
     }
-    if !icon_pack_into(mut cache.atlas, mut cache.slots, mut cache.records, move key, move pixels) {
+    if !icon_pack_into(mut cache.atlas, mut cache.slots, mut cache.records, cache.px, move key, move pixels) {
         return false
     }
     cache.revision = cache.records.len()
@@ -172,11 +202,12 @@ priv fn icon_run(ep: IconEndpoints) needs { IconSys, OsSys } {
             }
             let (id, name) = job.requests[i].clone()
             i += 1
-            let pixels = Vec.filled<u8>(ICON_BYTES, 0)
+            let bytes = icon_bytes(job.px)
+            let pixels = Vec.filled<u8>(bytes, 0)
             let info = OmarchyIconInfo {}
-            if IconSys.load_rgba(std.bytes.of_str(name), std.bytes.of_str(id), ICON_PX,
+            if IconSys.load_rgba(std.bytes.of_str(name), std.bytes.of_str(id), job.px,
                 std.bytes.of_str(job.theme_dir), std.bytes.of_str(job.cache_dir),
-                mut pixels.slice_mut(0, ICON_BYTES), mut info) == 1 {
+                mut pixels.slice_mut(0, bytes), mut info) == 1 {
                 let result = IconResult { generation: job.generation, key: "$id|$name", pixels: move pixels }
                 if ep.results.try_send(move result).is_err() { return }
                 loaded += 1

@@ -17,8 +17,26 @@ priv fn settings_facts() -> Vec<(str,str)> needs { std.sys.Fs } {
     if device.is_empty() { device = "iPad 3,3 / S5L8945X" }
     if kernel.is_empty() { kernel = "Linux" }
     let uptime = settings_uptime(std.sys.Fs.read_text("/proc/uptime") ?? "")
-    [("Device",move device),("Kernel",move kernel),("Shell","Omarchy Blood v2"),
-        ("GPU","PowerVR SGX543MP4"),("Uptime",move uptime)]
+    let name = settings_hostname(std.sys.Fs.read_text("/etc/hostname") ?? "", std.sys.Fs.read_text("/proc/sys/kernel/hostname") ?? "")
+    let omarchy = settings_omarchy_version(std.sys.Fs.read_text("/usr/share/omarchy/version") ?? "")
+    [("Name",move name),("Device",move device),("Omarchy",move omarchy),("Kernel",move kernel),
+        ("Shell","Omarchy Blood 0.2.2"),("GPU","PowerVR SGX543MP4"),("Uptime",move uptime)]
+}
+
+// /etc/hostname is the configured name; the kernel name covers images without one.
+priv fn settings_hostname(etc: str, kernel: str) -> str {
+    for line in etc.lines() {
+        let name = line.trim()
+        if !name.is_empty() && !name.starts_with("#") { return move name }
+    }
+    let name = kernel.trim()
+    if name.is_empty() { "iPad" } else { move name }
+}
+
+priv fn settings_omarchy_version(raw: str) -> str {
+    let lines = raw.lines()
+    let version = if lines.is_empty() { "" } else { lines[0].trim() }
+    if version.is_empty() { "Omarchy A" } else { move version }
 }
 
 priv fn settings_card(m: Model, w: f32, h: f32) -> Rect {
@@ -26,6 +44,10 @@ priv fn settings_card(m: Model, w: f32, h: f32) -> Rect {
     let width = std.f32.min(w,dims.0.to_f32())
     let height = std.f32.min(h,dims.1.to_f32())
     rect((w-width)*0.5,if dims.2 == 0 { (h-height)*0.5 } else { h-height },width,height)
+}
+
+priv fn settings_card_for(m: Model, w: f32, h: f32, full_window: bool) -> Rect {
+    if full_window { rect(0.0, 0.0, w, h) } else { settings_card(m, w, h) }
 }
 
 priv fn settings_wide(card: Rect) -> bool {
@@ -126,7 +148,7 @@ priv fn settings_theme_label(slug: str) -> str {
 
 pub fn ui_settings_draw(mut p: Painter, m: Model, mut hits: Vec<Hit>) needs { GlSys } {
     let t: view Theme = m.theme
-    let card = settings_card(m,p.w,p.h)
+    let card = settings_card_for(m,p.w,p.h,p.separate_scrim)
     let g = ground_panel(.Settings,t)
     let look = t.menu
     if !p.separate_scrim {
@@ -146,7 +168,13 @@ pub fn ui_settings_draw(mut p: Painter, m: Model, mut hits: Vec<Hit>) needs { Gl
     let list = settings_list(m,card)
     let pixel = 1.0/p.scale
     let x = card.x+20.0
-    if !settings_wide(card) && !list {
+    let font_page = !list && m.settings.page == .Font
+    if font_page {
+        let back = rect(pane.x+8.0,card.y+6.0,132.0,44.0)
+        ui_type(mut p,t,back,"‹ Appearance",.Body,g.hue(t,t.palette.accent),true)
+        ui_hit(mut hits,back,.SettingsBack)
+        if !settings_wide(card) { x = back.x+back.w+4.0 }
+    } else if !settings_wide(card) && !list {
         let back = rect(card.x+8.0,card.y+6.0,76.0,44.0)
         ui_centered(mut p,back,"‹ Back",t.font.body,g.hue(t,t.palette.accent))
         ui_hit(mut hits,back,.SettingsBack)
@@ -169,7 +197,7 @@ pub fn ui_settings_draw(mut p: Painter, m: Model, mut hits: Vec<Hit>) needs { Gl
         scroll_thumb(mut p,rect_inset(rail,4.0),m.settings.nav_scroll_y,m.settings.nav_max_scroll,g.text)
         painter_pop_clip(mut p)
         settings_clip_hits(mut hits,nav,rail)
-        let header_pad = if pane.w >= 540.0 { 24.0f32 } else { 16.0f32 }
+        let header_pad = if font_page { 144.0f32 } else if pane.w >= 540.0 { 24.0f32 } else { 16.0f32 }
         painter_draw_text(mut p,rect(pane.x+header_pad,card.y,pane.w-header_pad-68.0,56.0),settings_title(m.settings.page),std.f32.max(18.0, t.font.heading + 2.0),g.text,false,true)
         painter_rect_rgba(mut p,rect(pane.x-pixel,pane.y,pixel,pane.h),0.0,g.text,0.09)
     }
@@ -221,29 +249,47 @@ priv fn settings_height(m: Model,pane: Rect) -> f32 {
     let rows = match a.page {
         .Theme => (172.0 + 12.0) * ((a.themes.len()+cols-1)/cols).to_f32(),
         .Background => 58.0 + (wallpaper_height(b,cols)+12.0)*((a.backgrounds.len()+cols-1)/cols).to_f32(),
-        .Appearance => 1452.0 + (icon_h + 12.0)*((a.icons.len()+cols-1)/cols).to_f32(),
+        .Font => 46.0*std.num.max(1u64,a.fonts.len()).to_f32() + if a.font_error { 46.0 } else { 0.0 },
+        .Appearance => settings_icons_offset() + 344.0 + (icon_h + 12.0)*((a.icons.len()+cols-1)/cols).to_f32(),
         .Display => if b.w < 332.0 { 548.0 } else { 498.0 },
         .Power => 980.0,
-        .Wifi => 272.0+56.0*m.wifi_modal.networks.len().to_f32(),
+        .Wifi => 272.0+56.0*m.wifi_modal.networks.len().to_f32() + if settings_dns_visible(m) { 88.0 } else { 0.0 },
         .Bluetooth => 220.0+56.0*m.bt_modal.devices.len().to_f32(),
         .Sound => 414.0+50.0*(hw.audio_sinks.len()+hw.audio_sources.len()).to_f32(),
-        .Lock => 180.0,
+        .Notifications => 180.0,
+        .Lock => if a.sshd_known && !a.sshd_installed { 274.0 } else { 364.0 },
         .DateTime => 294.0+50.0*(if a.tz_list.is_empty() { SETTINGS_TZ_COUNT } else { a.tz_list.len() }).to_f32(),
         .Shortcuts => 72.0+50.0*(7+a.keys.len()).to_f32(),
-        .About => 448.0,
+        .About => 448.0 + 40.0*(std.num.max(5u64,a.facts.len())-5).to_f32(),
     }
     rows+28.0
 }
 
-priv fn settings_bounds(mut m: Model) {
-    let card = settings_card(m,m.home.w,m.home.h)
+// Dividers split Look, Hardware and System groups in the sidebar.
+priv fn settings_nav_divider(page: SettingsPage) -> bool { page == .Display || page == .Lock }
+
+priv fn settings_nav_height() -> f32 {
+    let rows = 0.0f32
+    for page in settings_pages() { rows += if settings_nav_divider(page) { 56.0 } else { 46.0 } }
+    rows + 20.0
+}
+
+// DNS applies to the active Wi-Fi connection, so the selector needs one.
+priv fn settings_dns_visible(m: Model) -> bool { m.hw.wifi && !m.hw.ssid.is_empty() }
+
+priv fn settings_bounds_card(mut m: Model, card: Rect) {
     let pane = settings_pane(card)
-    let nav: f32 = 592.0
+    let nav = settings_nav_height()
     let height = if settings_list(m,card) { nav } else { settings_height(m,pane) }
     m.settings.max_scroll = std.f32.max(0.0,height-pane.h)
     m.settings.scroll_y = std.num.clamp(m.settings.scroll_y,0.0,m.settings.max_scroll)
     m.settings.nav_max_scroll = if settings_wide(card) { std.f32.max(0.0,nav-pane.h) } else { 0.0 }
     m.settings.nav_scroll_y = std.num.clamp(m.settings.nav_scroll_y,0.0,m.settings.nav_max_scroll)
+}
+
+priv fn settings_bounds(mut m: Model) {
+    let card = settings_card(m,m.home.w,m.home.h)
+    settings_bounds_card(mut m, card)
 }
 
 priv fn settings_mark(mut p: Painter,page: SettingsPage,x: f32,y: f32,c: u32,bg: u32) {
@@ -260,7 +306,7 @@ priv fn settings_mark(mut p: Painter,page: SettingsPage,x: f32,y: f32,c: u32,bg:
             painter_triangle(mut p,x-6.0,y+4.5,x+1.5,y-2.5,x+6.0,y+4.5,c)
             painter_rect(mut p,rect(x-5.0,y-4.0,3.0,3.0),1.5,c)
         },
-        .Appearance => {
+        .Appearance | .Font => {
             for i in 0..3 {
                 let dy = y-5.0+5.0*i.to_f32()
                 painter_line(mut p,x-7.0,dy,x+7.0,dy,1.3,c)
@@ -276,6 +322,11 @@ priv fn settings_mark(mut p: Painter,page: SettingsPage,x: f32,y: f32,c: u32,bg:
         .Wifi => icon_signal(mut p,x,y,c,bg,100),
         .Bluetooth => icon_device(mut p,.Other,x,y,c),
         .Sound => icon_device(mut p,.Audio,x,y,c),
+        .Notifications => {
+            painter_rect(mut p,rect(x-5.0,y-7.0,10.0,11.0),5.0,c)
+            painter_rect(mut p,rect(x-7.0,y+1.0,14.0,3.0),1.5,c)
+            painter_rect(mut p,rect(x-1.75,y+5.0,3.5,3.5),1.75,c)
+        },
         .Lock => icon_lock(mut p,x,y,c,bg),
         .Shortcuts => icon_keyboard(mut p,x,y,c),
         .DateTime | .About => {
@@ -299,14 +350,14 @@ priv fn settings_nav(mut p: Painter,m: Model,mut hits: Vec<Hit>,rail: Rect,list:
     let y = rail.y+10.0-if list { m.settings.scroll_y } else { m.settings.nav_scroll_y }
     for i in 0..pages.len() {
         let page = pages[i]
-        if i == 3 || i == 8 {
+        if settings_nav_divider(page) {
             painter_rect_rgba(mut p,rect(rail.x+16.0,y+5.0,rail.w-32.0,1.0/p.scale),0.0,g.text,0.10)
             y += 10.0
         }
         let b = rect(rail.x+10.0,y,rail.w-20.0,46.0)
         y += 46.0
         if !intersects(b,rail) { continue }
-        let active = !list && page == m.settings.page
+        let active = !list && (page == m.settings.page || (page == .Appearance && m.settings.page == .Font))
         let row_bg = if active {
             mix_rgb(mix_rgb(g.base, g.text, if light { 0.08 } else { 0.09 }), t.palette.accent, 0.08)
         } else { g.base }
@@ -382,11 +433,17 @@ priv fn settings_theme_card_fg(mut p: Painter, a: SettingsState, t: Theme, g: Gr
     let canvas = rect(cell.x, cell.y, cell.w, cell.h - 32.0)
     let rad = ui_rounded(t, canvas)
     if settings_thumb_slot(a, v.bg_path).is_some() {
-        // Two disjoint gradient strips: identical visual density, half the alpha-blend overdraw!
-        let wash_a = rect(canvas.x, canvas.y + canvas.h - 62.0, canvas.w, 16.0)
-        let wash_b = rect(canvas.x, canvas.y + canvas.h - 46.0, canvas.w, 46.0)
-        painter_rect_rgba(mut p, wash_a, 0.0, v.bg, 0.48)
-        painter_rect_rgba(mut p, wash_b, 0.0, v.bg, 0.78)
+        // Smooth 5-band vertical scrim (disjoint, zero overdraw, eliminates visible band step).
+        let bands: Vec<(f32, f32, f32)> = [
+            (72.0, 12.0, 0.14),
+            (60.0, 12.0, 0.30),
+            (48.0, 12.0, 0.50),
+            (36.0, 12.0, 0.68),
+            (24.0, 24.0, 0.82),
+        ]
+        for band in bands {
+            painter_rect_rgba(mut p, rect(canvas.x, canvas.y + canvas.h - band.0, canvas.w, band.1), 0.0, v.bg, band.2)
+        }
     }
     // Crisp Aa typography preview in the theme's foreground color.
     let aa_ink = theme_text_on(t, v.fg, v.bg)
@@ -503,12 +560,40 @@ priv fn settings_ws_mode_pill(mut p: Painter, m: Model, mut hits: Vec<Hit>, r: R
     ui_hit(mut hits, r, action)
 }
 
+// Style, workspace, keyboard, windows, menu bar and dock precede the icon gallery.
+priv fn settings_icons_offset() -> f32 { 178.0 + 174.0 + 174.0 + 370.0 + 206.0 + 184.0 }
+
+priv fn settings_style(mut p: Painter,m: Model,mut hits: Vec<Hit>,b: Rect) needs { GlSys } {
+    let t: view Theme = m.theme
+    let a: view SettingsState = m.settings
+    settings_section(mut p,m,b,"Style")
+    let g = settings_group_bg(mut p,t,rect(b.x,b.y+28.0,b.w,138.0))
+    let labels = ["Background","Font","Icons"]
+    let actions: Vec<UiAction> = [.SettingsSection(.Background),.SettingsSection(.Font),.SettingsShowIcons]
+    let font = if a.current_font.is_empty() { t.font_spec.family.clone() } else { a.current_font.clone() }
+    let values = [settings_wall_label(a.current_bg),move font,settings_theme_label(a.current_icons)]
+    for i in 0..3 {
+        let row = rect(b.x,b.y+28.0+i.to_f32()*46.0,b.w,46.0)
+        if i > 0 { settings_group_divider(mut p,g,row.x,row.y,row.w) }
+        let label_w = std.f32.min(row.w*0.40,116.0)
+        ui_type(mut p,t,rect(row.x+16.0,row.y,label_w,row.h),labels[i],.Body,g.text)
+        let detail = rect(row.x+label_w+22.0,row.y,row.w-label_w-56.0,row.h)
+        let fit = painter_fit_face(mut p,detail.w,values[i],t.font.body_small,false)
+        today_right(mut p,detail,values[i],fit,g.subtext(t))
+        for d in [-4.0f32,4.0f32] { painter_line(mut p,row.x+row.w-20.0,row.y+23.0+d,row.x+row.w-16.0,row.y+23.0,1.5,g.subtext(t)) }
+        ui_hit(mut hits,row,actions[i])
+    }
+}
+
 priv fn settings_appearance(mut p: Painter,m: Model,mut hits: Vec<Hit>,pane: Rect) needs { GlSys } {
     let t: view Theme = m.theme
     let a: view SettingsState = m.settings
     let st: LabwcStyleConfig = m.labwc_style
     let active_mode = workspace_active_mode(m.workspaces)
     let b = settings_body(m,pane)
+
+    if intersects(rect(b.x,b.y,b.w,166.0),pane) { settings_style(mut p,m,mut hits,b) }
+    b.y += 178.0
 
     // 1. WORKSPACE & LAYOUT
     if intersects(rect(b.x,b.y,b.w,28.0),pane) { settings_section(mut p,m,b,"Workspace & Layout") }

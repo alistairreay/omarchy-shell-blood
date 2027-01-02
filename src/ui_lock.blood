@@ -149,7 +149,7 @@ priv fn lock_status(mut p: Painter, m: Model, l: LockLayout, y: f32) needs { GlS
     let s = std.f32.min(0.9,(right-12.0)/215.0)
     let x = right
     if m.hw.battery.is_some() {
-        x -= ui_battery_width(m.hw,m.battery_percentage)*s
+        x -= ui_battery_width(m.hw,m.battery_percentage,s,p.scale)
         ui_battery(mut p,Ground { base:c,text:bar_gray(c) },m.hw,x,y,s,m.battery_percentage,m.low_power.enabled)
         x -= 13.0*s
     }
@@ -192,7 +192,7 @@ priv fn lock_clock(mut p: Painter, m: Model, l: LockLayout, dy: f32) needs { GlS
     let csize = if m.settings.clock24 { l.clock_size * s } else { l.clock_size * s * 0.78 }
     painter_draw_text(mut p,rect(r.x,y+a+6.0*s,r.w,l.clock_size*s),clock,csize,c,!l.two_col,true)
     let date = rect(r.x,y+r.h-l.date_size*s*1.5,r.w,l.date_size*s*1.5)
-    painter_draw_text(mut p,date,m.lock_date,l.date_size*s,c,!l.two_col)
+    painter_draw_text(mut p,date,m.lock_date,l.date_size*s,c,!l.two_col,!l.two_col)
 }
 
 priv fn lock_key(i: u64) -> Option<UiAction> {

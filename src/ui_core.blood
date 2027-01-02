@@ -5,6 +5,7 @@ pub enum SurfaceKind {
     Bar,
     Dock,
     Home,
+    HomeBar,
     LaunchCard,
     Lock,
     Control, Settings,
@@ -19,9 +20,10 @@ pub fn surface_kind_is_panel(k: SurfaceKind) -> bool {
 
 pub fn surface_kind_size(k: SurfaceKind, dock_count: u64) -> (u32, u32) {
     match k {
-        .Bar => (0, 34),
+        .Bar => (0, 28),
         .Dock => ((std.num.min(dock_count, 9).to_u32() + 1) * 70 + 30, 58),
         .Home | .Lock => (0, 0),
+        .HomeBar => (0, HOME_BAR_SURFACE_H),
         .LaunchCard => (280, 200),
         .Control | .Settings => (0, 0),
         .Notif | .Flash => (0,0),
@@ -51,7 +53,9 @@ pub enum UiAction {
     SettingsSection { page: SettingsPage }, SettingsBack, SettingsNextBg,
     SettingsTheme { index: u64 }, SetBarBackground { mode: BarBackgroundMode },
     SettingsOpenWifi, SettingsOpenBt, SettingsTestChime, SettingsToggleRequirePin,
+    SettingsToggleStack, SettingsToggleSshd, SettingsChangePin,
     SettingsCycleLock, SettingsCycleBlank, SettingsToggle24Hour, SettingsToggleNtp,
+    SettingsFont { index: u64 }, SettingsShowIcons,
     SettingsZone { index: u64 }, SettingsWallpaper { index: u64 }, SettingsIcons { index: u64 },
     SettingsWidget { index: u64 }, SetBarPosition { bottom: bool },
     OskKey { key: OskKey },
@@ -160,6 +164,7 @@ pub struct Model {
     priv catalog_revision: u64 = 0,
     pub settings: SettingsState = SettingsState {},
     pub home: HomeState = HomeState {},
+    pub home_bar: HomeBarState = home_bar_state_default(),
     pub today: TodayState = TodayState {},
     pub desktop_layout: DesktopLayout = DesktopLayout {},
     pub grid: Vec<u64> = [],
@@ -290,10 +295,11 @@ pub fn ui_paint(kind: SurfaceKind, mut p: Painter, m: Model, pressed: Option<Hit
     if kind == .Launcher {
         let bounds = rect(4.0, 4.0, p.w - 8.0, p.h - 8.0)
         let look = ui_panel_theme(kind, m.theme)
-        ui_sheet(mut p, m.theme, bounds, 2.0, look.background, look.border, look.border_width)
+        ui_sheet(mut p, m.theme, bounds, .Subtle, look.background, look.border, look.border_width)
     }
     match kind {
         .Home => ui_home_draw(mut p, m, mut hits),
+        .HomeBar => ui_home_bar_draw(mut p, m),
         .LaunchCard => ui_launch_draw_card(mut p, m, mut hits),
         .Osk => {
             if pressed_hits.is_empty() && pressed is .Some(k) { ui_osk_draw(mut p,m,[k],mut hits,effects) }
@@ -323,7 +329,7 @@ pub struct Feedback {
 
 priv fn ui_feedback(mut p: Painter, kind: SurfaceKind, t: Theme, hits: Vec<Hit>) {
     let down = p.feedback.pressed.is_some()
-    if down && (kind is .Osk | .Bar | .Lock | .Dock) { return }
+    if down && (kind is .Osk | .Bar | .Lock | .Dock | .HomeBar) { return }
     let selected = if down { p.feedback.pressed } else { p.feedback.hovered }
     let .Some(hit) = selected else { return }
     if hit.bounds.w >= p.w && hit.bounds.h >= p.h { return }
@@ -539,13 +545,26 @@ pub fn ui_outlined(mut p: Painter, t: Theme, r: Rect, fill: u32, edge: u32) {
     ui_framed(mut p, t, r, fill, swatch(edge, t.controls.normal_border.alpha), t.controls.border_width)
 }
 
-pub fn ui_sheet(mut p: Painter, t: Theme, r: Rect, sigma: f32, bg: Swatch, edge: Swatch, width: f32) {
+pub fn ui_elevation_shadow(mut p: Painter, t: Theme, r: Rect, radius: f32, elev: Elevation, alpha_scale: f32 = 1.0) {
+    if elev == .None || alpha_scale <= 0.0 { return }
+    let (dy, sigma, alpha, ambient_y, spread, ambient) = theme_elevation(t, elev)
+    painter_shadow_alpha(mut p, rect(r.x, r.y + ambient_y, r.w, r.h), radius, spread, 0, ambient * alpha_scale)
+    painter_shadow_alpha(mut p, rect(r.x, r.y + dy, r.w, r.h), radius, sigma, 0, alpha * alpha_scale)
+}
+
+pub fn ui_sheet(mut p: Painter, t: Theme, r: Rect, elev: Elevation, bg: Swatch, edge: Swatch, width: f32) {
     let radius = ui_rounded(t, r)
-    painter_shadow_alpha(mut p, r, radius, sigma, 0, theme_shadow_alpha(t) * bg.alpha)
+    ui_elevation_shadow(mut p, t, r, radius, elev, bg.alpha)
     painter_border_rgba(mut p, r, radius, bg.rgb, bg.alpha, edge.rgb, edge.alpha, width)
 }
 
 pub fn ui_held(size: f32, r: Rect) -> f32 { std.f32.min(size, r.h * 0.8) }
+
+pub fn ui_type(mut p: Painter, t: Theme, r: Rect, text: str, style: TypeStyle, rgb: u32, centered: bool = false) needs { GlSys } {
+    let (size, bold) = theme_type_spec(t, style)
+    let fit = painter_fit_face(mut p, r.w, text, ui_held(size, r), bold)
+    painter_draw_text(mut p, r, text, fit, rgb, centered, bold)
+}
 
 pub fn ui_clipped(mut p: Painter, r: Rect, text: str, size: f32, rgb: u32) needs { GlSys } {
     painter_label(mut p, r, text, ui_held(size, r), rgb)
@@ -577,7 +596,7 @@ pub fn ui_header(mut p: Painter, t: Theme, g: Ground, mut hits: Vec<Hit>, title:
     painter_line(mut p, 32.0, 26.5, 27.5, 31.0, 1.6, btn.text)
     painter_line(mut p, 32.0, 35.5, 27.5, 31.0, 1.6, btn.text)
     ui_hit(mut hits, rect(11.0, 9.0, 44.0, 44.0), back)
-    ui_caption(mut p, rect(56.0, 10.0, std.f32.min(98.0,p.w-240.0), 42.0), title, t.font.heading, g.text)
+    ui_type(mut p, t, rect(56.0, 10.0, std.f32.min(98.0,p.w-240.0), 42.0), title, .Heading, g.text)
     ui_close_btn(mut p, t, g, mut hits)
 }
 
@@ -590,7 +609,7 @@ pub fn ui_pill(mut p: Painter, t: Theme, r: Rect, text: str, fill: u32, hue: u32
 
 pub fn ui_primary(mut p: Painter, t: Theme, r: Rect, text: str) needs { GlSys } {
     painter_rect(mut p, r, ui_rounded(t,r), t.palette.accent)
-    ui_centered(mut p, rect_inset(r, 2.0), text, t.font.body, theme_on_accent(t))
+    ui_type(mut p, t, rect_inset(r, 2.0), text, .BodyStrong, theme_on_accent(t), true)
 }
 
 pub fn ui_notice(mut p: Painter, t: Theme, y: f32, text: str, hue: u32) needs { GlSys } {
@@ -646,7 +665,7 @@ pub fn ui_signal_bars(mut p: Painter, t: Theme, g: Ground, hw: Hardware, x: f32,
 }
 
 pub const BATTERY_DRAINING_RGB: u32 = 0xf59e0b
-pub const LOW_POWER_AMBER_RGB: u32 = 0xf59e0b
+pub const LOW_POWER_AMBER_RGB: u32 = 0xffcc00
 pub const LOW_POWER_AMBER_BORDER_RGB: u32 = 0xfbbf24
 pub const LOW_POWER_AMBER_TEXT_RGB: u32 = 0x1c1400
 
@@ -654,14 +673,18 @@ pub fn battery_plugged_draining(hw: Hardware) -> bool { hw.plugged && hw.plugged
 
 priv fn battery_charging(hw: Hardware) -> bool { hw.plugged && !battery_plugged_draining(hw) }
 
-pub fn ui_battery_width(hw: Hardware, show_percentage: bool) -> f32 {
-    if !show_percentage { 28.0 } else if battery_charging(hw) || battery_plugged_draining(hw) { 38.0 } else { 32.0 }
+pub fn ui_battery_width(hw: Hardware, show_percentage: bool, s: f32 = 1.0, scale: f32 = 2.0) -> f32 {
+    let level = hw.battery ?? return 0.0
+    let shell = pixel_snap(24.5*s,scale)
+    if !show_percentage { return shell }
+    // Reserve fixed tabular cells including the percent sign, independent of charging state.
+    let cells = if level >= 100 { 4.0f32 } else if level >= 10 { 3.0f32 } else { 2.0f32 }
+    shell + pixel_snap(7.5*cells,scale) + 5.0
 }
 
 priv fn battery_colors(hw: Hardware, level: u8, text: u32, low_power: bool = false) -> (u32,u32) {
-    if low_power { (LOW_POWER_AMBER_RGB,0) }
-    else if battery_plugged_draining(hw) { (BATTERY_DRAINING_RGB,0) }
-    else if hw.power_profile == "power-saver" { (0xffcc00,0) }
+    if battery_plugged_draining(hw) { (BATTERY_DRAINING_RGB,0) }
+    else if low_power || hw.power_profile == "power-saver" { (LOW_POWER_AMBER_RGB,0) }
     else if battery_charging(hw) { (0x34c759,0xffffff) }
     else if !hw.plugged && level <= 20 { (0xff3b30,0xffffff) }
     else { (text,contrast_ink(text,0,0xffffff)) }
@@ -682,36 +705,35 @@ pub fn ui_battery(mut p: Painter, g: Ground, hw: Hardware, x: f32, y: f32, s: f3
     let level = std.num.min(percent,100u8)
     let draining = battery_plugged_draining(hw)
     let charging = battery_charging(hw)
-    let badged = charging || draining
     let (fill,ink_color) = battery_colors(hw,level,g.text,low_power)
-    let body = rect(x,y-7.0*s,(ui_battery_width(hw,show_percentage)-3.0)*s,14.0*s)
-    let radius = 3.8*s
-    if low_power || draining {
-        painter_border_rgba(mut p,body,radius,LOW_POWER_AMBER_RGB,0.24,LOW_POWER_AMBER_RGB,0.95,1.3*s)
-    } else {
-        painter_border_rgba(mut p,body,radius,g.text,0.22,g.text,0.55,1.15*s)
+    let amber = draining || low_power || hw.power_profile == "power-saver"
+    let edge = if amber { fill } else { g.text }
+    let opacity = if amber { 0.95f32 } else { 0.42f32 }
+    let right = pixel_snap(x,p.scale) + ui_battery_width(hw,show_percentage,s,p.scale)
+    let left = right - pixel_snap(24.5*s,p.scale)
+    let cy = pixel_snap(y,p.scale)
+    if show_percentage {
+        let label = "${level}%"
+        let bounds = rect(pixel_snap(x,p.scale),cy-10.0,left-pixel_snap(x,p.scale)-5.0,20.0)
+        let size = painter_fit_face(mut p,bounds.w+1.0,label,12.0,false)
+        painter_center_regular(mut p,bounds,label,size,g.text)
     }
-    let nub = rect(x+body.w+1.2*s,y-2.4*s,1.8*s,4.8*s)
-    if level == 100 { painter_rect(mut p,nub,0.9*s,fill) }
-    else if low_power || draining { painter_rect_rgba(mut p,nub,0.9*s,LOW_POWER_AMBER_RGB,0.90) }
-    else { painter_rect_rgba(mut p,nub,0.9*s,g.text,0.55) }
-    let tank = if show_percentage { body } else { rect_inset(body,1.4*s) }
-    let split = tank.x+tank.w*level.to_f32()/100.0
-    let label = if badged { rect(x+2.0*s,body.y,body.w-11.5*s,body.h) } else { body }
-    let cx = if show_percentage { x+body.w-5.2*s } else { x+body.w*0.5 }
-    let digits = "$level"
-    let size = if show_percentage { painter_fitted(mut p,label.w,digits,11.5*s) } else { 0.0f32 }
-    for filled in [true,false] {
-        if (filled && level == 0) || (!filled && (level == 100 || (!badged && !show_percentage))) { continue }
-        let clip = if filled { rect(tank.x,tank.y,split-tank.x,tank.h) }
-            else { rect(split,body.y,x+body.w-split,body.h) }
-        if level > 0 && level < 100 { painter_push_clip(mut p,clip) }
-        if filled { painter_rect(mut p,tank,if show_percentage { radius } else { 2.4*s },fill) }
-        let color = if filled { ink_color } else { g.text }
-        if show_percentage { painter_center(mut p,label,digits,size,color) }
-        if charging { battery_bolt(mut p,cx,y,s,color) }
-        else if draining { battery_drain_mark(mut p,cx,y,s,color) }
-        if level > 0 && level < 100 { painter_pop_clip(mut p) }
+    let body = rect(left,cy-5.5*s,22.0*s,11.0*s)
+    painter_border_rgba(mut p,body,3.0*s,g.text,0.12,edge,opacity,s)
+    let nub = rect(right-1.5*s,cy-2.0*s,1.5*s,4.0*s)
+    painter_rect_rgba(mut p,nub,0.75*s,edge,opacity)
+    if level > 0 {
+        let width = std.f32.max(1.0/p.scale,19.0*s*level.to_f32()/100.0)
+        painter_rect(mut p,rect(left+1.5*s,cy-4.0*s,width,8.0*s),std.f32.min(1.8*s,width*0.5),fill)
+    }
+    let cx = pixel_snap(left+11.0*s,p.scale)
+    let halo: u32 = if ink_color == 0 { 0xffffff } else { 0 }
+    if charging {
+        battery_bolt(mut p,cx,cy,s*0.94,halo)
+        battery_bolt(mut p,cx,cy,s*0.76,ink_color)
+    } else if draining {
+        battery_drain_mark(mut p,cx,cy,s,halo)
+        battery_drain_mark(mut p,cx,cy,s*0.79,ink_color)
     }
 }
 
@@ -751,10 +773,11 @@ priv fn ui_arc(mut p: Painter, x: f32, y: f32, dx: f32, dy: f32, segments: u32, 
     }
 }
 
-pub fn ui_wifi_arc_icon(mut p: Painter, t: Theme, g: Ground, hw: Hardware, x: f32, y: f32, s: f32, monochrome: bool) {
+pub fn ui_wifi_arc_icon(mut p: Painter, t: Theme, g: Ground, hw: Hardware, center_x: f32, y: f32, s: f32, monochrome: bool) {
+    let x = pixel_snap(center_x,p.scale)
     let linked = hw.wifi && !hw.ssid.is_empty()
     let lit = if monochrome { g.text } else { g.subtext(t) }
-    let cy = y + 5.5*s
+    let cy = pixel_snap(y + 5.5*s,p.scale)
     painter_rect(mut p, rect(x - 1.6*s, cy - 1.6*s, 3.2*s, 3.2*s), 1.6*s, if linked { lit } else { g.faint() })
     for i in 0u32..3u32 {
         let radius = (4.5 + 4.0*i.to_f32())*s

@@ -836,7 +836,10 @@ priv fn hw_run(jobs: std.sync.Receiver<HwJob>, samples: std.sync.Sink<HwSample>,
 }
 
 pub enum DeviceRequest {
+    ReadFonts,
+    SetFont { family: str },
     ReadNtp { seq: u64 },
+    SshdStatus { seq: u64 },
     WifiList { rescan: bool },
     WifiConnect { ssid: str, password: Option<str> },
     WifiSaved { ssid: str },
@@ -849,7 +852,10 @@ pub enum DeviceRequest {
 }
 
 pub enum DeviceEvent {
+    Fonts { families: Vec<str>, current: str },
+    FontResult { family: str, ok: bool, missing: bool },
     Ntp { seq: u64, enabled: bool },
+    Sshd { seq: u64, known: bool, installed: bool, active: bool },
     WifiList { saved: Vec<str>, ok: bool, networks: Vec<WifiNetwork>, error: str },
     WifiResult { ssid: str, ok: bool, error: str },
     BtPower { ok: bool, error: str },
@@ -1176,6 +1182,80 @@ priv fn device_next(ep: DeviceEndpoints, mut scan: Scan) -> Option<DeviceRequest
     .None
 }
 
+priv fn device_fonts(ep: DeviceEndpoints) needs { OsSys } {
+    let (listed, names) = device_tool(ep, 4, ["omarchy-font-list"])
+    if !listed || names.trim().is_empty() {
+        let (ok, fallback) = device_tool(ep, 4, ["fc-list", ":spacing=100", "-f", "%{family[0]}\n"])
+        names = if ok { move fallback } else { "" }
+    }
+    let families: Vec<str> = []
+    for line in names.lines() {
+        let family = line.trim()
+        if !family.is_empty() && !families.contains(family) { families.push(move family) }
+    }
+    families.sort()
+    let (known, current) = device_tool(ep, 3, ["omarchy-font-current"])
+    if !known || current.trim().is_empty() {
+        let (ok, fallback) = device_tool(ep, 3, ["fc-match", "monospace", "-f", "%{family}\n"])
+        current = if ok { move fallback } else { "" }
+        if (try current.find(",")) is .Ok(end) { current = current[..end].clone() }
+    }
+    device_emit(ep, move DeviceEvent.Fonts { families: move families, current: current.trim() })
+}
+
+// Insert a single managed rule before existing aliases. Leave unrelated rules,
+// comments, and fallback families intact on every subsequent change.
+priv fn font_config_update(xml: str, family: str) -> Option<str> {
+    let start = xml.find("<fontconfig>") ?? return .None
+    let pos = start + "<fontconfig>".len()
+    let close = xml.find_from("</fontconfig>", pos) ?? return .None
+    let marker = "<!-- omarchy-shell monospace -->"
+    let end = pos
+    if xml[pos..].starts_with(marker) {
+        let finish = xml.find_from("</match>", pos) ?? return .None
+        if finish >= close { return .None }
+        end = finish + "</match>".len()
+    }
+    let value = family.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    let rule = "$marker\n<match target=\"pattern\"><test name=\"family\"><string>monospace</string></test><edit name=\"family\" mode=\"prepend\" binding=\"strong\"><string>$value</string></edit></match>"
+    let updated = xml[..pos].clone()
+    updated.push(rule)
+    updated.push(xml[end..])
+    if theme_preferred_font(updated) != family { return .None }
+    .Some(move updated)
+}
+
+priv fn persist_font(family: str) -> bool needs { std.sys.Env, std.sys.Fs, OsSys } {
+    let root = theme_config_dirs(true)
+    let dir = "${root[0]}/fontconfig"
+    let path = "$dir/fonts.conf"
+    let xml = "<fontconfig>\n</fontconfig>\n"
+    if std.sys.Fs.exists(path) ?? true { xml = std.sys.Fs.read_text(path) ?? return false }
+    let updated = font_config_update(xml, family) ?? return false
+    std.sys.Fs.make_dir_all(dir) ?? return false
+    atomic_write_file(path, std.bytes.of_str(updated))
+}
+
+pub const SSHD_UNIT: str = "sshd.service"
+
+// Parses `systemctl show -p LoadState -p ActiveState`: (installed, active).
+priv fn sshd_parse(out: str) -> (bool, bool) {
+    let installed = false
+    let active = false
+    for line in out.lines() {
+        let l = line.trim()
+        if l == "LoadState=loaded" { installed = true }
+        if l == "ActiveState=active" || l == "ActiveState=reloading" { active = true }
+    }
+    (installed, active)
+}
+
+priv fn device_sshd_event(ep: DeviceEndpoints, seq: u64) -> DeviceEvent needs { OsSys } {
+    let (ok, out) = device_tool(ep, 3, ["systemctl", "show", "-p", "LoadState", "-p", "ActiveState", SSHD_UNIT])
+    let (installed, active) = if ok { sshd_parse(out) } else { (false, false) }
+    DeviceEvent.Sshd { seq, known: ok, installed, active }
+}
+
 priv fn device_run(ep: DeviceEndpoints) needs { OsSys } {
     let scan = Scan {}
     let pending: Option<DeviceRequest> = .None
@@ -1199,10 +1279,18 @@ priv fn device_run(ep: DeviceEndpoints) needs { OsSys } {
                 device_emit(ep, move DeviceEvent.WifiResult { ssid: move ssid, ok, error: move msg })
                 pending = device_list_networks(ep, false)
             },
+            .ReadFonts => device_fonts(ep),
+            .SetFont(family) => {
+                let (ok, message) = device_tool(ep, 10, ["omarchy-font-set", family.clone()])
+                device_emit(ep, move DeviceEvent.FontResult {
+                    family: move family, ok, missing: !ok && message == "omarchy-font-set is not installed"
+                })
+            },
             .ReadNtp(seq) => {
                 let (ok,value) = device_tool(ep,2,["timedatectl","show","-p","NTP","--value"])
                 if ok { device_emit(ep,move DeviceEvent.Ntp { seq,enabled:value.trim() == "yes" || value.trim() == "true" }) }
             },
+            .SshdStatus(seq) => device_emit(ep, device_sshd_event(ep, seq)),
             .BtRefresh => pending = device_refresh_bt(ep, scan.pid > 0),
             .BtPower { on } => {
                 if !on { device_scan_stop(ep, mut scan) }

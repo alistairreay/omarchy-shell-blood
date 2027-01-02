@@ -46,13 +46,16 @@ enum {
     WL_EV_TOPLEVEL_DONE,
     WL_EV_TOPLEVEL_CLOSED,
     WL_EV_TOPLEVEL_FINISHED,
-    WL_EV_GAMMA_FAILED = 37
+    WL_EV_GAMMA_FAILED = 37,
+    WL_EV_XDG_CONFIGURE = 38,
+    WL_EV_XDG_CLOSE = 39
 };
 enum {
     WL_IFACE_COMPOSITOR = 1, WL_IFACE_LAYER_SHELL, WL_IFACE_SESSION_LOCK_MGR,
     WL_IFACE_IDLE_INHIBIT_MGR, WL_IFACE_SEAT, WL_IFACE_OUTPUT,
     WL_IFACE_SHM = 7, WL_IFACE_VIRTUAL_KBD_MGR = 8,
-    WL_IFACE_FOREIGN_TOPLEVEL_MGR = 9, WL_IFACE_GAMMA_CONTROL_MGR = 10, WL_IFACE_VIEWPORTER = 11
+    WL_IFACE_FOREIGN_TOPLEVEL_MGR = 9, WL_IFACE_GAMMA_CONTROL_MGR = 10, WL_IFACE_VIEWPORTER = 11,
+    WL_IFACE_XDG_WM_BASE = 12, WL_IFACE_XDG_DECORATION_MGR = 13
 };
 enum { WL_LAYER_BACKGROUND = 0, WL_CB_FRAME = 2, WL_CB_WALLPAPER_FRAME = 4, WL_MARSHAL_FLAG_DESTROY = 1 };
 
@@ -76,7 +79,17 @@ static const Interface zwp_idle_inhibitor_v1_interface;
 
 // get_popup is never issued. Only its object type identity is needed here.
 static const Interface xdg_popup_interface = { "xdg_popup", 1, 0, NULL, 0, NULL };
+static const Interface xdg_positioner_interface = { "xdg_positioner", 2, 0, NULL, 0, NULL };
+static const Interface xdg_surface_interface;
+static const Interface xdg_toplevel_interface;
+static const Interface zxdg_toplevel_decoration_v1_interface;
 static const Interface *scalar_types[4];
+static const Interface *xdg_pos_types[] = { &xdg_positioner_interface };
+static const Interface *xdg_surf_types[] = { &xdg_surface_interface, NULL };
+static const Interface *xdg_top_types[] = { &xdg_toplevel_interface };
+static const Interface *xdg_popup_req_types[] = { &xdg_popup_interface, &xdg_surface_interface, &xdg_positioner_interface };
+static const Interface *xdg_seat_types[4];
+static const Interface *xdg_dec_types[] = { &zxdg_toplevel_decoration_v1_interface, &xdg_toplevel_interface };
 static const Message viewport_methods[] = {
     {"destroy", "", NULL}, {"set_source", "ffff", scalar_types}, {"set_destination", "ii", scalar_types}
 };
@@ -206,6 +219,73 @@ static const Interface gamma_interface = {
     "zwlr_gamma_control_v1", 1, 2, gamma_requests, 2, gamma_events
 };
 
+static const Message xdg_wm_base_requests[] = {
+    { "destroy", "", scalar_types },
+    { "create_positioner", "n", xdg_pos_types },
+    { "get_xdg_surface", "no", xdg_surf_types },
+    { "pong", "u", scalar_types }
+};
+static const Message xdg_wm_base_events[] = {
+    { "ping", "u", scalar_types }
+};
+static const Interface xdg_wm_base_interface = {
+    "xdg_wm_base", 2, 4, xdg_wm_base_requests, 1, xdg_wm_base_events
+};
+static const Message xdg_surface_requests[] = {
+    { "destroy", "", scalar_types },
+    { "get_toplevel", "n", xdg_top_types },
+    { "get_popup", "n?oo", xdg_popup_req_types },
+    { "set_window_geometry", "iiii", scalar_types },
+    { "ack_configure", "u", scalar_types }
+};
+static const Message xdg_surface_events[] = {
+    { "configure", "u", scalar_types }
+};
+static const Interface xdg_surface_interface = {
+    "xdg_surface", 2, 5, xdg_surface_requests, 1, xdg_surface_events
+};
+static const Message xdg_toplevel_requests[] = {
+    { "destroy", "", scalar_types },
+    { "set_parent", "?o", xdg_top_types },
+    { "set_title", "s", scalar_types },
+    { "set_app_id", "s", scalar_types },
+    { "show_window_menu", "ouii", xdg_seat_types },
+    { "move", "ou", xdg_seat_types },
+    { "resize", "ouu", xdg_seat_types },
+    { "set_max_size", "ii", scalar_types },
+    { "set_min_size", "ii", scalar_types },
+    { "set_maximized", "", scalar_types },
+    { "unset_maximized", "", scalar_types },
+    { "set_fullscreen", "?o", output_types },
+    { "unset_fullscreen", "", scalar_types },
+    { "set_minimized", "", scalar_types }
+};
+static const Message xdg_toplevel_events[] = {
+    { "configure", "iia", scalar_types },
+    { "close", "", scalar_types }
+};
+static const Interface xdg_toplevel_interface = {
+    "xdg_toplevel", 2, 14, xdg_toplevel_requests, 2, xdg_toplevel_events
+};
+static const Message xdg_dec_mgr_requests[] = {
+    { "destroy", "", scalar_types },
+    { "get_toplevel_decoration", "no", xdg_dec_types }
+};
+static const Interface zxdg_decoration_manager_v1_interface = {
+    "zxdg_decoration_manager_v1", 1, 2, xdg_dec_mgr_requests, 0, NULL
+};
+static const Message xdg_dec_requests[] = {
+    { "destroy", "", scalar_types },
+    { "set_mode", "u", scalar_types },
+    { "unset_mode", "", scalar_types }
+};
+static const Message xdg_dec_events[] = {
+    { "configure", "u", scalar_types }
+};
+static const Interface zxdg_toplevel_decoration_v1_interface = {
+    "zxdg_toplevel_decoration_v1", 1, 3, xdg_dec_requests, 1, xdg_dec_events
+};
+
 typedef void (*ListenerFn)(void);
 static struct {
     void *lib;
@@ -272,9 +352,9 @@ int32_t omarchy_wl_init(void)
     LOAD(shm_pool_interface);
     LOAD(buffer_interface);
 #undef LOAD
-    seat_types[0] = vkbd_types[0] = wl.seat_interface;
+    seat_types[0] = vkbd_types[0] = xdg_seat_types[0] = wl.seat_interface;
     gamma_types[1] = output_types[0] = wl.output_interface;
-    viewport_types[1] = rect_types[0] = wl.surface_interface;
+    viewport_types[1] = rect_types[0] = xdg_surf_types[1] = wl.surface_interface;
     layer_types[1] = lock_surface_types[1] = inhibitor_types[1] = wl.surface_interface;
     layer_types[2] = lock_surface_types[2] = wl.output_interface;
     wl.lib = lib;
@@ -403,6 +483,8 @@ typedef struct ProxyData {
     char *title, *app_id;
     void *gamma_output;
     uint32_t gamma_size, kelvin;
+    void *xdg_surface;
+    uint32_t xdg_w, xdg_h, xdg_states;
     int busy;
 } ProxyData;
 static ProxyData *proxies;
@@ -497,6 +579,8 @@ static const Interface *global_type(uint32_t id)
     case WL_IFACE_VIEWPORTER: return &viewporter_interface;
     case WL_IFACE_SHM: return wl.shm_interface;
     case WL_IFACE_VIRTUAL_KBD_MGR: return &zwp_virtual_keyboard_manager_v1_interface;
+    case WL_IFACE_XDG_WM_BASE: return &xdg_wm_base_interface;
+    case WL_IFACE_XDG_DECORATION_MGR: return &zxdg_decoration_manager_v1_interface;
     default: return NULL;
     }
 }
@@ -504,8 +588,9 @@ static const Interface *global_type(uint32_t id)
 static void on_global(void *data, void *registry, uint32_t name, const char *iface, uint32_t version)
 {
     (void)data;
-    for (uint32_t id = WL_IFACE_COMPOSITOR; id <= WL_IFACE_VIEWPORTER; ++id) {
-        if (strcmp(global_type(id)->name, iface) == 0) {
+    for (uint32_t id = WL_IFACE_COMPOSITOR; id <= WL_IFACE_XDG_DECORATION_MGR; ++id) {
+        const Interface *t = global_type(id);
+        if (t && t->name && strcmp(t->name, iface) == 0) {
             push((WlEvent){ .kind = WL_EV_GLOBAL, .u0 = id, .u1 = name, .u2 = version,
                             .handle = HANDLE(registry) });
             break;
@@ -626,8 +711,54 @@ static void ignore_format(void *data, void *p, uint32_t format)
     (void)data; (void)p; (void)format;
 }
 static struct { void (*format)(void *, void *, uint32_t); } shm_listener = { ignore_format };
+static struct { void (*configure)(void *, void *, uint32_t); } xdg_decoration_listener = { ignore_format };
 
 typedef struct { size_t size, alloc; uint32_t *data; } WlArray;
+
+static void on_xdg_wm_base_ping(void *data, void *wm_base, uint32_t serial)
+{
+    (void)data;
+    wl.proxy_marshal_flags(wm_base, 3, NULL, wl.proxy_get_version(wm_base), 0, serial);
+}
+static struct {
+    void (*ping)(void *, void *, uint32_t);
+} xdg_wm_base_listener = { on_xdg_wm_base_ping };
+
+static void on_xdg_surface_configure(void *data, void *p, uint32_t serial)
+{
+    ProxyData *ctx = data;
+    push((WlEvent){ .kind = WL_EV_XDG_CONFIGURE, .tag = ctx->tag, .handle = HANDLE(p),
+                    .u0 = serial, .u1 = ctx->xdg_w, .u2 = ctx->xdg_h, .u3 = ctx->xdg_states });
+}
+static struct {
+    void (*configure)(void *, void *, uint32_t);
+} xdg_surface_listener = { on_xdg_surface_configure };
+
+static void on_xdg_toplevel_configure(void *data, void *p, int32_t w, int32_t h, WlArray *states)
+{
+    (void)p;
+    ProxyData *ctx = data;
+    ProxyData *surf = ctx && ctx->xdg_surface ? *find_proxy(ctx->xdg_surface) : NULL;
+    if (!surf) return;
+    uint32_t mask = 0;
+    if (states && states->data) {
+        for (size_t i = 0; i < states->size / sizeof(uint32_t); ++i) {
+            uint32_t st = states->data[i];
+            if (st >= 1 && st <= 8) mask |= 1u << (st - 1);
+        }
+    }
+    surf->xdg_w = w > 0 ? (uint32_t)w : 0;
+    surf->xdg_h = h > 0 ? (uint32_t)h : 0;
+    surf->xdg_states = mask;
+}
+static void on_xdg_toplevel_close(void *data, void *p)
+{
+    push((WlEvent){ .kind = WL_EV_XDG_CLOSE, .handle = HANDLE(p), .tag = ((ProxyData *)data)->tag });
+}
+static struct {
+    void (*configure)(void *, void *, int32_t, int32_t, WlArray *);
+    void (*close)(void *, void *);
+} xdg_toplevel_listener = { on_xdg_toplevel_configure, on_xdg_toplevel_close };
 static void top_string(char **dst, void *p, const char *s, int kind)
 {
     char *copy = strdup(s ? s : "");
@@ -852,6 +983,15 @@ uint64_t omarchy_wl_bind_global(uint64_t registry, uint32_t name, uint32_t id, u
     case WL_IFACE_LAYER_SHELL:
         opcode = 1;
         since = 3;
+        break;
+    case WL_IFACE_XDG_WM_BASE:
+        if (version > 2) version = 2;
+        listener = &xdg_wm_base_listener;
+        since = 1;
+        break;
+    case WL_IFACE_XDG_DECORATION_MGR:
+        version = 1;
+        since = 1;
         break;
     default:
         since = 1;
@@ -1239,6 +1379,18 @@ void omarchy_wl_surface_set_empty_input_rect(uint64_t compositor, uint64_t surfa
     release(region, 0, 1);
 }
 
+void omarchy_wl_surface_set_input_rect(uint64_t compositor, uint64_t surface,
+                                       int32_t x, int32_t y, int32_t w, int32_t h)
+{
+    if (!compositor || !surface || !wl.proxy_marshal_flags || !wl.region_interface) return;
+    void *region = new_object(compositor, 1, wl.region_interface);
+    if (!region) { dispatch_error = ENOMEM; return; }
+    if (w > 0 && h > 0)
+        wl.proxy_marshal_flags(region, 1, NULL, wl.proxy_get_version(region), 0, x, y, w, h);
+    wl.proxy_marshal_flags(PTR(surface), 5, NULL, omarchy_wl_proxy_version(surface), 0, region);
+    release(region, 0, 1);
+}
+
 static void on_buffer_release(void *data, void *buf)
 {
     ((ProxyData *)data)->busy = 0;
@@ -1558,5 +1710,99 @@ uint64_t omarchy_wl_create_inhibitor(uint64_t mgr, uint64_t surface)
 }
 
 void omarchy_wl_inhibitor_destroy(uint64_t inhibitor) { release(PTR(inhibitor), 0, 1); }
+
+void omarchy_wl_xdg_wm_base_destroy(uint64_t wm_base) { release(PTR(wm_base), 0, 1); }
+
+uint64_t omarchy_wl_xdg_wm_base_get_surface(uint64_t wm_base, uint64_t surface, uint64_t host_id)
+{
+    if (!wm_base || !surface) return 0;
+    void *p = wl.proxy_marshal_flags(PTR(wm_base), 2, &xdg_surface_interface,
+                                     omarchy_wl_proxy_version(wm_base), 0, NULL, PTR(surface));
+    return track(PTR(wm_base), p, &xdg_surface_listener, host_id, 0, 1);
+}
+
+uint64_t omarchy_wl_xdg_surface_get_toplevel(uint64_t xdg_surface, uint64_t host_id)
+{
+    if (!xdg_surface) return 0;
+    void *p = wl.proxy_marshal_flags(PTR(xdg_surface), 1, &xdg_toplevel_interface,
+                                     omarchy_wl_proxy_version(xdg_surface), 0, NULL);
+    uint64_t handle = track(PTR(xdg_surface), p, &xdg_toplevel_listener, host_id, 0, 1);
+    if (handle) {
+        ProxyData *ctx = *find_proxy(p);
+        if (ctx) ctx->xdg_surface = PTR(xdg_surface);
+    }
+    return handle;
+}
+
+void omarchy_wl_xdg_surface_ack_configure(uint64_t xdg_surface, uint32_t serial)
+{
+    if (xdg_surface)
+        wl.proxy_marshal_flags(PTR(xdg_surface), 4, NULL, omarchy_wl_proxy_version(xdg_surface), 0, serial);
+}
+
+void omarchy_wl_xdg_surface_set_window_geometry(uint64_t xdg_surface, int32_t x, int32_t y, int32_t w, int32_t h)
+{
+    if (xdg_surface && w > 0 && h > 0)
+        wl.proxy_marshal_flags(PTR(xdg_surface), 3, NULL, omarchy_wl_proxy_version(xdg_surface), 0, x, y, w, h);
+}
+
+void omarchy_wl_xdg_surface_destroy(uint64_t xdg_surface) { release(PTR(xdg_surface), 0, 1); }
+
+static void xdg_toplevel_set_string(uint64_t toplevel, uint32_t opcode, const uint8_t *s, size_t len)
+{
+    if (!toplevel || len == SIZE_MAX || (len && (!s || memchr(s, 0, len)))) return;
+    char stack[256];
+    char *buf = len < sizeof(stack) ? stack : malloc(len + 1);
+    if (!buf) return;
+    if (len) memcpy(buf, s, len);
+    buf[len] = '\0';
+    wl.proxy_marshal_flags(PTR(toplevel), opcode, NULL, omarchy_wl_proxy_version(toplevel), 0, buf);
+    if (buf != stack) free(buf);
+}
+
+void omarchy_wl_xdg_toplevel_set_title(uint64_t toplevel, const uint8_t *title, size_t len)
+{
+    xdg_toplevel_set_string(toplevel, 2, title, len);
+}
+
+void omarchy_wl_xdg_toplevel_set_app_id(uint64_t toplevel, const uint8_t *app_id, size_t len)
+{
+    xdg_toplevel_set_string(toplevel, 3, app_id, len);
+}
+
+void omarchy_wl_xdg_toplevel_set_min_size(uint64_t toplevel, int32_t w, int32_t h)
+{
+    if (toplevel && w >= 0 && h >= 0)
+        wl.proxy_marshal_flags(PTR(toplevel), 8, NULL, omarchy_wl_proxy_version(toplevel), 0, w, h);
+}
+
+void omarchy_wl_xdg_toplevel_set_maximized(uint64_t toplevel)
+{
+    if (toplevel) wl.proxy_marshal_flags(PTR(toplevel), 9, NULL, omarchy_wl_proxy_version(toplevel), 0);
+}
+
+void omarchy_wl_xdg_toplevel_unset_maximized(uint64_t toplevel)
+{
+    if (toplevel) wl.proxy_marshal_flags(PTR(toplevel), 10, NULL, omarchy_wl_proxy_version(toplevel), 0);
+}
+
+void omarchy_wl_xdg_toplevel_destroy(uint64_t toplevel) { release(PTR(toplevel), 0, 1); }
+
+void omarchy_wl_xdg_decoration_mgr_destroy(uint64_t mgr) { release(PTR(mgr), 0, 1); }
+
+uint64_t omarchy_wl_xdg_decoration_get_toplevel(uint64_t mgr, uint64_t toplevel)
+{
+    if (!mgr || !toplevel) return 0;
+    void *p = wl.proxy_marshal_flags(PTR(mgr), 1, &zxdg_toplevel_decoration_v1_interface,
+                                     1, 0, NULL, PTR(toplevel));
+    return track(PTR(mgr), p, &xdg_decoration_listener, 0, 0, 1);
+}
+
+void omarchy_wl_xdg_decoration_set_mode(uint64_t dec, uint32_t mode)
+{
+    if (dec) wl.proxy_marshal_flags(PTR(dec), 1, NULL, 1, 0, mode);
+}
+
+void omarchy_wl_xdg_decoration_destroy(uint64_t dec) { release(PTR(dec), 0, 1); }
 
 #include "wl_verify.h"

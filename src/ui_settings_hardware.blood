@@ -233,6 +233,16 @@ priv fn settings_radios(mut p: Painter,m: Model,mut hits: Vec<Hit>,pane: Rect,wi
             ui_hit(mut hits,button,.WifiDisconnect(index))
             b.y += 56.0
         }
+        if settings_dns_visible(m) {
+            settings_section(mut p,m,b,"DNS")
+            b.y += 34.0
+            let dns_id = hw_dns_provider_id(hw.dns_server)
+            let labels: Vec<str> = ["DHCP","Cloudflare","Google"]
+            for i in 0..3u8 {
+                page_choice(mut p,m,mut hits,settings_segment(b,3,i.to_u64()),.SetDns(i),labels[i.to_u64()],dns_id == i)
+            }
+            b.y += 54.0
+        }
         settings_section(mut p,m,b,"Networks")
         b.y += 34.0
         for i in 0..net.networks.len() {

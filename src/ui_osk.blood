@@ -35,9 +35,17 @@ pub enum OskKey {
     Mic, DictateCancel, DictateDone,
 }
 
+@derive(Copy, Eq)
+pub enum OskOwner {
+    None,
+    ShellModal,
+    App { handle: u64 },
+}
+
 @derive(Copy)
 pub struct OskState {
     pub visible: bool,
+    pub owner: OskOwner = .None,
     pub reveal: Spring = Spring { stiffness:260.0, damping_ratio:0.90 },
     pub close_by: u64 = 0,
     pub frame_ms: u64 = 0,

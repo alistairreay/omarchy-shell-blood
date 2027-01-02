@@ -95,12 +95,12 @@ priv fn bar_workspaces(mut p: Painter, m: Model, y: f32, h: f32, s: f32, g: Grou
     let ws: view WorkspaceState = m.workspaces
     let count = ws.slots.len()
     let avail = right_x - left_x
-    if count == 0 || avail < 44.0 { return }
-    let slot_w = 44.0f32
+    if count == 0 || avail < 34.0 { return }
+    let slot_w = 34.0f32
     let visible = std.num.min(count, std.f32.floor(avail / slot_w).to_u64())
     if visible == 0 { return }
     let accent = g.hue(t, t.palette.accent)
-    let num_size = std.num.clamp(t.font.body_small, 12.0, 14.0)
+    let (num_size,bold) = theme_type_spec(t,.BarLabel)
     for i in 0..visible {
         let slot = ws.slots[i]
         let rx = left_x + i.to_f32() * slot_w
@@ -121,13 +121,13 @@ priv fn bar_workspaces(mut p: Painter, m: Model, y: f32, h: f32, s: f32, g: Grou
             if slot.windows > 0 {
                 if clear_mode {
                     p.opacity = 0.45
-                    painter_center(mut p, rect(rx, 1.0, slot_w, h), digit, num_size, shadow_rgb)
+                    painter_draw_text(mut p, rect(rx, 1.0, slot_w, h), digit, num_size, shadow_rgb,true,bold)
                     p.opacity = 1.0
                 }
-                painter_center(mut p, cell, digit, num_size, g.text)
+                painter_draw_text(mut p, cell, digit, num_size, g.text,true,bold)
             } else {
                 p.opacity = 0.38
-                painter_center(mut p, cell, digit, num_size, g.text)
+                painter_draw_text(mut p, cell, digit, num_size, g.text,true,bold)
                 p.opacity = 1.0
             }
         }
@@ -135,7 +135,7 @@ priv fn bar_workspaces(mut p: Painter, m: Model, y: f32, h: f32, s: f32, g: Grou
 }
 
 priv fn bar_keyboard(mut p: Painter, y: f32, s: f32, g: Ground, visible: bool) {
-    let x = 45.0f32
+    let x = 54.0 - pixel_snap(10.5*s,p.scale)
     painter_border_rgba(mut p,rect(x,y-7.0*s,21.0*s,14.0*s),2.0*s,g.base,0.0,g.text,1.0,1.4*s)
     for row in 0..2 {
         for col in 0..4 {
@@ -171,7 +171,9 @@ priv fn bar_crescent(mut p: Painter, x: f32, y: f32, radius: f32, rgb: u32) {
     }
 }
 
-priv fn bar_indicator(mut p: Painter, i: u64, x: f32, y: f32, s: f32, g: Ground, knockout: bool = true) {
+priv fn bar_indicator(mut p: Painter, i: u64, center_x: f32, center_y: f32, s: f32, g: Ground, knockout: bool = true) {
+    let x = pixel_snap(center_x,p.scale)
+    let y = pixel_snap(center_y,p.scale)
     let c = g.text
     let d = 7.0*s
     if i == 0 {
@@ -217,12 +219,12 @@ priv fn bar_indicator(mut p: Painter, i: u64, x: f32, y: f32, s: f32, g: Ground,
 pub fn ui_bar_draw(mut p: Painter, m: Model, pressed: Option<UiAction>, mut hits: Vec<Hit>) needs { GlSys } {
     let w = p.w
     let h = p.h
-    let mid = w * 0.5
-    let y = h * 0.5
+    let mid = pixel_snap(w * 0.5,p.scale)
+    let y = pixel_snap(h * 0.5,p.scale)
     let t: view Theme = m.theme
     let hw: view Hardware = m.hw
     let g = bar_ground_for(m)
-    let s = std.num.clamp(h / 34.0, 1.0, 1.1)
+    let s = std.num.clamp(h / 32.0, 0.84, 0.96)
     let pixel = 1.0 / p.scale
     let clear_mode = t.bar_background_mode == .Transparent
     let shadow_rgb: u32 = if g.text == 0xffffff { 0x000000 } else { 0xffffff }
@@ -244,14 +246,14 @@ pub fn ui_bar_draw(mut p: Painter, m: Model, pressed: Option<UiAction>, mut hits
         let edge = if m.bar_bottom { 0.0f32 } else { h - pixel }
         painter_rect_rgba(mut p, rect(0.0, edge, w, pixel), 0.0, g.text, 0.14)
     }
-    bar_target(mut p,mut hits,rect(0.0,0.0,44.0,h),.ToggleOmarchyMenu,pressed,g)
+    bar_target(mut p,mut hits,rect(0.0,0.0,36.0,h),.ToggleOmarchyMenu,pressed,g)
     if clear_mode {
         p.opacity = 0.42
-        ui_omarchy_logo(mut p,15.0,y-7.5*s+1.0,15.0*s,shadow_rgb)
+        ui_omarchy_logo(mut p,12.0,y-pixel_snap(7.5*s,p.scale)+1.0,15.0*s,shadow_rgb)
         p.opacity = 1.0
     }
-    ui_omarchy_logo(mut p,15.0,y-7.5*s,15.0*s,g.text)
-    bar_target(mut p,mut hits,rect(44.0,0.0,44.0,h),.ToggleOsk,pressed,g)
+    ui_omarchy_logo(mut p,12.0,y-pixel_snap(7.5*s,p.scale),15.0*s,g.text)
+    bar_target(mut p,mut hits,rect(36.0,0.0,36.0,h),.ToggleOsk,pressed,g)
     if clear_mode {
         p.opacity = 0.42
         bar_keyboard(mut p,y+1.0,s,shadow_g,m.osk.visible)
@@ -259,20 +261,21 @@ pub fn ui_bar_draw(mut p: Painter, m: Model, pressed: Option<UiAction>, mut hits
     }
     bar_keyboard(mut p,y,s,g,m.osk.visible)
 
-    let half = std.f32.min(mid-88.0,if w >= 900.0 { 124.0 } else { 62.0 })
-    bar_workspaces(mut p, m, y, h, s, g, pressed, mut hits, 92.0, mid - half - 8.0, clear_mode, shadow_rgb)
+    let half = std.f32.min(mid-72.0,if w >= 900.0 { 124.0 } else if w < 350.0 { 50.0 } else { 62.0 })
+    bar_workspaces(mut p, m, y, h, s, g, pressed, mut hits, 72.0, mid - half - 8.0, clear_mode, shadow_rgb)
     bar_target(mut p, mut hits, rect(mid-half,0.0,half*2.0,h), .OpenClockPanel, pressed,g)
     let label = bar_clock(m, w)
-    let size = painter_fitted(mut p, 2.0*half-44.0, label, std.num.clamp(t.font.title, 12.0, 19.0))
+    let (clock_size,clock_bold) = theme_type_spec(t,.BarClock)
+    let size = painter_fit_face(mut p, 2.0*half-44.0, label, clock_size, clock_bold)
     if clear_mode {
         p.opacity = 0.45
-        painter_center(mut p, rect(mid-half,1.0,half*2.0,h), label, size, shadow_rgb)
+        painter_center_regular(mut p, rect(mid-half,1.0,half*2.0,h), label, size, shadow_rgb)
         p.opacity = 1.0
     }
-    painter_center(mut p, rect(mid-half,0.0,half*2.0,h), label, size, g.text)
+    painter_center_regular(mut p, rect(mid-half,0.0,half*2.0,h), label, size, g.text)
     if m.unread {
         let px = std.f32.round(size*p.scale).to_u32()
-        let x = mid + text_measure_advance_only(mut p.text, label, px, true) / (2.0*p.scale) + 6.0
+        let x = pixel_snap(mid + text_measure_advance_only(mut p.text, label, px, clock_bold) / (2.0*p.scale) + 6.0,p.scale)
         let total = notif_count(m.notes)
         if total == 0 {
             painter_rect(mut p, rect(x,y-2.5,5.0,5.0), 2.5, g.text)
@@ -285,34 +288,32 @@ pub fn ui_bar_draw(mut p: Painter, m: Model, pressed: Option<UiAction>, mut hits
     }
 
     let flags: Vec<bool> = [hw.mic_muted, m.rotation_locked, m.dnd, m.awake, hw.muted, hw.bluetooth, hw.night_light]
-    // Measure from the right edge, reserving a 13 pt gap between optical boxes.
-    let battery = if hw.battery.is_some() { ui_battery_width(hw,m.battery_percentage) } else { 0.0f32 }
-    let span: f32 = 15.0+19.0+if battery > 0.0 { 13.0+battery } else { 0.0 }
-    for active in flags { if active { span += 28.0 } }
+    let battery = ui_battery_width(hw,m.battery_percentage,s,p.scale)
+    let right = w - 12.0
+    let wifi = right - if battery > 0.0 { battery + 17.5 } else { 9.5 }
+    let x = wifi
+    for active in flags { if active { x -= 22.0 } }
     for i in 0..flags.len() {
-        if span*s <= mid-half { break }
-        if flags[i] { flags[i] = false; span -= 28.0 }
+        if x >= mid+half+8.0 { break }
+        if flags[i] { flags[i] = false; x += 22.0 }
     }
-    s = std.f32.min(s,(mid-half)/span)
-    let start = std.f32.max(mid+half,w-span*s)
-    let left = std.f32.max(mid+half,std.f32.min(start-8.0,w-72.0))
+    let left = std.f32.max(mid+half,std.f32.min(x-12.0,w-72.0))
     bar_target(mut p,mut hits,rect(left,0.0,w-left,h),.Toggle(.Control),pressed,g)
-    let x = start
     for i in 0..flags.len() {
         if !flags[i] { continue }
         if clear_mode {
             p.opacity = 0.40
-            bar_indicator(mut p,i,x+7.5*s,y+1.0,s,shadow_g)
+            bar_indicator(mut p,i,x,y+1.0,s,shadow_g)
             p.opacity = 1.0
         }
-        bar_indicator(mut p,i,x+7.5*s,y,s,g,t.bar_background_mode == .Opaque)
-        x += 28.0*s
+        bar_indicator(mut p,i,x,y,s,g,t.bar_background_mode == .Opaque)
+        x += 22.0
     }
     if clear_mode {
         p.opacity = 0.40
-        ui_wifi_arc_icon(mut p,t,shadow_g,hw,x+9.5*s,y+1.0,s,true)
+        ui_wifi_arc_icon(mut p,t,shadow_g,hw,wifi,y+1.0,s,true)
         p.opacity = 1.0
     }
-    ui_wifi_arc_icon(mut p,t,g,hw,x+9.5*s,y,s,true)
-    if battery > 0.0 { ui_battery(mut p,g,hw,w-(15.0+battery)*s,y,s,m.battery_percentage,m.low_power.enabled) }
+    ui_wifi_arc_icon(mut p,t,g,hw,wifi,y,s,true)
+    if battery > 0.0 { ui_battery(mut p,g,hw,right-battery,y,s,m.battery_percentage,m.low_power.enabled) }
 }

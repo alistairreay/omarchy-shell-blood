@@ -210,8 +210,9 @@ typedef struct {
     Clip clip;
     GLuint thumb;
     uint8_t opaque;
+    uint8_t crisp;
 } Draw;
-#define MAX_THUMB_SLOTS 64
+#define MAX_THUMB_SLOTS 32
 typedef struct SnapshotBuffers {
     GLuint ids[RING_SIZE * 2];
     unsigned slot;
@@ -233,27 +234,27 @@ typedef struct {
     unsigned ring_idx;
     GLuint atlas, rgba_atlas;
     GLuint thumb_tex[MAX_THUMB_SLOTS], recording_thumb;
-    uint8_t thumb_opaque[MAX_THUMB_SLOTS], recording_opaque;
+    uint8_t thumb_opaque[MAX_THUMB_SLOTS], recording_opaque, recording_crisp;
     int thumb_live_count;
     GLuint wall_tex;
     uint32_t wall_w, wall_h;
     uint64_t wall_rev;
     GLuint bar_blur_tex;
     uint64_t bar_blur_rev;
-    GLuint wall_wipe_prog, wall_quad_vbo;
-    int wall_wipe_u_old, wall_wipe_u_blur, wall_wipe_u_new, wall_wipe_u_wipe, wall_wipe_u_focus;
+    GLuint wall_copy_prog, wall_wipe_prog, wall_quad_vbo;
+    int wall_copy_edges, wall_wipe_edges;
     GLuint hex_glass_prog, hex_glass_vbo;
     int hex_u_proj, hex_u_half, hex_u_state, hex_u_accent, hex_u_cyan;
     HexGlassCmd hex_glass;
     int hex_glass_active;
-    GLuint wall_cur_tex, wall_old_tex, wall_stage_tex, wall_blur_tex;
-    uint32_t wall_cur_w, wall_cur_h, wall_old_w, wall_old_h, wall_stage_w, wall_stage_h;
     GLuint reveal_fbo, reveal_old_tex, reveal_new_tex, reveal_prog, reveal_quad_vbo;
+    GLuint reveal_blit_prog, reveal_mesh_ibo;
     uint32_t reveal_old_w, reveal_old_h, reveal_new_w, reveal_new_h;
     int reveal_u_old, reveal_u_new, reveal_u_size, reveal_u_center, reveal_u_circle, reveal_u_ring;
+    int reveal_blit_u_tex, reveal_blit_u_inv;
     void *reveal_owner;
     uint32_t atlas_w, atlas_h, rgba_w, rgba_h;
-    int atlas_filter;
+    int atlas_filter, rgba_filter;
     uint64_t atlas_gen, atlas_rev, rgba_gen, rgba_rev;
     Program programs[PROGRAM_COUNT];
     uint8_t *vbuf, *ibuf;
@@ -274,6 +275,7 @@ typedef struct {
     void *wl_surface;
     void *window, *surface;
     uint32_t width, height;
+    GLuint wall_cur_tex, wall_old_tex;
     int transparent, failed;
     Clip clip;
     // Immutable between captures. Geometry lives in dedicated GPU buffers,
@@ -548,7 +550,7 @@ int32_t omarchy_gl_upload_thumb(uint64_t win, uint32_t slot, const uint8_t *rgba
                                 size_t len, uint32_t width, uint32_t height)
 {
     Window *w = PTR(win);
-    if (!w || slot >= MAX_THUMB_SLOTS || !rgba || !width || !height || width > 320 || height > 240 ||
+    if (!w || slot >= MAX_THUMB_SLOTS || !rgba || !width || !height || width > 640 || height > 480 ||
         len != (size_t)4 * width * height || !make_current(w)) return 0;
     Shared *s = w->shared;
     GLuint *id = &s->thumb_tex[slot];
@@ -601,10 +603,7 @@ void omarchy_gl_release_display(uint64_t wl)
             gl.glDeleteTextures(1, &s->rgba_atlas);
             gl.glDeleteTextures(1, &s->wall_tex);
             if (s->bar_blur_tex) gl.glDeleteTextures(1, &s->bar_blur_tex);
-            if (s->wall_cur_tex) gl.glDeleteTextures(1, &s->wall_cur_tex);
-            if (s->wall_old_tex) gl.glDeleteTextures(1, &s->wall_old_tex);
-            if (s->wall_stage_tex) gl.glDeleteTextures(1, &s->wall_stage_tex);
-            if (s->wall_blur_tex) gl.glDeleteTextures(1, &s->wall_blur_tex);
+            if (s->wall_copy_prog) gl.glDeleteProgram(s->wall_copy_prog);
             if (s->wall_wipe_prog) gl.glDeleteProgram(s->wall_wipe_prog);
             if (s->wall_quad_vbo) gl.glDeleteBuffers(1, &s->wall_quad_vbo);
             if (s->hex_glass_prog) gl.glDeleteProgram(s->hex_glass_prog);
@@ -614,6 +613,8 @@ void omarchy_gl_release_display(uint64_t wl)
             if (s->reveal_fbo) gl.glDeleteFramebuffers(1, &s->reveal_fbo);
             if (s->reveal_prog) gl.glDeleteProgram(s->reveal_prog);
             if (s->reveal_quad_vbo) gl.glDeleteBuffers(1, &s->reveal_quad_vbo);
+            if (s->reveal_blit_prog) gl.glDeleteProgram(s->reveal_blit_prog);
+            if (s->reveal_mesh_ibo) gl.glDeleteBuffers(1, &s->reveal_mesh_ibo);
             gl.eglMakeCurrent(d->egl, NULL, NULL, NULL);
         }
         drain_buffers(s, 0);
@@ -908,8 +909,21 @@ int32_t omarchy_gl_upload_rgba_region(uint64_t win, const uint8_t *pixels, size_
         gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         gl.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, aw, ah, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        s->rgba_filter = GL_LINEAR;
     }
-    gl.glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    // The packer leaves a one-texel gutter right of and below each icon. Write it
+    // as transparent in the same upload: glTexImage2D(NULL) leaves it undefined,
+    // and the half-texel-wide 1:1 UVs let scaled linear samples touch it.
+    uint32_t gw = width + (x + width < aw), gh = height + (y + height < ah);
+    uint8_t *padded = NULL;
+    if (gw != width || gh != height) {
+        padded = calloc((size_t)gw * gh, 4);
+        if (!padded) goto fail;
+        for (uint32_t row = 0; row < height; ++row)
+            memcpy(padded + (size_t)row * gw * 4, pixels + (size_t)row * width * 4, (size_t)width * 4);
+    }
+    gl.glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, gw, gh, GL_RGBA, GL_UNSIGNED_BYTE, padded ? padded : pixels);
+    free(padded);
     if (debug_errors && gl.glGetError()) goto fail;
     s->rgba_gen = gen;
     s->rgba_rev = rev;
@@ -1031,7 +1045,7 @@ int32_t omarchy_gl_upload_bar_blur_rgba(uint64_t win, const uint8_t *pixels,
     size_t len, uint32_t w, uint32_t h, uint64_t rev)
 {
     Window *window = PTR(win);
-    if (!window || !w || !h || w > 512 || h > 64) return 0;
+    if (!window || !w || !h || w > 2048 || h > 64) return 0;
     Shared *s = window->shared;
     if (s->bar_blur_tex && s->bar_blur_rev == rev) return 1;
     if (!pixels || len < (size_t)4 * w * h || !make_current(window)) return 0;
@@ -1054,7 +1068,7 @@ int32_t omarchy_gl_upload_bar_blur_fd(uint64_t win, int32_t fd, uint32_t byte_of
     uint32_t w, uint32_t h, uint64_t rev)
 {
     Window *window = PTR(win);
-    if (!window || !w || !h || w > 512 || h > 64) return 0;
+    if (!window || !w || !h || w > 2048 || h > 64) return 0;
     if (window->shared->bar_blur_tex && window->shared->bar_blur_rev == rev) return 1;
     size_t need = (size_t)byte_offset + (size_t)4 * w * h;
     struct stat st;
@@ -1111,7 +1125,7 @@ static void *record(Window *w, int type, int stride, float pw, float ph,
     buf = reserve(s->draws, &s->dcap, s->count * sizeof(Draw), sizeof(Draw));
     if (!buf) goto fail;
     s->draws = buf;
-    s->draws[s->count++] = (Draw){type, stride, count, s->vbytes, ibytes ? s->ibytes : 0, pw, ph, w->clip, s->recording_thumb, s->recording_opaque};
+    s->draws[s->count++] = (Draw){type, stride, count, s->vbytes, ibytes ? s->ibytes : 0, pw, ph, w->clip, s->recording_thumb, s->recording_opaque, s->recording_crisp};
     void *dst = s->vbuf + s->vbytes;
     s->vbytes += vbytes;
     s->ibytes += ibytes;
@@ -1151,6 +1165,9 @@ void omarchy_gl_draw_flat_blend(uint64_t win, const OpaqueVert *v, size_t nv,
 {
     draw_mesh(FLAT_BLEND, win, v, nv, idx, ni, pw, ph);
 }
+
+// Half-texel UV growth for the icon-atlas run being expanded (0 unless crisp).
+static float crisp_du, crisp_dv;
 
 typedef struct {
     float x, y, lx, ly, hw, hh, fr, fg, fb, fa, br, bg, bb, ba, radius, border, softness, pad;
@@ -1284,15 +1301,58 @@ static void expand_rgba(void *dst, const void *src, size_t n)
             int right = k == 1 || k == 2, bottom = k >= 2;
             *v++ = (RgbaVert){right ? q->x + q->w : q->x, bottom ? q->y + q->h : q->y,
                 right ? hx : -hx, bottom ? hy : -hy, hx, hy,
-                right ? q->u1 : q->u0, bottom ? q->v1 : q->v0,
+                right ? q->u1 + crisp_du : q->u0 - crisp_du, bottom ? q->v1 + crisp_dv : q->v0 - crisp_dv,
                 q->radius, q->softness, q->r, q->g, q->b, q->a};
         }
     }
 }
 
+// An icon-atlas quad is crisp when its destination covers exactly as many
+// physical pixels as its source texels. A 1 px mismatch under GL_NEAREST drops
+// or repeats a row, which pops during press and bounce animations, so those
+// stay linear. Slot UVs sit on the outer texel centres, so the source spans
+// (u1 - u0) * width + 1 texels.
+static int rgba_quad_crisp(const Shared *s, const RgbaQuad *q)
+{
+    if (!s->rgba_w || !s->rgba_h) return 0;
+    float sw = (q->u1 - q->u0) * (float)s->rgba_w + 1.0f;
+    float sh = (q->v1 - q->v0) * (float)s->rgba_h + 1.0f;
+    return q->w >= 1.0f && q->h >= 1.0f && fabsf(q->w - sw) < 0.01f && fabsf(q->h - sh) < 0.01f;
+}
+
+// Split a batch into runs that share a filter. Crisp runs widen their UVs by
+// half a texel so that GL_NEAREST samples each texel exactly at its centre.
+static void draw_atlas_runs(uint64_t win, const RgbaQuad *q, size_t n, float pw, float ph,
+                            int type, size_t stride, Expand expand)
+{
+    Window *w = PTR(win);
+    if (!w || !q || !n || w->failed) {
+        draw_quads(w, q, n, pw, ph, type, sizeof(*q), stride, expand);
+        return;
+    }
+    Shared *s = w->shared;
+    if (s->recording_thumb) {
+        draw_quads(w, q, n, pw, ph, type, sizeof(*q), stride, expand);
+        return;
+    }
+    size_t start = 0;
+    while (start < n && !w->failed) {
+        int crisp = rgba_quad_crisp(s, &q[start]);
+        size_t end = start + 1;
+        while (end < n && rgba_quad_crisp(s, &q[end]) == crisp) ++end;
+        s->recording_crisp = (uint8_t)crisp;
+        crisp_du = crisp ? 0.5f / (float)s->rgba_w : 0.0f;
+        crisp_dv = crisp ? 0.5f / (float)s->rgba_h : 0.0f;
+        draw_quads(w, q + start, end - start, pw, ph, type, sizeof(*q), stride, expand);
+        start = end;
+    }
+    s->recording_crisp = 0;
+    crisp_du = crisp_dv = 0.0f;
+}
+
 void omarchy_gl_draw_rgba(uint64_t win, const RgbaQuad *q, size_t n, float pw, float ph)
 {
-    draw_quads(PTR(win), q, n, pw, ph, TEXTURED_RGBA, sizeof(*q), sizeof(RgbaVert), expand_rgba);
+    draw_atlas_runs(win, q, n, pw, ph, TEXTURED_RGBA, sizeof(RgbaVert), expand_rgba);
 }
 
 void omarchy_gl_draw_rounded_fill(uint64_t win, const RoundedQuad *q, size_t n, float pw, float ph)
@@ -1308,14 +1368,14 @@ static void expand_flat(void *dst, const void *src, size_t n)
         for (int k = 0; k < 4; ++k) {
             int right = k == 1 || k == 2, bottom = k >= 2;
             *v++ = (GlyphVert){right ? q->x + q->w : q->x, bottom ? q->y + q->h : q->y,
-                right ? q->u1 : q->u0, bottom ? q->v1 : q->v0, q->r, q->g, q->b, q->a};
+                right ? q->u1 + crisp_du : q->u0 - crisp_du, bottom ? q->v1 + crisp_dv : q->v0 - crisp_dv, q->r, q->g, q->b, q->a};
         }
     }
 }
 
 void omarchy_gl_draw_tex_flat(uint64_t win, const RgbaQuad *q, size_t n, float pw, float ph)
 {
-    draw_quads(PTR(win), q, n, pw, ph, TEXTURED_FLAT, sizeof(*q), sizeof(GlyphVert), expand_flat);
+    draw_atlas_runs(win, q, n, pw, ph, TEXTURED_FLAT, sizeof(GlyphVert), expand_flat);
 }
 
 void omarchy_gl_draw_thumb(uint64_t win, uint32_t slot, const RgbaQuad *q, size_t n, float pw, float ph)
@@ -1439,6 +1499,19 @@ static int replay_scaled(Window *w, Pose pose, int panel, int upload, float clip
                     gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, want_filter);
                     gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, want_filter);
                     s->atlas_filter = want_filter;
+                }
+            }
+            // 1:1 icon runs sample texel centres with GL_NEAREST. A pose zoom, a
+            // scaled capture or a sub-pixel slide falls back to GL_LINEAR so moving
+            // icons never snap or shimmer.
+            if ((type == TEXTURED_RGBA || type == TEXTURED_FLAT) && id == s->rgba_atlas && id != 0) {
+                int whole = fabsf(pose.dx - roundf(pose.dx)) < 0.01f && fabsf(pose.dy - roundf(pose.dy)) < 0.01f;
+                int want_filter = (d->crisp && whole && fabsf(pose.scale - 1.0f) < 0.001f &&
+                                   clip_sx > 0.99f && clip_sy > 0.99f) ? GL_NEAREST : GL_LINEAR;
+                if (s->rgba_filter != want_filter) {
+                    gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, want_filter);
+                    gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, want_filter);
+                    s->rgba_filter = want_filter;
                 }
             }
         }
@@ -1818,55 +1891,47 @@ fail:
 }
 
 
-/* -------------------------------------------------------------------------
- * Wave 13: Locked 60 FPS GPU Wallpaper Diagonal Center-Reveal + 4-band upload
- * ------------------------------------------------------------------------- */
+/* Unit quad with normalized left/right limits at the top and bottom.
+ * Derive position and UV from the same coordinate for 1:1 texel mapping. */
 static const char WALL_WIPE_VS[] =
     "#version 100\n"
-    "precision highp float;\n"
-    "attribute vec2 a_pos;\n"
-    "attribute vec2 a_uv;\n"
-    "uniform vec4 u_wipe;\n"
+    "attribute vec2 a_corner;\n"
+    "uniform vec4 u_edges;\n"
     "varying highp vec2 v_uv;\n"
-    "varying highp float v_dx;\n"
+    "varying mediump float v_t;\n"
     "void main() {\n"
-    "    gl_Position = vec4(a_pos, 0.0, 1.0);\n"
-    "    v_uv = a_uv;\n"
-    "    v_dx = (a_uv.x - 0.5) * u_wipe.z + u_wipe.y * (a_uv.y - 0.5) * u_wipe.w;\n"
+    "    vec2 edges = mix(u_edges.xy, u_edges.zw, a_corner.y);\n"
+    "    v_uv = vec2(mix(edges.x, edges.y, a_corner.x), a_corner.y);\n"
+    "    gl_Position = vec4(v_uv * vec2(2.0, -2.0) + vec2(-1.0, 1.0), 0.0, 1.0);\n"
+    "    v_t = a_corner.x;\n"
     "}\n";
+
+static const char WALL_COPY_FS[] =
+    "#version 100\n"
+    "precision mediump float;\n"
+    "uniform sampler2D u_image;\n"
+    "varying highp vec2 v_uv;\n"
+    "void main() { gl_FragColor = vec4(texture2D(u_image, v_uv).rgb, 1.0); }\n";
 
 static const char WALL_WIPE_FS[] =
     "#version 100\n"
     "precision mediump float;\n"
-    "uniform sampler2D u_old;\n"
-    "uniform sampler2D u_blur;\n"
-    "uniform sampler2D u_new;\n"
-    "uniform highp vec4 u_wipe;\n"
-    "uniform highp vec4 u_focus;\n"
+    "uniform sampler2D u_image, u_old;\n"
     "varying highp vec2 v_uv;\n"
-    "varying highp float v_dx;\n"
+    "varying mediump float v_t;\n"
     "void main() {\n"
-    "    highp float ax = abs(v_dx);\n"
-    "    highp float d_out = u_wipe.x - ax;\n"
-    "    highp float d_in = u_focus.x - ax;\n"
-    "    float m_out = clamp(d_out * (u_focus.w * 36.0) + 0.5, 0.0, 1.0);\n"
-    "    float m_in = clamp(d_in * u_focus.w + 0.5, 0.0, 1.0);\n"
-    "    float e_out = max(0.0, 1.0 - abs(d_out) * (u_focus.w * 12.0));\n"
-    "    float e_in = max(0.0, 1.0 - abs(d_in) * (u_focus.w * 1.8));\n"
-    "    vec3 c_old = texture2D(u_old, v_uv).rgb;\n"
-    "    vec3 c_blur = texture2D(u_blur, v_uv).rgb;\n"
-    "    vec3 c_new = texture2D(u_new, v_uv).rgb;\n"
-    "    vec3 inner = mix(c_blur, c_new, m_in) + vec3(0.11, 0.14, 0.18) * (e_in * e_in * u_focus.z);\n"
-    "    vec3 col = mix(c_old, inner, m_out) + vec3(0.22, 0.26, 0.32) * (e_out * e_out * u_focus.y);\n"
-    "    gl_FragColor = vec4(col, 1.0);\n"
+    "    vec3 next_rgb = texture2D(u_image, v_uv).rgb;\n"
+    "    vec3 old_rgb = texture2D(u_old, v_uv).rgb;\n"
+    "    float t = smoothstep(0.0, 1.0, v_t);\n"
+    "    float light = 0.035 * max(0.0, 1.0 - 28.0 * abs(v_t - 0.5));\n"
+    "    gl_FragColor = vec4(mix(next_rgb, old_rgb, t) + vec3(light), 1.0);\n"
     "}\n";
 
-static int ensure_wall_wipe_program(Shared *s)
+static GLuint wall_program(const char *fragment, int *edges)
 {
-    if (s->wall_wipe_prog && s->wall_quad_vbo) return 1;
     if (!gl.glCreateShader || !gl.glCreateProgram) return 0;
     GLuint vs = compile_shader(GL_VERTEX_SHADER, WALL_WIPE_VS);
-    GLuint fs = compile_shader(GL_FRAGMENT_SHADER, WALL_WIPE_FS);
+    GLuint fs = compile_shader(GL_FRAGMENT_SHADER, fragment);
     if (!vs || !fs) {
         if (vs) gl.glDeleteShader(vs);
         if (fs) gl.glDeleteShader(fs);
@@ -1875,8 +1940,7 @@ static int ensure_wall_wipe_program(Shared *s)
     GLuint prog = gl.glCreateProgram();
     gl.glAttachShader(prog, vs);
     gl.glAttachShader(prog, fs);
-    gl.glBindAttribLocation(prog, 0, "a_pos");
-    gl.glBindAttribLocation(prog, 1, "a_uv");
+    gl.glBindAttribLocation(prog, 0, "a_corner");
     gl.glLinkProgram(prog);
     gl.glDeleteShader(vs);
     gl.glDeleteShader(fs);
@@ -1885,29 +1949,28 @@ static int ensure_wall_wipe_program(Shared *s)
     if (!ok) {
         char log[1024] = {0};
         gl.glGetProgramInfoLog(prog, (int)sizeof(log), NULL, log);
-        fprintf(stderr, "omarchy theme reveal link failed: %s\n", log);
+        fprintf(stderr, "omarchy wallpaper link failed: %s\n", log);
         gl.glDeleteProgram(prog);
         return 0;
     }
-    static const float quad[16] = {
-        -1.0f,  1.0f, 0.0f, 0.0f,
-         1.0f,  1.0f, 1.0f, 0.0f,
-         1.0f, -1.0f, 1.0f, 1.0f,
-        -1.0f, -1.0f, 0.0f, 1.0f,
-    };
-    GLuint vbo = 0;
-    gl.glGenBuffers(1, &vbo);
-    if (!vbo) { gl.glDeleteProgram(prog); return 0; }
-    gl.glBindBuffer(GL_ARRAY_BUFFER, vbo);
-    gl.glBufferData(GL_ARRAY_BUFFER, (ptrdiff_t)sizeof(quad), quad, GL_STATIC_DRAW);
+    *edges = gl.glGetUniformLocation(prog, "u_edges");
+    gl.glUseProgram(prog);
+    gl.glUniform1i(gl.glGetUniformLocation(prog, "u_image"), 0);
+    if (fragment == WALL_WIPE_FS) gl.glUniform1i(gl.glGetUniformLocation(prog, "u_old"), 1);
+    return prog;
+}
 
-    s->wall_wipe_prog = prog;
-    s->wall_quad_vbo = vbo;
-    s->wall_wipe_u_old = gl.glGetUniformLocation(prog, "u_old");
-    s->wall_wipe_u_blur = gl.glGetUniformLocation(prog, "u_blur");
-    s->wall_wipe_u_new = gl.glGetUniformLocation(prog, "u_new");
-    s->wall_wipe_u_wipe = gl.glGetUniformLocation(prog, "u_wipe");
-    s->wall_wipe_u_focus = gl.glGetUniformLocation(prog, "u_focus");
+static int ensure_wall_wipe_program(Shared *s)
+{
+    if (!s->wall_copy_prog) s->wall_copy_prog = wall_program(WALL_COPY_FS, &s->wall_copy_edges);
+    if (!s->wall_wipe_prog) s->wall_wipe_prog = wall_program(WALL_WIPE_FS, &s->wall_wipe_edges);
+    if (!s->wall_copy_prog || !s->wall_wipe_prog) return 0;
+    if (s->wall_quad_vbo) return 1;
+    static const float quad[] = { 0,0, 1,0, 1,1, 0,1 };
+    gl.glGenBuffers(1, &s->wall_quad_vbo);
+    if (!s->wall_quad_vbo) return 0;
+    gl.glBindBuffer(GL_ARRAY_BUFFER, s->wall_quad_vbo);
+    gl.glBufferData(GL_ARRAY_BUFFER, sizeof(quad), quad, GL_STATIC_DRAW);
     return 1;
 }
 
@@ -1919,105 +1982,6 @@ static void bgra_to_rgba_rows(const uint8_t *src, uint8_t *dst, size_t nbytes)
         dst[i + 2] = src[i + 0];
         dst[i + 3] = 255;
     }
-}
-
-#define WALL_BLUR_W 256u
-#define WALL_BLUR_H 192u
-
-static void box_blur_h(const uint8_t *src, uint8_t *dst, uint32_t w, uint32_t h, int r)
-{
-    uint32_t div = (uint32_t)(2 * r + 1);
-    for (uint32_t y = 0; y < h; ++y) {
-        const uint8_t *row = src + (size_t)y * w * 4;
-        uint8_t *out = dst + (size_t)y * w * 4;
-        uint32_t s0 = 0, s1 = 0, s2 = 0;
-        for (int k = -r; k <= r; ++k) {
-            int sx = k < 0 ? 0 : (k >= (int)w ? (int)w - 1 : k);
-            const uint8_t *p = row + (size_t)sx * 4;
-            s0 += p[0]; s1 += p[1]; s2 += p[2];
-        }
-        for (uint32_t x = 0; x < w; ++x) {
-            out[x * 4 + 0] = (uint8_t)(s0 / div);
-            out[x * 4 + 1] = (uint8_t)(s1 / div);
-            out[x * 4 + 2] = (uint8_t)(s2 / div);
-            out[x * 4 + 3] = 255;
-            int rm = (int)x - r; if (rm < 0) rm = 0;
-            int ad = (int)x + r + 1; if (ad >= (int)w) ad = (int)w - 1;
-            const uint8_t *pr = row + (size_t)rm * 4;
-            const uint8_t *pa = row + (size_t)ad * 4;
-            s0 += pa[0] - pr[0]; s1 += pa[1] - pr[1]; s2 += pa[2] - pr[2];
-        }
-    }
-}
-
-static void box_blur_v(const uint8_t *src, uint8_t *dst, uint32_t w, uint32_t h, int r)
-{
-    uint32_t div = (uint32_t)(2 * r + 1);
-    size_t stride = (size_t)w * 4;
-    for (uint32_t x = 0; x < w; ++x) {
-        uint32_t s0 = 0, s1 = 0, s2 = 0;
-        for (int k = -r; k <= r; ++k) {
-            int sy = k < 0 ? 0 : (k >= (int)h ? (int)h - 1 : k);
-            const uint8_t *p = src + (size_t)sy * stride + (size_t)x * 4;
-            s0 += p[0]; s1 += p[1]; s2 += p[2];
-        }
-        for (uint32_t y = 0; y < h; ++y) {
-            uint8_t *o = dst + (size_t)y * stride + (size_t)x * 4;
-            o[0] = (uint8_t)(s0 / div);
-            o[1] = (uint8_t)(s1 / div);
-            o[2] = (uint8_t)(s2 / div);
-            o[3] = 255;
-            int rm = (int)y - r; if (rm < 0) rm = 0;
-            int ad = (int)y + r + 1; if (ad >= (int)h) ad = (int)h - 1;
-            const uint8_t *pr = src + (size_t)rm * stride + (size_t)x * 4;
-            const uint8_t *pa = src + (size_t)ad * stride + (size_t)x * 4;
-            s0 += pa[0] - pr[0]; s1 += pa[1] - pr[1]; s2 += pa[2] - pr[2];
-        }
-    }
-}
-
-static void upload_wall_blur_tex(Shared *s, const uint8_t *src, uint32_t sw, uint32_t sh)
-{
-    size_t nbytes = (size_t)WALL_BLUR_W * WALL_BLUR_H * 4;
-    uint8_t *buf_a = malloc(nbytes);
-    uint8_t *buf_b = malloc(nbytes);
-    if (!buf_a || !buf_b) { free(buf_a); free(buf_b); return; }
-    for (uint32_t y = 0; y < WALL_BLUR_H; ++y) {
-        uint32_t sy = (uint32_t)(((uint64_t)y * sh) / WALL_BLUR_H);
-        if (sy >= sh) sy = sh - 1;
-        const uint8_t *srow = src + (size_t)sy * sw * 4;
-        uint8_t *drow = buf_a + (size_t)y * WALL_BLUR_W * 4;
-        for (uint32_t x = 0; x < WALL_BLUR_W; ++x) {
-            uint32_t sx = (uint32_t)(((uint64_t)x * sw) / WALL_BLUR_W);
-            if (sx >= sw) sx = sw - 1;
-            const uint8_t *p = srow + (size_t)sx * 4;
-            if (s->has_bgra) {
-                drow[x * 4 + 0] = p[0]; drow[x * 4 + 1] = p[1]; drow[x * 4 + 2] = p[2]; drow[x * 4 + 3] = 255;
-            } else {
-                drow[x * 4 + 0] = p[2]; drow[x * 4 + 1] = p[1]; drow[x * 4 + 2] = p[0]; drow[x * 4 + 3] = 255;
-            }
-        }
-    }
-    /* Two separable passes (r=4) on 256x192 -> smooth ~14 logical-px Gaussian frost in ~1 ms */
-    box_blur_h(buf_a, buf_b, WALL_BLUR_W, WALL_BLUR_H, 4);
-    box_blur_v(buf_b, buf_a, WALL_BLUR_W, WALL_BLUR_H, 4);
-    box_blur_h(buf_a, buf_b, WALL_BLUR_W, WALL_BLUR_H, 4);
-    box_blur_v(buf_b, buf_a, WALL_BLUR_W, WALL_BLUR_H, 4);
-    free(buf_b);
-
-    if (!s->wall_blur_tex) gl.glGenTextures(1, &s->wall_blur_tex);
-    if (s->wall_blur_tex) {
-        GLenum fmt = s->has_bgra ? GL_BGRA_EXT : GL_RGBA;
-        gl.glActiveTexture(GL_TEXTURE0);
-        gl.glBindTexture(GL_TEXTURE_2D, s->wall_blur_tex);
-        gl.glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-        gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        gl.glTexImage2D(GL_TEXTURE_2D, 0, (int)fmt, (int)WALL_BLUR_W, (int)WALL_BLUR_H, 0, fmt, GL_UNSIGNED_BYTE, buf_a);
-    }
-    free(buf_a);
 }
 
 int32_t omarchy_gl_wall_begin_transition(uint64_t win, int32_t fd, uint32_t w, uint32_t h, int32_t animate)
@@ -2033,115 +1997,46 @@ int32_t omarchy_gl_wall_begin_transition(uint64_t win, int32_t fd, uint32_t w, u
     const uint8_t *src = mmap(NULL, len, PROT_READ, MAP_PRIVATE, fd, 0);
     if (src == MAP_FAILED) return 0;
 
-    if (s->wall_stage_tex) {
-        gl.glDeleteTextures(1, &s->wall_stage_tex);
-        s->wall_stage_tex = s->wall_stage_w = s->wall_stage_h = 0;
+    // A superseded wipe never needs three resident Retina textures.
+    if (window->wall_old_tex) {
+        gl.glDeleteTextures(1, &window->wall_old_tex);
+        window->wall_old_tex = 0;
     }
-    if (animate && s->wall_cur_tex) {
-        if (s->wall_old_tex) gl.glDeleteTextures(1, &s->wall_old_tex);
-        s->wall_old_tex = s->wall_cur_tex;
-        s->wall_old_w = s->wall_cur_w;
-        s->wall_old_h = s->wall_cur_h;
-        s->wall_cur_tex = 0;
-    } else if (s->wall_old_tex) {
-        gl.glDeleteTextures(1, &s->wall_old_tex);
-        s->wall_old_tex = s->wall_old_w = s->wall_old_h = 0;
-    }
-
-    if (!s->wall_cur_tex) gl.glGenTextures(1, &s->wall_cur_tex);
-    if (!s->wall_cur_tex) { munmap((void *)src, len); return 0; }
+    GLuint tex = 0;
+    gl.glGenTextures(1, &tex);
+    if (!tex) { munmap((void *)src, len); return 0; }
     gl.glActiveTexture(GL_TEXTURE0);
-    gl.glBindTexture(GL_TEXTURE_2D, s->wall_cur_tex);
+    gl.glBindTexture(GL_TEXTURE_2D, tex);
     gl.glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
 
     if (s->has_bgra) {
         gl.glTexImage2D(GL_TEXTURE_2D, 0, GL_BGRA_EXT, (int)w, (int)h, 0, GL_BGRA_EXT, GL_UNSIGNED_BYTE, src);
     } else {
         uint8_t *tmp = malloc(len);
-        if (!tmp) { munmap((void *)src, len); return 0; }
+        if (!tmp) { gl.glDeleteTextures(1, &tex); munmap((void *)src, len); return 0; }
         bgra_to_rgba_rows(src, tmp, len);
         gl.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (int)w, (int)h, 0, GL_RGBA, GL_UNSIGNED_BYTE, tmp);
         free(tmp);
     }
-    if (animate && s->wall_old_tex) {
-        upload_wall_blur_tex(s, src, w, h);
-    } else if (s->wall_blur_tex) {
-        gl.glDeleteTextures(1, &s->wall_blur_tex);
-        s->wall_blur_tex = 0;
-    }
     munmap((void *)src, len);
-    if (debug_errors && gl.glGetError()) return 0;
-    s->wall_cur_w = w;
-    s->wall_cur_h = h;
+    if (gl.glGetError()) {
+        gl.glDeleteTextures(1, &tex);
+        return 0;
+    }
+    if (animate) window->wall_old_tex = window->wall_cur_tex;
+    else if (window->wall_cur_tex) gl.glDeleteTextures(1, &window->wall_cur_tex);
+    window->wall_cur_tex = tex;
     return 1;
 }
 
-int32_t omarchy_gl_wall_upload_band(uint64_t win, int32_t fd, uint32_t w, uint32_t h,
-                                    uint32_t band, uint32_t total_bands)
+static void wall_quad(int edges, float left_top, float right_top, float left_bottom, float right_bottom)
 {
-    Window *window = PTR(win);
-    if (!window || !valid_size(w, h) || SIZE_MAX / 4 / w < h || fd < 0 || !total_bands || band >= total_bands)
-        return 0;
-    Shared *s = window->shared;
-    if (!make_current(window)) return 0;
-
-    size_t len = (size_t)w * h * 4;
-    struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size < (off_t)len) return 0;
-    const uint8_t *src = mmap(NULL, len, PROT_READ, MAP_PRIVATE, fd, 0);
-    if (src == MAP_FAILED) return 0;
-
-    GLenum fmt = s->has_bgra ? GL_BGRA_EXT : GL_RGBA;
-    gl.glActiveTexture(GL_TEXTURE0);
-    if (band == 0 || !s->wall_stage_tex || s->wall_stage_w != w || s->wall_stage_h != h) {
-        if (!s->wall_stage_tex) gl.glGenTextures(1, &s->wall_stage_tex);
-        if (!s->wall_stage_tex) { munmap((void *)src, len); return 0; }
-        gl.glBindTexture(GL_TEXTURE_2D, s->wall_stage_tex);
-        gl.glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-        gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        gl.glTexImage2D(GL_TEXTURE_2D, 0, (int)fmt, (int)w, (int)h, 0, fmt, GL_UNSIGNED_BYTE, NULL);
-        s->wall_stage_w = w;
-        s->wall_stage_h = h;
-    } else {
-        gl.glBindTexture(GL_TEXTURE_2D, s->wall_stage_tex);
-        gl.glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    }
-
-    uint32_t y0 = (uint32_t)(((uint64_t)h * band) / total_bands);
-    uint32_t y1 = (uint32_t)(((uint64_t)h * (band + 1)) / total_bands);
-    uint32_t bh = y1 - y0;
-    if (bh > 0) {
-        const uint8_t *band_src = src + (size_t)y0 * w * 4;
-        if (s->has_bgra) {
-            gl.glTexSubImage2D(GL_TEXTURE_2D, 0, 0, (int)y0, (int)w, (int)bh, GL_BGRA_EXT, GL_UNSIGNED_BYTE, band_src);
-        } else {
-            size_t bbytes = (size_t)bh * w * 4;
-            uint8_t *tmp = malloc(bbytes);
-            if (!tmp) { munmap((void *)src, len); return 0; }
-            bgra_to_rgba_rows(band_src, tmp, bbytes);
-            gl.glTexSubImage2D(GL_TEXTURE_2D, 0, 0, (int)y0, (int)w, (int)bh, GL_RGBA, GL_UNSIGNED_BYTE, tmp);
-            free(tmp);
-        }
-    }
-    munmap((void *)src, len);
-    if (debug_errors && gl.glGetError()) return 0;
-
-    if (band + 1 == total_bands) {
-        if (s->wall_cur_tex) gl.glDeleteTextures(1, &s->wall_cur_tex);
-        s->wall_cur_tex = s->wall_stage_tex;
-        s->wall_cur_w = s->wall_stage_w;
-        s->wall_cur_h = s->wall_stage_h;
-        s->wall_stage_tex = s->wall_stage_w = s->wall_stage_h = 0;
-        return 2;
-    }
-    return 1;
+    gl.glUniform4f(edges, left_top, right_top, left_bottom, right_bottom);
+    gl.glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, (const void *)0);
 }
 
 int32_t omarchy_gl_wall_present(uint64_t win, float progress, float slant)
@@ -2149,7 +2044,7 @@ int32_t omarchy_gl_wall_present(uint64_t win, float progress, float slant)
     Window *w = PTR(win);
     if (!w || !w->width || !w->height) return 0;
     Shared *s = w->shared;
-    if (!s->wall_cur_tex || !make_current(w) || !ensure_wall_wipe_program(s)) return 0;
+    if (!w->wall_cur_tex || !make_current(w) || !ensure_wall_wipe_program(s)) return 0;
 
     gl.glViewport(0, 0, (int)w->width, (int)w->height);
     gl.glDisable(GL_SCISSOR_TEST);
@@ -2158,94 +2053,61 @@ int32_t omarchy_gl_wall_present(uint64_t win, float progress, float slant)
     gl.glDisable(GL_CULL_FACE);
     gl.glColorMask(1, 1, 1, 1);
 
-    gl.glUseProgram(s->wall_wipe_prog);
-    GLuint tex_blur = (s->wall_blur_tex && progress < 1.0f) ? s->wall_blur_tex : s->wall_cur_tex;
-    GLuint tex_old = (s->wall_old_tex && progress < 0.62f) ? s->wall_old_tex : tex_blur;
-    gl.glActiveTexture(GL_TEXTURE0);
-    gl.glBindTexture(GL_TEXTURE_2D, tex_old);
-    gl.glUniform1i(s->wall_wipe_u_old, 0);
-    gl.glActiveTexture(GL_TEXTURE1);
-    gl.glBindTexture(GL_TEXTURE_2D, tex_blur);
-    gl.glUniform1i(s->wall_wipe_u_blur, 1);
-    gl.glActiveTexture(GL_TEXTURE2);
-    gl.glBindTexture(GL_TEXTURE_2D, s->wall_cur_tex);
-    gl.glUniform1i(s->wall_wipe_u_new, 2);
-
-    float fw = (float)w->width, fh = (float)w->height;
-    float feather = fw * 0.055f;
-    if (feather < 4.0f) feather = 4.0f;
-    float inv_feather = 1.0f / feather;
-    float spread_out, spread_in, eg_out = 0.0f, eg_in = 0.0f;
-    if (!s->wall_old_tex || progress >= 1.0f) {
-        spread_out = fw + fh + 64.0f;
-        spread_in = fw + fh + 64.0f;
-    } else {
-        float p = progress < 0.0f ? 0.0f : progress;
-        float half_span = fw * 0.5f + slant * fh * 0.5f + 4.0f;
-        /* Outer split (0.00 -> 0.613): old theme parts to frosted blur (cubic-out) */
-        float u_out = p / 0.613f;
-        if (u_out > 1.0f) u_out = 1.0f;
-        float inv_o = 1.0f - u_out;
-        float e_out = 1.0f - inv_o * inv_o * inv_o;
-        spread_out = half_span * e_out;
-        if (spread_out > 1.0f && u_out < 0.995f) {
-            float u2 = u_out * u_out;
-            eg_out = 1.0f - u2 * u2;
-        }
-        /* Inner focus push (0.226 -> 1.00): sharp full-res widens from middle, pushing blur outward */
-        float u_in = (p - 0.226f) / 0.774f;
-        if (u_in < 0.0f) u_in = 0.0f;
-        if (u_in > 1.0f) u_in = 1.0f;
-        float e_in = u_in * u_in * (3.0f - 2.0f * u_in);
-        spread_in = -feather + (half_span + 2.0f * feather) * e_in;
-        if (u_in > 0.01f && u_in < 0.99f) eg_in = 4.0f * u_in * (1.0f - u_in);
-    }
-    gl.glUniform4f(s->wall_wipe_u_wipe, spread_out, slant, fw, fh);
-    gl.glUniform4f(s->wall_wipe_u_focus, spread_in, eg_out, eg_in, inv_feather);
-
     gl.glBindBuffer(GL_ARRAY_BUFFER, s->wall_quad_vbo);
     gl.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, s->quad_ebo);
     gl.glEnableVertexAttribArray(0);
-    gl.glEnableVertexAttribArray(1);
+    gl.glDisableVertexAttribArray(1);
     gl.glDisableVertexAttribArray(2);
     gl.glDisableVertexAttribArray(3);
     gl.glDisableVertexAttribArray(4);
-    gl.glVertexAttribPointer(0, 2, GL_FLOAT, 0, 16, (const void *)0);
-    gl.glVertexAttribPointer(1, 2, GL_FLOAT, 0, 16, (const void *)8);
-    gl.glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, (const void *)0);
-    gl.glActiveTexture(GL_TEXTURE0);
+    gl.glVertexAttribPointer(0, 2, GL_FLOAT, 0, 8, (const void *)0);
 
+    gl.glUseProgram(s->wall_copy_prog);
+    gl.glActiveTexture(GL_TEXTURE0);
+    if (!w->wall_old_tex || progress >= 1.0f || progress <= 0.0f) {
+        GLuint tex = progress <= 0.0f && w->wall_old_tex ? w->wall_old_tex : w->wall_cur_tex;
+        gl.glBindTexture(GL_TEXTURE_2D, tex);
+        wall_quad(s->wall_copy_edges, 0, 1, 0, 1);
+    } else {
+        // Extend the outside edges past the viewport. Hardware clipping keeps
+        // the seam straight and exactly 28 physical pixels wide at the corners.
+        float tilt = slant * w->height / w->width;
+        float band = 28.0f / w->width;
+        float span = 1.0f + fabsf(tilt) + band;
+        float top = progress * span - band + fminf(tilt, 0.0f);
+        float bottom = top - tilt;
+        float right_top = top + band, right_bottom = bottom + band;
+        gl.glBindTexture(GL_TEXTURE_2D, w->wall_cur_tex);
+        wall_quad(s->wall_copy_edges, 1 - span, top, 1 - span, bottom);
+        gl.glBindTexture(GL_TEXTURE_2D, w->wall_old_tex);
+        wall_quad(s->wall_copy_edges, right_top, span, right_bottom, span);
+
+        gl.glUseProgram(s->wall_wipe_prog);
+        gl.glBindTexture(GL_TEXTURE_2D, w->wall_cur_tex);
+        gl.glActiveTexture(GL_TEXTURE1);
+        gl.glBindTexture(GL_TEXTURE_2D, w->wall_old_tex);
+        wall_quad(s->wall_wipe_edges, top, right_top, bottom, right_bottom);
+        gl.glActiveTexture(GL_TEXTURE0);
+    }
     return gl.eglSwapBuffers(w->display->egl, w->surface) ? 1 : 0;
 }
 
 void omarchy_gl_wall_finish_transition(uint64_t win)
 {
     Window *w = PTR(win);
-    if (!w) return;
-    Shared *s = w->shared;
-    if ((s->wall_old_tex || s->wall_blur_tex) && make_current(w)) {
-        if (s->wall_old_tex) gl.glDeleteTextures(1, &s->wall_old_tex);
-        if (s->wall_blur_tex) gl.glDeleteTextures(1, &s->wall_blur_tex);
-    }
-    s->wall_old_tex = s->wall_old_w = s->wall_old_h = 0;
-    s->wall_blur_tex = 0;
+    if (!w || !w->wall_old_tex || !make_current(w)) return;
+    gl.glDeleteTextures(1, &w->wall_old_tex);
+    w->wall_old_tex = 0;
 }
 
 void omarchy_gl_wall_destroy_textures(uint64_t win)
 {
     Window *w = PTR(win);
-    if (!w) return;
-    Shared *s = w->shared;
-    if (make_current(w)) {
-        if (s->wall_cur_tex) gl.glDeleteTextures(1, &s->wall_cur_tex);
-        if (s->wall_old_tex) gl.glDeleteTextures(1, &s->wall_old_tex);
-        if (s->wall_stage_tex) gl.glDeleteTextures(1, &s->wall_stage_tex);
-        if (s->wall_blur_tex) gl.glDeleteTextures(1, &s->wall_blur_tex);
-    }
-    s->wall_cur_tex = s->wall_old_tex = s->wall_stage_tex = s->wall_blur_tex = 0;
-    s->wall_cur_w = s->wall_cur_h = s->wall_old_w = s->wall_old_h = s->wall_stage_w = s->wall_stage_h = 0;
+    if (!w || !make_current(w)) return;
+    omarchy_gl_wall_finish_transition(win);
+    if (w->wall_cur_tex) gl.glDeleteTextures(1, &w->wall_cur_tex);
+    w->wall_cur_tex = 0;
 }
-
 
 /* -------------------------------------------------------------------------
  * Wave 13.5: Blood-Hex orb_wrap_optics Liquid Glass Rim GLES2 Overlay
@@ -2296,7 +2158,10 @@ static const char HEX_GLASS_FS[] =
     "    float sdf = length(max(pa, vec2(0.0))) + min(max(pa.x, pa.y), 0.0) - R;\n"
     "    float aa = 1.0;\n"
     "    float cov = smoothstep(aa, -aa, sdf);\n"
-    "    if (cov <= 0.001) discard;\n"
+    /* No discard: it disables SGX543MP4 ISP hidden-surface removal for the whole
+     * pass. Outside the pill cov is forced to 0, so the premultiplied output is
+     * (0,0,0,0) and GL_ONE, GL_ONE_MINUS_SRC_ALPHA leaves the framebuffer as is. */
+    "    cov = cov > 0.001 ? cov : 0.0;\n"
     "    float depth = max(0.0, -sdf);\n"
     "    vec2 q = v_local / R;\n"
     "    float h = fh / R;\n"
@@ -2461,35 +2326,89 @@ void omarchy_gl_draw_hex_glass(uint64_t win, float x, float y, float w, float h,
 }
 
 /* -------------------------------------------------------------------------
- * Wave 14.1: Settings 420 ms 60 FPS Radial Circular Theme-Switch Reveal
- * SGX543MP4-safe GLSL ES 1.00: branchless, 2 varyings, 2 texture samples.
+ * Settings 420 ms radial theme-switch reveal at full native Retina resolution.
+ *
+ * Both snapshots are captured 1:1 at the surface size (2048x1472 on j2a) and
+ * sampled GL_NEAREST at texel centres, so no label softens or pops at settle.
+ * To hold 60 FPS on SGX543MP4 the present pass is split into three regions
+ * that share bit-identical vertex rings (watertight, zero overlap):
+ *   inner disk   0 .. r_in             1 fetch (u_new only)
+ *   ring strip   r_in .. r_out (32 px) 2 fetches + radial mask + accent glow
+ *   outer region r_out .. off-screen   1 fetch (u_old only)
+ * The inner polygon is inscribed in r_in and the ring's outer polygon
+ * circumscribes r_out, so every partially-blended pixel lands in the ring.
+ * GLSL ES 1.00, branchless, no loops, 1-2 varyings.
  * ------------------------------------------------------------------------- */
+#define REVEAL_SEGS 64
+#define REVEAL_RING_HALF_PX 16.0f
+#define REVEAL_V_CENTER 0
+#define REVEAL_V_INNER 1
+#define REVEAL_V_MID (1 + REVEAL_SEGS)
+#define REVEAL_V_FAR (1 + 2 * REVEAL_SEGS)
+#define REVEAL_V_QUAD (1 + 3 * REVEAL_SEGS)
+#define REVEAL_V_COUNT (REVEAL_V_QUAD + 4)
+#define REVEAL_I_DISK 0
+#define REVEAL_I_RING (REVEAL_SEGS * 3)
+#define REVEAL_I_OUTER (REVEAL_SEGS * 9)
+#define REVEAL_I_QUAD (REVEAL_SEGS * 15)
+#define REVEAL_I_COUNT (REVEAL_I_QUAD + 6)
+
+/* Pixel-space vertices (top-left origin, y down) -> NDC + texture UV. */
+static const char THEME_REVEAL_BLIT_VS[] =
+    "#version 100\n"
+    "precision highp float;\n"
+    "attribute vec2 a_pix;\n"
+    "uniform vec2 u_inv;\n"
+    "varying vec2 v_uv;\n"
+    "void main() {\n"
+    "    v_uv = vec2(a_pix.x * u_inv.x, 1.0 - a_pix.y * u_inv.y);\n"
+    "    gl_Position = vec4(v_uv * 2.0 - 1.0, 0.0, 1.0);\n"
+    "}\n";
+
+static const char THEME_REVEAL_BLIT_FS[] =
+    "#version 100\n"
+    "#ifdef GL_FRAGMENT_PRECISION_HIGH\n"
+    "#define UVP highp\n"
+    "#else\n"
+    "#define UVP mediump\n"
+    "#endif\n"
+    "precision mediump float;\n"
+    "uniform sampler2D u_tex;\n"
+    "varying UVP vec2 v_uv;\n"
+    "void main() {\n"
+    "    gl_FragColor = vec4(texture2D(u_tex, v_uv).rgb, 1.0);\n"
+    "}\n";
+
 static const char THEME_REVEAL_VS[] =
     "#version 100\n"
     "precision highp float;\n"
-    "attribute vec2 a_pos;\n"
-    "attribute vec2 a_uv;\n"
-    "uniform vec2 u_size;\n"
+    "attribute vec2 a_pix;\n"
+    "uniform vec2 u_inv;\n"
     "uniform vec4 u_center;\n"
-    "varying mediump vec2 v_uv;\n"
-    "varying mediump vec2 v_delta;\n"
+    "varying vec2 v_uv;\n"
+    "varying vec2 v_delta;\n"
     "void main() {\n"
-    "    gl_Position = vec4(a_pos, 0.0, 1.0);\n"
-    "    v_uv = a_uv;\n"
-    "    v_delta = (vec2(a_uv.x * u_size.x, (1.0 - a_uv.y) * u_size.y) - u_center.xy) * u_center.z;\n"
+    "    v_uv = vec2(a_pix.x * u_inv.x, 1.0 - a_pix.y * u_inv.y);\n"
+    "    v_delta = (a_pix - u_center.xy) * u_center.z;\n"
+    "    gl_Position = vec4(v_uv * 2.0 - 1.0, 0.0, 1.0);\n"
     "}\n";
 
 static const char THEME_REVEAL_FS[] =
     "#version 100\n"
+    "#ifdef GL_FRAGMENT_PRECISION_HIGH\n"
+    "#define UVP highp\n"
+    "#else\n"
+    "#define UVP mediump\n"
+    "#endif\n"
     "precision mediump float;\n"
     "uniform sampler2D u_old;\n"
     "uniform sampler2D u_new;\n"
-    "uniform mediump vec4 u_circle;\n"
+    "uniform UVP vec4 u_circle;\n"
     "uniform mediump vec4 u_ring;\n"
-    "varying mediump vec2 v_uv;\n"
-    "varying mediump vec2 v_delta;\n"
+    "varying UVP vec2 v_uv;\n"
+    "varying UVP vec2 v_delta;\n"
     "void main() {\n"
-    "    float r2 = dot(v_delta, v_delta);\n"
+    "    UVP float r2 = dot(v_delta, v_delta);\n"
     "    float mask = clamp((u_circle.y - r2) * u_circle.z, 0.0, 1.0);\n"
     "    float edge = mask * (1.0 - mask) * 4.0;\n"
     "    vec3 c_old = texture2D(u_old, v_uv).rgb;\n"
@@ -2497,22 +2416,20 @@ static const char THEME_REVEAL_FS[] =
     "    gl_FragColor = vec4(mix(c_old, c_new, mask) + u_ring.rgb * (edge * u_ring.a), 1.0);\n"
     "}\n";
 
-static int ensure_theme_reveal_program(Shared *s)
+static GLuint link_theme_reveal_program(const char *vs_src, const char *fs_src)
 {
-    if (s->reveal_prog && s->reveal_quad_vbo) return 1;
-    if (!gl.glCreateShader || !gl.glCreateProgram || !gl.glGenBuffers) return 0;
-    GLuint vs = compile_shader(GL_VERTEX_SHADER, THEME_REVEAL_VS);
-    GLuint fs = compile_shader(GL_FRAGMENT_SHADER, THEME_REVEAL_FS);
+    GLuint vs = compile_shader(GL_VERTEX_SHADER, vs_src);
+    GLuint fs = compile_shader(GL_FRAGMENT_SHADER, fs_src);
     if (!vs || !fs) {
         if (vs) gl.glDeleteShader(vs);
         if (fs) gl.glDeleteShader(fs);
         return 0;
     }
     GLuint prog = gl.glCreateProgram();
+    if (!prog) { gl.glDeleteShader(vs); gl.glDeleteShader(fs); return 0; }
     gl.glAttachShader(prog, vs);
     gl.glAttachShader(prog, fs);
-    gl.glBindAttribLocation(prog, 0, "a_pos");
-    gl.glBindAttribLocation(prog, 1, "a_uv");
+    gl.glBindAttribLocation(prog, 0, "a_pix");
     gl.glLinkProgram(prog);
     gl.glDeleteShader(vs);
     gl.glDeleteShader(fs);
@@ -2525,26 +2442,70 @@ static int ensure_theme_reveal_program(Shared *s)
         gl.glDeleteProgram(prog);
         return 0;
     }
-    static const float quad[16] = {
-        -1.0f,  1.0f, 0.0f, 1.0f,
-         1.0f,  1.0f, 1.0f, 1.0f,
-         1.0f, -1.0f, 1.0f, 0.0f,
-        -1.0f, -1.0f, 0.0f, 0.0f,
-    };
-    GLuint vbo = 0;
-    gl.glGenBuffers(1, &vbo);
-    if (!vbo) { gl.glDeleteProgram(prog); return 0; }
-    gl.glBindBuffer(GL_ARRAY_BUFFER, vbo);
-    gl.glBufferData(GL_ARRAY_BUFFER, (ptrdiff_t)sizeof(quad), quad, GL_STATIC_DRAW);
+    return prog;
+}
 
-    s->reveal_prog = prog;
-    s->reveal_quad_vbo = vbo;
-    s->reveal_u_old = gl.glGetUniformLocation(prog, "u_old");
-    s->reveal_u_new = gl.glGetUniformLocation(prog, "u_new");
-    s->reveal_u_size = gl.glGetUniformLocation(prog, "u_size");
-    s->reveal_u_center = gl.glGetUniformLocation(prog, "u_center");
-    s->reveal_u_circle = gl.glGetUniformLocation(prog, "u_circle");
-    s->reveal_u_ring = gl.glGetUniformLocation(prog, "u_ring");
+static int ensure_theme_reveal_program(Shared *s)
+{
+    if (s->reveal_prog && s->reveal_blit_prog && s->reveal_quad_vbo && s->reveal_mesh_ibo) return 1;
+    if (!gl.glCreateShader || !gl.glCreateProgram || !gl.glGenBuffers) return 0;
+    if (!s->reveal_prog) {
+        GLuint prog = link_theme_reveal_program(THEME_REVEAL_VS, THEME_REVEAL_FS);
+        if (!prog) return 0;
+        s->reveal_prog = prog;
+        s->reveal_u_old = gl.glGetUniformLocation(prog, "u_old");
+        s->reveal_u_new = gl.glGetUniformLocation(prog, "u_new");
+        s->reveal_u_size = gl.glGetUniformLocation(prog, "u_inv");
+        s->reveal_u_center = gl.glGetUniformLocation(prog, "u_center");
+        s->reveal_u_circle = gl.glGetUniformLocation(prog, "u_circle");
+        s->reveal_u_ring = gl.glGetUniformLocation(prog, "u_ring");
+    }
+    if (!s->reveal_blit_prog) {
+        GLuint prog = link_theme_reveal_program(THEME_REVEAL_BLIT_VS, THEME_REVEAL_BLIT_FS);
+        if (!prog) return 0;
+        s->reveal_blit_prog = prog;
+        s->reveal_blit_u_tex = gl.glGetUniformLocation(prog, "u_tex");
+        s->reveal_blit_u_inv = gl.glGetUniformLocation(prog, "u_inv");
+    }
+    if (!s->reveal_quad_vbo) {
+        gl.glGenBuffers(1, &s->reveal_quad_vbo);
+        if (!s->reveal_quad_vbo) return 0;
+    }
+    if (!s->reveal_mesh_ibo) {
+        /* Static topology: disk fan, ring strip, outer strip, full-screen quad.
+         * Ring closure wraps to vertex index 0 of each ring (exact shared verts). */
+        uint16_t idx[REVEAL_I_COUNT];
+        for (int i = 0; i < REVEAL_SEGS; ++i) {
+            int j = (i + 1) % REVEAL_SEGS;
+            uint16_t *d = idx + REVEAL_I_DISK + 3 * i;
+            d[0] = REVEAL_V_CENTER;
+            d[1] = (uint16_t)(REVEAL_V_INNER + i);
+            d[2] = (uint16_t)(REVEAL_V_INNER + j);
+            uint16_t *r = idx + REVEAL_I_RING + 6 * i;
+            r[0] = (uint16_t)(REVEAL_V_INNER + i);
+            r[1] = (uint16_t)(REVEAL_V_MID + i);
+            r[2] = (uint16_t)(REVEAL_V_MID + j);
+            r[3] = (uint16_t)(REVEAL_V_INNER + i);
+            r[4] = (uint16_t)(REVEAL_V_MID + j);
+            r[5] = (uint16_t)(REVEAL_V_INNER + j);
+            uint16_t *o = idx + REVEAL_I_OUTER + 6 * i;
+            o[0] = (uint16_t)(REVEAL_V_MID + i);
+            o[1] = (uint16_t)(REVEAL_V_FAR + i);
+            o[2] = (uint16_t)(REVEAL_V_FAR + j);
+            o[3] = (uint16_t)(REVEAL_V_MID + i);
+            o[4] = (uint16_t)(REVEAL_V_FAR + j);
+            o[5] = (uint16_t)(REVEAL_V_MID + j);
+        }
+        uint16_t *q = idx + REVEAL_I_QUAD;
+        q[0] = q[3] = REVEAL_V_QUAD;
+        q[1] = REVEAL_V_QUAD + 1;
+        q[2] = q[4] = REVEAL_V_QUAD + 2;
+        q[5] = REVEAL_V_QUAD + 3;
+        gl.glGenBuffers(1, &s->reveal_mesh_ibo);
+        if (!s->reveal_mesh_ibo) return 0;
+        gl.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, s->reveal_mesh_ibo);
+        gl.glBufferData(GL_ELEMENT_ARRAY_BUFFER, (ptrdiff_t)sizeof(idx), idx, GL_STATIC_DRAW);
+    }
     return 1;
 }
 
@@ -2579,12 +2540,10 @@ static int render_panel_to_reveal_tex(Window *w, GLuint *tex_out, uint32_t *tw_o
     }
     if (!w->buffers->ids[w->buffers->slot * 2] || !w->buffers->ids[w->buffers->slot * 2 + 1]) return 0;
 
-    /* Half-res 1x logical FBO snapshots on 2x Retina surfaces (2048x1472 -> 1024x736,
-     * 3 MB each) keep every label sharp during the 420 ms radial sweep while cutting
-     * capture cost & CMA memory 4x on SGX543MP4 before snapping to 2x Retina on settle. */
-    int div = (w->width > 1024 || w->height > 1024) ? 2 : 1;
-    uint32_t tw = div > 1 ? (w->width + (uint32_t)div - 1u) / (uint32_t)div : w->width;
-    uint32_t th = div > 1 ? (w->height + (uint32_t)div - 1u) / (uint32_t)div : w->height;
+    /* Full native surface resolution (2048x1472 on 2x Retina, ~12 MB each):
+     * sampled 1:1 GL_NEAREST during the sweep, so text never softens or pops. */
+    uint32_t tw = w->width;
+    uint32_t th = w->height;
 
     if (!s->reveal_fbo) gl.glGenFramebuffers(1, &s->reveal_fbo);
     if (!s->reveal_fbo) return 0;
@@ -2598,8 +2557,8 @@ static int render_panel_to_reveal_tex(Window *w, GLuint *tex_out, uint32_t *tw_o
     gl.glBindTexture(GL_TEXTURE_2D, *tex_out);
     gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     if (*tw_out != tw || *th_out != th) {
         while (gl.glGetError() != 0) {}
         gl.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (int)tw, (int)th,
@@ -2635,9 +2594,7 @@ static int render_panel_to_reveal_tex(Window *w, GLuint *tex_out, uint32_t *tw_o
     gl.glClearColor(br, bg, bb, 1.0f);
     gl.glClear(GL_COLOR_BUFFER_BIT);
 
-    float sx = (float)tw / (float)w->width;
-    float sy = (float)th / (float)w->height;
-    int ok = replay_scaled(w, (Pose){0.0f, 0.0f, 1.0f, 1.0f, {0}}, 1, upload, sx, sy);
+    int ok = replay_scaled(w, (Pose){0.0f, 0.0f, 1.0f, 1.0f, {0}}, 1, upload, 1.0f, 1.0f);
     gl.glBindFramebuffer(GL_FRAMEBUFFER, 0);
     gl.glDisable(GL_SCISSOR_TEST);
     gl.glViewport(0, 0, (int)w->width, (int)w->height);
@@ -2657,7 +2614,7 @@ int32_t omarchy_gl_theme_reveal_capture_old(uint64_t win, float br, float bg, fl
     Shared *s = w->shared;
     if (!ensure_theme_reveal_program(s)) return 0;
     /* Rapid theme click mid-reveal: promote the in-flight target snapshot to old
-     * in O(1) without needing full-res VBOs while the window is in 1x reveal mode. */
+     * in O(1); the freed old texture is deleted so at most two stay resident. */
     if (s->reveal_new_tex) {
         if (s->reveal_old_tex) gl.glDeleteTextures(1, &s->reveal_old_tex);
         s->reveal_old_tex = s->reveal_new_tex;
@@ -2681,6 +2638,26 @@ int32_t omarchy_gl_theme_reveal_capture_new(uint64_t win, float br, float bg, fl
     return render_panel_to_reveal_tex(w, &s->reveal_new_tex, &s->reveal_new_w, &s->reveal_new_h, 1, br, bg, bb);
 }
 
+static void reveal_bind_tex(GLenum unit, GLuint tex, uint32_t tw, uint32_t th, const Window *w)
+{
+    int filter = (tw == w->width && th == w->height) ? GL_NEAREST : GL_LINEAR;
+    gl.glActiveTexture(unit);
+    gl.glBindTexture(GL_TEXTURE_2D, tex);
+    gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+    gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+}
+
+static void reveal_draw_blit(Shared *s, GLuint tex, uint32_t tw, uint32_t th, const Window *w,
+                             float inv_w, float inv_h, int first, int count)
+{
+    gl.glUseProgram(s->reveal_blit_prog);
+    reveal_bind_tex(GL_TEXTURE0, tex, tw, th, w);
+    gl.glUniform1i(s->reveal_blit_u_tex, 0);
+    gl.glUniform2f(s->reveal_blit_u_inv, inv_w, inv_h);
+    gl.glDrawElements(GL_TRIANGLES, count, GL_UNSIGNED_SHORT,
+                      (const void *)(uintptr_t)(first * (int)sizeof(uint16_t)));
+}
+
 int32_t omarchy_gl_theme_reveal_present(uint64_t win, float cx, float cy, float progress,
                                         float ar, float ag, float ab)
 {
@@ -2690,29 +2667,56 @@ int32_t omarchy_gl_theme_reveal_present(uint64_t win, float cx, float cy, float 
     if (!s->reveal_old_tex || !s->reveal_new_tex || !ensure_theme_reveal_program(s)) return 0;
 
     float fw = (float)w->width, fh = (float)w->height;
-    if (cx < 0.0f) cx = 0.0f; else if (cx > fw) cx = fw;
-    if (cy < 0.0f) cy = 0.0f; else if (cy > fh) cy = fh;
-    float p = progress < 0.0f ? 0.0f : (progress > 1.0f ? 1.0f : progress);
+    if (!(cx >= 0.0f)) cx = 0.0f; else if (cx > fw) cx = fw;
+    if (!(cy >= 0.0f)) cy = 0.0f; else if (cy > fh) cy = fh;
+    float p = progress > 0.0f ? (progress < 1.0f ? progress : 1.0f) : 0.0f;
 
     float dx_max = cx > fw - cx ? cx : fw - cx;
     float dy_max = cy > fh - cy ? cy : fh - cy;
-    float max_r = hypotf(dx_max, dy_max) * 1.04f;
+    float d_max = hypotf(dx_max, dy_max);          /* farthest on-screen pixel */
+    float max_r = d_max * 1.04f;
     if (max_r < 1.0f) max_r = 1.0f;
     float inv_max_r = 1.0f / max_r;
-    float feather = 0.018f;
-    float r_in = p - feather;
-    if (r_in < 0.0f) r_in = 0.0f;
-    float r_out = p + feather;
-    float r_in2 = r_in * r_in;
-    float r_out2 = r_out * r_out;
-    float band = r_out2 - r_in2;
-    if (band < 1e-4f) band = 1e-4f;
-    float inv_band = 1.0f / band;
-    float ring_alpha = sinf(p * 3.14159265f) * 0.26f;
     float radius = max_r * p;
-    float rr = 0.45f + 0.55f * ar;
-    float rg = 0.45f + 0.55f * ag;
-    float rb = 0.45f + 0.55f * ab;
+    float r_in = radius - REVEAL_RING_HALF_PX;
+    if (r_in < 0.5f) r_in = 0.0f;
+    float r_out = radius + REVEAL_RING_HALF_PX;
+
+    /* 0 = old only, 1 = new only, 2 = inner + ring + outer. */
+    int mode = 2;
+    if (p <= 0.0f) mode = 0;
+    else if (p >= 1.0f || r_in >= d_max) mode = 1;
+
+    float inv_w = 1.0f / fw, inv_h = 1.0f / fh;
+    float verts[REVEAL_V_COUNT * 2];
+    verts[2 * REVEAL_V_QUAD + 0] = 0.0f; verts[2 * REVEAL_V_QUAD + 1] = 0.0f;
+    verts[2 * REVEAL_V_QUAD + 2] = fw;   verts[2 * REVEAL_V_QUAD + 3] = 0.0f;
+    verts[2 * REVEAL_V_QUAD + 4] = fw;   verts[2 * REVEAL_V_QUAD + 5] = fh;
+    verts[2 * REVEAL_V_QUAD + 6] = 0.0f; verts[2 * REVEAL_V_QUAD + 7] = fh;
+    int draw_disk = 0, draw_outer = 0;
+    if (mode == 2) {
+        /* Circumscribe r_out so the ring strip contains every pixel with mask < 1
+         * and the far polygon's inscribed radius clears every screen corner. */
+        float inv_cos = 1.0f / cosf(3.14159265f / (float)REVEAL_SEGS);
+        float r_mid = r_out * inv_cos;
+        float r_far = (d_max + 2.0f) * inv_cos;
+        draw_disk = r_in > 0.0f;
+        draw_outer = r_mid < r_far;
+        verts[0] = cx;
+        verts[1] = cy;
+        for (int i = 0; i < REVEAL_SEGS; ++i) {
+            float a = (float)i * (6.28318531f / (float)REVEAL_SEGS);
+            float ca = cosf(a), sa = sinf(a);
+            float *vi = verts + 2 * (REVEAL_V_INNER + i);
+            float *vm = verts + 2 * (REVEAL_V_MID + i);
+            float *vf = verts + 2 * (REVEAL_V_FAR + i);
+            vi[0] = cx + ca * r_in;  vi[1] = cy + sa * r_in;
+            vm[0] = cx + ca * r_mid; vm[1] = cy + sa * r_mid;
+            vf[0] = cx + ca * r_far; vf[1] = cy + sa * r_far;
+        }
+    } else {
+        memset(verts, 0, sizeof(float) * 2 * REVEAL_V_QUAD);
+    }
 
     if (gl.glBindFramebuffer) gl.glBindFramebuffer(GL_FRAMEBUFFER, 0);
     gl.glViewport(0, 0, (int)w->width, (int)w->height);
@@ -2721,47 +2725,62 @@ int32_t omarchy_gl_theme_reveal_present(uint64_t win, float cx, float cy, float 
     gl.glDisable(GL_DEPTH_TEST);
     gl.glDisable(GL_CULL_FACE);
     gl.glColorMask(1, 1, 1, 1);
+    /* Not for coverage (the three regions tile the screen exactly): on a TBDR a
+     * start-of-frame clear is free and tells the SGX driver not to reload the
+     * previous 12 MB back buffer into tile memory before rasterising. */
     gl.glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
     gl.glClear(GL_COLOR_BUFFER_BIT);
 
-    gl.glUseProgram(s->reveal_prog);
-    int old_filter = (s->reveal_old_w == w->width && s->reveal_old_h == w->height) ? GL_NEAREST : GL_LINEAR;
-    int new_filter = (s->reveal_new_w == w->width && s->reveal_new_h == w->height) ? GL_NEAREST : GL_LINEAR;
-    gl.glActiveTexture(GL_TEXTURE0);
-    gl.glBindTexture(GL_TEXTURE_2D, s->reveal_old_tex);
-    gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, old_filter);
-    gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, old_filter);
-    gl.glUniform1i(s->reveal_u_old, 0);
-    gl.glActiveTexture(GL_TEXTURE1);
-    gl.glBindTexture(GL_TEXTURE_2D, s->reveal_new_tex);
-    gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, new_filter);
-    gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, new_filter);
-    gl.glUniform1i(s->reveal_u_new, 1);
-
-    gl.glUniform2f(s->reveal_u_size, fw, fh);
-    gl.glUniform4f(s->reveal_u_center, cx, cy, inv_max_r, 0.0f);
-    gl.glUniform4f(s->reveal_u_circle, r_in2, r_out2, inv_band, 0.0f);
-    gl.glUniform4f(s->reveal_u_ring, rr, rg, rb, ring_alpha);
-
     gl.glBindBuffer(GL_ARRAY_BUFFER, s->reveal_quad_vbo);
-    gl.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, s->quad_ebo);
+    gl.glBufferData(GL_ARRAY_BUFFER, (ptrdiff_t)sizeof(verts), verts, GL_STREAM_DRAW);
+    gl.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, s->reveal_mesh_ibo);
     gl.glEnableVertexAttribArray(0);
-    gl.glEnableVertexAttribArray(1);
+    gl.glDisableVertexAttribArray(1);
     gl.glDisableVertexAttribArray(2);
     gl.glDisableVertexAttribArray(3);
     gl.glDisableVertexAttribArray(4);
-    gl.glVertexAttribPointer(0, 2, GL_FLOAT, 0, 16, (const void *)0);
-    gl.glVertexAttribPointer(1, 2, GL_FLOAT, 0, 16, (const void *)8);
-    gl.glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, (const void *)0);
-    gl.glActiveTexture(GL_TEXTURE1);
-    gl.glBindTexture(GL_TEXTURE_2D, 0);
+    gl.glVertexAttribPointer(0, 2, GL_FLOAT, 0, 8, (const void *)0);
+
+    if (mode == 0) {
+        reveal_draw_blit(s, s->reveal_old_tex, s->reveal_old_w, s->reveal_old_h, w, inv_w, inv_h, REVEAL_I_QUAD, 6);
+    } else if (mode == 1) {
+        reveal_draw_blit(s, s->reveal_new_tex, s->reveal_new_w, s->reveal_new_h, w, inv_w, inv_h, REVEAL_I_QUAD, 6);
+    } else {
+        if (draw_disk)
+            reveal_draw_blit(s, s->reveal_new_tex, s->reveal_new_w, s->reveal_new_h, w, inv_w, inv_h,
+                             REVEAL_I_DISK, REVEAL_SEGS * 3);
+        if (draw_outer)
+            reveal_draw_blit(s, s->reveal_old_tex, s->reveal_old_w, s->reveal_old_h, w, inv_w, inv_h,
+                             REVEAL_I_OUTER, REVEAL_SEGS * 6);
+
+        float r_in_n = r_in * inv_max_r, r_out_n = r_out * inv_max_r;
+        float r_in2 = r_in_n * r_in_n, r_out2 = r_out_n * r_out_n;
+        float band = r_out2 - r_in2;
+        if (band < 1e-6f) band = 1e-6f;
+        float ring_alpha = sinf(p * 3.14159265f) * 0.26f;
+        gl.glUseProgram(s->reveal_prog);
+        reveal_bind_tex(GL_TEXTURE0, s->reveal_old_tex, s->reveal_old_w, s->reveal_old_h, w);
+        gl.glUniform1i(s->reveal_u_old, 0);
+        reveal_bind_tex(GL_TEXTURE1, s->reveal_new_tex, s->reveal_new_w, s->reveal_new_h, w);
+        gl.glUniform1i(s->reveal_u_new, 1);
+        gl.glUniform2f(s->reveal_u_size, inv_w, inv_h);
+        gl.glUniform4f(s->reveal_u_center, cx, cy, inv_max_r, 0.0f);
+        gl.glUniform4f(s->reveal_u_circle, r_in2, r_out2, 1.0f / band, 0.0f);
+        gl.glUniform4f(s->reveal_u_ring, 0.45f + 0.55f * ar, 0.45f + 0.55f * ag, 0.45f + 0.55f * ab, ring_alpha);
+        gl.glDrawElements(GL_TRIANGLES, REVEAL_SEGS * 6, GL_UNSIGNED_SHORT,
+                          (const void *)(uintptr_t)(REVEAL_I_RING * (int)sizeof(uint16_t)));
+        gl.glActiveTexture(GL_TEXTURE1);
+        gl.glBindTexture(GL_TEXTURE_2D, 0);
+    }
     gl.glActiveTexture(GL_TEXTURE0);
+    /* Restore the shared quad index buffer the panel replay path expects. */
+    gl.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, s->quad_ebo);
 
     uint64_t t0 = reveal_debug_enabled() ? reveal_now_ms() : 0;
     int swapped = gl.eglSwapBuffers(w->display->egl, w->surface) ? 1 : 0;
     if (reveal_debug_enabled()) {
-        fprintf(stderr, "REVEAL present t=%llu p=%.3f r=%.1f/%.1f c=(%.0f,%.0f) win=%ux%u swap=%d dt=%llums\n",
-                (unsigned long long)t0, p, radius, max_r, cx, cy, w->width, w->height, swapped,
+        fprintf(stderr, "REVEAL present t=%llu p=%.3f mode=%d r=%.1f/%.1f/%.1f c=(%.0f,%.0f) win=%ux%u swap=%d dt=%llums\n",
+                (unsigned long long)t0, p, mode, r_in, r_out, d_max, cx, cy, w->width, w->height, swapped,
                 (unsigned long long)(reveal_now_ms() - t0));
     }
     return swapped;

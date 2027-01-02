@@ -1,0 +1,303 @@
+namespace omarchy_shell
+
+pub const HOME_BAR_SURFACE_H: u32 = 44
+pub const HOME_BAR_INPUT_H: i32 = 22
+pub const HOME_BAR_PILL_W_LANDSCAPE: f32 = 134.0
+pub const HOME_BAR_PILL_W_PORTRAIT: f32 = 110.0
+pub const HOME_BAR_PILL_H: f32 = 5.0
+pub const HOME_BAR_PILL_RADIUS: f32 = 2.5
+pub const HOME_BAR_BOTTOM_MARGIN: f32 = 8.0
+pub const HOME_BAR_HALO_WIDTH: f32 = 0.75
+
+pub const HOME_BAR_WAKE_IN_MS: u64 = 160
+pub const HOME_BAR_HOLD_MS: u64 = 2800
+pub const HOME_BAR_FADE_OUT_MS: u64 = 320
+
+pub const HOME_BAR_MAX_LIFT: f32 = 20.0
+pub const HOME_BAR_MAX_GLIDE: f32 = 36.0
+
+pub const HOME_BAR_TAP_SLOP: f32 = 14.0
+pub const HOME_BAR_HOME_DIST: f32 = 44.0
+pub const HOME_BAR_HOME_FLICK_DIST: f32 = 22.0
+pub const HOME_BAR_HOME_FLICK_VEL: f32 = 0.45
+pub const HOME_BAR_OVERVIEW_DIST: f32 = 28.0
+pub const HOME_BAR_OVERVIEW_HOLD_MS: u64 = 160
+pub const HOME_BAR_OVERVIEW_MAX_VEL: f32 = 0.15
+pub const HOME_BAR_SWITCH_DIST: f32 = 42.0
+pub const HOME_BAR_SWITCH_RATIO: f32 = 1.4
+
+@derive(Copy, Eq)
+pub enum HomeBarAction {
+    None,
+    Wake,
+    GoHome,
+    Overview,
+    SwitchPrev,
+    SwitchNext,
+}
+
+@derive(Copy)
+pub struct HomeBarState {
+    pub alpha: f32 = 0.0,
+    pub alpha_track: EaseTrack = EaseTrack {},
+    pub fade_at: u64 = 0,
+    pub offset_x: Spring = SPRING_SNAPPY,
+    pub offset_y: Spring = SPRING_SNAPPY,
+    pub last_frame_ms: u64 = 0,
+    pub dragging: bool = false,
+    pub consumed: bool = false,
+    pub start_x: f32 = 0.0,
+    pub start_y: f32 = 0.0,
+    pub last_x: f32 = 0.0,
+    pub last_y: f32 = 0.0,
+    pub prev_x: f32 = 0.0,
+    pub prev_y: f32 = 0.0,
+    pub start_ms: u64 = 0,
+    pub prev_ms: u64 = 0,
+    pub last_ms: u64 = 0,
+    pub hold_since_ms: u64 = 0,
+    pub hold_x: f32 = 0.0,
+    pub hold_y: f32 = 0.0,
+    pub active_finger: Option<i32> = .None,
+    pub pointer_active: bool = false,
+}
+
+pub fn home_bar_state_default() -> HomeBarState {
+    HomeBarState {}
+}
+
+pub fn home_bar_pill_width(screen_w: f32, screen_h: f32) -> f32 {
+    if screen_w >= screen_h { HOME_BAR_PILL_W_LANDSCAPE } else { HOME_BAR_PILL_W_PORTRAIT }
+}
+
+pub fn home_bar_pill_rect(surface_w: f32, surface_h: f32, screen_w: f32, screen_h: f32, hb: HomeBarState) -> Rect {
+    let base_w = home_bar_pill_width(screen_w, screen_h)
+    let lift_frac = std.num.clamp(-hb.offset_y.pos / HOME_BAR_MAX_LIFT, 0.0, 1.0)
+    let pill_w = base_w * (1.0 + 0.08 * lift_frac)
+    let pill_h = HOME_BAR_PILL_H
+    let cx = surface_w * 0.5 + hb.offset_x.pos
+    let x = std.num.clamp(cx - pill_w * 0.5, 8.0, std.f32.max(8.0, surface_w - pill_w - 8.0))
+    let base_y = surface_h - HOME_BAR_BOTTOM_MARGIN - pill_h
+    let y = std.num.clamp(base_y + hb.offset_y.pos, 2.0, std.f32.max(2.0, surface_h - pill_h - 2.0))
+    rect(x, y, pill_w, pill_h)
+}
+
+pub fn home_bar_wake_state(mut hb: HomeBarState, now: u64, reduce_motion: bool) {
+    hb.alpha_track = ease_start_motion(hb.alpha, 1.0, now, HOME_BAR_WAKE_IN_MS, .OutCubic, reduce_motion)
+    hb.alpha = hb.alpha_track.value
+    hb.fade_at = if hb.dragging { 0 } else { now + HOME_BAR_HOLD_MS }
+}
+
+pub fn home_bar_hide_immediate(mut hb: HomeBarState) {
+    hb = home_bar_state_default()
+}
+
+pub fn home_bar_down(mut hb: HomeBarState, finger: Option<i32>, x: f32, y: f32, now: u64, reduce_motion: bool) {
+    if hb.dragging { return }
+    hb.dragging = true
+    hb.consumed = false
+    hb.active_finger = finger
+    hb.pointer_active = finger.is_none()
+    hb.start_x = x
+    hb.start_y = y
+    hb.last_x = x
+    hb.last_y = y
+    hb.prev_x = x
+    hb.prev_y = y
+    hb.start_ms = now
+    hb.prev_ms = now
+    hb.last_ms = now
+    hb.hold_since_ms = 0
+    hb.hold_x = x
+    hb.hold_y = y
+    hb.offset_x = SPRING_SNAPPY
+    hb.offset_y = SPRING_SNAPPY
+    home_bar_wake_state(mut hb, now, reduce_motion)
+}
+
+priv fn home_bar_matches_contact(hb: HomeBarState, finger: Option<i32>) -> bool {
+    if !hb.dragging { return false }
+    if finger.is_some() { hb.active_finger == finger } else { hb.pointer_active }
+}
+
+pub fn home_bar_motion(mut hb: HomeBarState, finger: Option<i32>, x: f32, y: f32, now: u64) -> bool {
+    if !home_bar_matches_contact(hb, finger) { return false }
+    if now > hb.last_ms {
+        hb.prev_x = hb.last_x
+        hb.prev_y = hb.last_y
+        hb.prev_ms = hb.last_ms
+        hb.last_ms = now
+    }
+    hb.last_x = x
+    hb.last_y = y
+    let dx = x - hb.start_x
+    let dy = y - hb.start_y
+    let up = -dy
+    let abs_dx = std.f32.abs(dx)
+    let lift: f32 = if up <= 0.0 { 0.0 } else {
+        HOME_BAR_MAX_LIFT * std.f32.min(1.0, (up / (up + 32.0)) * 1.35)
+    }
+    let sign: f32 = if dx < 0.0 { -1.0 } else { 1.0 }
+    let glide: f32 = if abs_dx <= 0.0 { 0.0 } else {
+        sign * HOME_BAR_MAX_GLIDE * std.f32.min(1.0, (abs_dx / (abs_dx + 48.0)) * 1.4)
+    }
+    hb.offset_y.pos = -lift
+    hb.offset_x.pos = glide
+    let horizontal = abs_dx > std.f32.abs(dy) * HOME_BAR_SWITCH_RATIO
+    if !hb.consumed && !horizontal && up > HOME_BAR_OVERVIEW_DIST && up > abs_dx * 1.1 {
+        let dhx = x - hb.hold_x
+        let dhy = y - hb.hold_y
+        if hb.hold_since_ms == 0 || dhx * dhx + dhy * dhy > 36.0 {
+            hb.hold_since_ms = now
+            hb.hold_x = x
+            hb.hold_y = y
+        }
+    } else {
+        hb.hold_since_ms = 0
+    }
+    true
+}
+
+pub fn home_bar_up(mut hb: HomeBarState, finger: Option<i32>, now: u64, reduce_motion: bool) -> HomeBarAction {
+    if !home_bar_matches_contact(hb, finger) { return .None }
+    let dx = hb.last_x - hb.start_x
+    let dy = hb.last_y - hb.start_y
+    let abs_dx = std.f32.abs(dx)
+    let abs_dy = std.f32.abs(dy)
+    let up = -dy
+    let dt_step: f32 = if hb.last_ms > hb.prev_ms { (hb.last_ms - hb.prev_ms).to_f32() } else { 0.0 }
+    let inst_up_vel: f32 = if dt_step > 0.0 { (hb.prev_y - hb.last_y) / dt_step } else { 0.0 }
+    let dt_total: f32 = if hb.last_ms > hb.start_ms { (hb.last_ms - hb.start_ms).to_f32() } else { 0.0 }
+    let avg_up_vel: f32 = if dt_total > 0.0 { up / dt_total } else { 0.0 }
+    let fresh = now >= hb.last_ms && now - hb.last_ms <= 100
+    let up_vel: f32 = if fresh { std.f32.max(inst_up_vel, avg_up_vel) } else { 0.0 }
+    let was_consumed = hb.consumed
+    let held_ms: u64 = if hb.hold_since_ms != 0 && now >= hb.hold_since_ms { now - hb.hold_since_ms } else { 0 }
+
+    hb.dragging = false
+    hb.consumed = false
+    hb.hold_since_ms = 0
+    hb.active_finger = .None
+    hb.pointer_active = false
+    hb.fade_at = now + HOME_BAR_HOLD_MS
+    hb.last_frame_ms = now
+    hb.offset_x = spring_start_motion(SPRING_SNAPPY, hb.offset_x.pos, 0.0, 0.0, reduce_motion)
+    hb.offset_y = spring_start_motion(SPRING_SNAPPY, hb.offset_y.pos, 0.0, 0.0, reduce_motion)
+
+    if was_consumed { return .None }
+    if abs_dx > HOME_BAR_SWITCH_DIST && abs_dx > abs_dy * HOME_BAR_SWITCH_RATIO {
+        return if dx > 0.0 { .SwitchPrev } else { .SwitchNext }
+    }
+    if up > abs_dx * 1.1 {
+        let fast_flick = fresh && up >= HOME_BAR_HOME_FLICK_DIST && inst_up_vel >= -0.05 && up_vel >= HOME_BAR_HOME_FLICK_VEL
+        let paused = held_ms >= HOME_BAR_OVERVIEW_HOLD_MS && (!fresh || inst_up_vel < HOME_BAR_OVERVIEW_MAX_VEL)
+        if paused && up > HOME_BAR_OVERVIEW_DIST {
+            return .Overview
+        }
+        if fast_flick || up > HOME_BAR_HOME_DIST {
+            return .GoHome
+        }
+        if up > HOME_BAR_OVERVIEW_DIST && (!fresh || inst_up_vel < HOME_BAR_OVERVIEW_MAX_VEL) {
+            return .Overview
+        }
+    }
+    .Wake
+}
+
+pub fn home_bar_cancel(mut hb: HomeBarState, touch: bool, now: u64, reduce_motion: bool) -> bool {
+    if !hb.dragging || (hb.active_finger.is_some() != touch) { return false }
+    hb.dragging = false
+    hb.consumed = false
+    hb.hold_since_ms = 0
+    hb.active_finger = .None
+    hb.pointer_active = false
+    hb.fade_at = now + HOME_BAR_HOLD_MS
+    hb.last_frame_ms = now
+    hb.offset_x = spring_start_motion(SPRING_SNAPPY, hb.offset_x.pos, 0.0, 0.0, reduce_motion)
+    hb.offset_y = spring_start_motion(SPRING_SNAPPY, hb.offset_y.pos, 0.0, 0.0, reduce_motion)
+    true
+}
+
+pub fn home_bar_anim_step(mut hb: HomeBarState, now: u64) -> bool {
+    let dirty = false
+    if hb.alpha_track.active {
+        let _ = ease_tick(mut hb.alpha_track, now)
+        hb.alpha = hb.alpha_track.value
+        dirty = true
+    }
+    if !hb.dragging && (hb.offset_x.active || hb.offset_y.active) {
+        let elapsed: u64 = if hb.last_frame_ms == 0 || now <= hb.last_frame_ms { 16 }
+            else { std.num.min(now - hb.last_frame_ms, 100u64) }
+        hb.last_frame_ms = now
+        let dt = elapsed.to_f32() / 1000.0
+        let _ = spring_tick(mut hb.offset_x, dt)
+        let _ = spring_tick(mut hb.offset_y, dt)
+        dirty = true
+    }
+    dirty
+}
+
+pub fn home_bar_tick_state(mut hb: HomeBarState, now: u64, reduce_motion: bool) -> (bool, HomeBarAction) {
+    let action: HomeBarAction = .None
+    let dirty = false
+    if hb.dragging && !hb.consumed && hb.hold_since_ms != 0
+        && now >= hb.hold_since_ms + HOME_BAR_OVERVIEW_HOLD_MS {
+        let up = hb.start_y - hb.last_y
+        let abs_dx = std.f32.abs(hb.last_x - hb.start_x)
+        if up > HOME_BAR_OVERVIEW_DIST && up > abs_dx * 1.1 {
+            hb.consumed = true
+            hb.hold_since_ms = 0
+            action = .Overview
+            dirty = true
+        }
+    }
+    if !hb.dragging && hb.fade_at != 0 && now >= hb.fade_at {
+        hb.fade_at = 0
+        hb.alpha_track = ease_start_motion(hb.alpha, 0.0, now, HOME_BAR_FADE_OUT_MS, .OutCubic, reduce_motion)
+        hb.alpha = hb.alpha_track.value
+        dirty = true
+    }
+    if home_bar_anim_step(mut hb, now) { dirty = true }
+    (dirty, action)
+}
+
+pub fn home_bar_deadline_state(hb: HomeBarState, now: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    if hb.dragging && !hb.consumed && hb.hold_since_ms != 0 {
+        let at = hb.hold_since_ms + HOME_BAR_OVERVIEW_HOLD_MS
+        best = .Some(at)
+    }
+    if !hb.dragging && hb.fade_at != 0 {
+        best = match best { .Some(cur) => .Some(std.num.min(cur, hb.fade_at)), .None => .Some(hb.fade_at) }
+    }
+    if hb.alpha_track.active {
+        let end = hb.alpha_track.start_ms + hb.alpha_track.duration_ms
+        let step = std.num.min(now + 16, end)
+        best = match best { .Some(cur) => .Some(std.num.min(cur, step)), .None => .Some(step) }
+    }
+    if !hb.dragging && (hb.offset_x.active || hb.offset_y.active) {
+        let step = now + 16
+        best = match best { .Some(cur) => .Some(std.num.min(cur, step)), .None => .Some(step) }
+    }
+    best
+}
+
+pub fn ui_home_bar_draw(mut p: Painter, m: Model) {
+    let a = std.num.clamp(m.home_bar.alpha, 0.0, 1.0)
+    if a <= 0.002 { return }
+    let body = home_bar_pill_rect(p.w, p.h, m.home.w, m.home.h, m.home_bar)
+    let halo = rect_inset(body, -HOME_BAR_HALO_WIDTH)
+    let light = m.theme.palette.mode == .Light
+    let body_rgb: u32 = if light { 0x14161b } else { 0xffffff }
+    let base_body_a: f32 = if m.home_bar.dragging {
+        if light { 0.88 } else { 0.94 }
+    } else {
+        if light { 0.78 } else { 0.86 }
+    }
+    let body_alpha: f32 = base_body_a * a
+    let halo_rgb: u32 = if light { 0xffffff } else { 0x000000 }
+    let base_halo_a: f32 = if light { 0.44 } else { 0.28 }
+    let halo_alpha: f32 = base_halo_a * a
+    painter_rect_rgba(mut p, halo, HOME_BAR_PILL_RADIUS + HOME_BAR_HALO_WIDTH, halo_rgb, halo_alpha)
+    painter_rect_rgba(mut p, body, HOME_BAR_PILL_RADIUS, body_rgb, body_alpha)
+}

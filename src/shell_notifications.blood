@@ -341,6 +341,7 @@ priv fn overlay_sync(mut s: Shell, now: u64) needs { WlSys, GlSys, OsSys, std.sy
     overlay_host(mut s,.Toast,s.model.notes.toast != 0)
     overlay_host(mut s,.Osd,s.model.display_osd.visible)
     overlay_host(mut s,.Flash,s.model.flash.active)
+    home_bar_sync_host(mut s)
 }
 
 priv fn control_route(mut s: Shell, module: str, mode: IpcMode, power_menu: bool = false) needs { std.sys.Fs, OsSys, WlSys, GlSys } {
@@ -378,7 +379,11 @@ priv fn notification_command(mut s: Shell, method: str, arg: str, key: str) -> s
             let on = match std.text.lower(arg) {
                 "on" | "true" | "1" => true, "off" | "false" | "0" => false, _ => return "invalid",
             }
-            if method == "setStack" { s.model.notes.stack = on }
+            if method == "setStack" {
+                s.model.notes.stack = on
+                s.model.settings.revision += 1
+                shell_dirty(mut s,.Settings)
+            }
             else if s.model.dnd != on { shell_dnd(mut s) }
             return hw_switch(on)
         },

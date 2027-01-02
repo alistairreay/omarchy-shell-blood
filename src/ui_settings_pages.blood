@@ -76,6 +76,61 @@ priv fn settings_time(mut p: Painter,m: Model,mut hits: Vec<Hit>,pane: Rect) nee
     }
 }
 
+priv fn settings_footnote(mut p: Painter,t: Theme,r: Rect,text: str) needs { GlSys } {
+    let g = ground_panel(.Settings,t)
+    ui_clipped(mut p,rect(r.x+16.0,r.y,r.w-32.0,20.0),text,t.font.caption,g.subtext(t))
+}
+
+priv fn settings_notifications(mut p: Painter,m: Model,mut hits: Vec<Hit>,pane: Rect) needs { GlSys } {
+    let b = settings_body(m,pane)
+    let t: view Theme = m.theme
+    settings_section(mut p,m,b,"Banners")
+    b.y += 34.0
+    let group = rect(b.x,b.y,b.w,112.0)
+    let g = settings_group_bg(mut p,t,group)
+    settings_lp_group_row(mut p,m,mut hits,pane,rect(b.x,b.y,b.w,56.0),g,
+        "Stack Notifications","Keep earlier banners on screen when a new one arrives",.SettingsToggleStack,m.notes.stack,false)
+    settings_lp_group_row(mut p,m,mut hits,pane,rect(b.x,b.y+56.0,b.w,56.0),g,
+        "Focus (Do Not Disturb)","Silences banners and the charging chime",.Dnd,m.dnd,true)
+    b.y += 120.0
+    settings_footnote(mut p,t,b,"Critical alerts and sign-in codes still appear during Focus.")
+}
+
+priv fn settings_lock(mut p: Painter,m: Model,mut hits: Vec<Hit>,pane: Rect) needs { GlSys } {
+    let b = settings_body(m,pane)
+    let t: view Theme = m.theme
+    let a: view SettingsState = m.settings
+    settings_toggle(mut p,m,mut hits,b,"Require PIN on Wake",.SettingsToggleRequirePin,m.require_pin)
+    b.y += 54.0
+    settings_action(mut p,m,mut hits,b,.SettingsChangePin,"Change PIN…")
+    b.y += 50.0
+    // The lock screen accepts exactly six digits, checked against the account password.
+    settings_footnote(mut p,t,b,"Your PIN is your six-digit account password.")
+    b.y += 28.0
+    settings_idle(mut p,m,mut hits,b,true)
+    b.y += 68.0
+    settings_action(mut p,m,mut hits,b,.Lock,"Lock Now",true)
+    b.y += 56.0
+    if a.sshd_known && !a.sshd_installed { return }
+    settings_section(mut p,m,b,"Remote Access")
+    b.y += 34.0
+    let row = rect(b.x,b.y,b.w,56.0)
+    let g = settings_group_bg(mut p,t,row)
+    let ready = a.sshd_known && !a.sshd_busy
+    let status = if a.sshd_busy { "Waiting for authorization…" }
+        else if !a.sshd_checked { "Checking…" }
+        else if !a.sshd_known { "Unavailable" }
+        else if !a.sshd_error.is_empty() { a.sshd_error.clone() }
+        else if a.sshd_on { "Devices on your network can sign in with SSH" }
+        else { "Off" }
+    if ready {
+        settings_lp_group_row(mut p,m,mut hits,pane,row,g,"Remote Login (SSH)",status,.SettingsToggleSshd,a.sshd_on,false)
+    } else {
+        ui_clipped(mut p,rect(row.x+16.0,row.y+7.0,row.w-82.0,23.0),"Remote Login (SSH)",t.font.body,g.subtext(t))
+        ui_clipped(mut p,rect(row.x+16.0,row.y+30.0,row.w-82.0,20.0),status,t.font.caption,g.subtext(t))
+    }
+}
+
 priv fn settings_gauge(mut p: Painter,t: Theme,b: Rect,label: str,value: str,n: u64,total: u64,free: bool) needs { GlSys } {
     let g = settings_frame(mut p,t,b,false)
     let f = if total > 0 { n.to_f32()/total.to_f32() } else { 0.0f32 }
@@ -98,7 +153,7 @@ priv fn settings_about(mut p: Painter,m: Model,body: Rect) needs { GlSys } {
     let t: view Theme = m.theme
     let a: view SettingsState = m.settings
     let b = body
-    let g = settings_frame(mut p,t,rect(b.x,b.y,b.w,202.0),false)
+    let g = settings_frame(mut p,t,rect(b.x,b.y,b.w,40.0*a.facts.len().to_f32()+2.0),false)
     for fact in a.facts {
         ui_caption(mut p,rect(b.x+14.0,b.y,75.0,40.0),fact.0,t.font.body,g.subtext(t))
         today_right(mut p,rect(b.x+90.0,b.y,b.w-104.0,40.0),fact.1,t.font.body,g.text)
@@ -115,22 +170,46 @@ priv fn settings_about(mut p: Painter,m: Model,body: Rect) needs { GlSys } {
     settings_gauge(mut p,t,b,"NAND Storage (/)","${gib_label(a.total-a.avail)} / ${gib_label(a.total)} GiB · ${gib_label(a.avail)} free",a.total-a.avail,a.total,false)
 }
 
+priv fn settings_fonts(mut p: Painter,m: Model,mut hits: Vec<Hit>,pane: Rect) needs { GlSys } {
+    let t: view Theme = m.theme
+    let a: view SettingsState = m.settings
+    let b = settings_body(m,pane)
+    if a.fonts.is_empty() {
+        let g = settings_group_bg(mut p,t,b)
+        let label = if a.font_busy { "Loading fonts…" } else { "No monospace fonts found" }
+        ui_type(mut p,t,rect_inset(b,8.0),label,.Body,g.subtext(t),true)
+        return
+    }
+    if a.font_error {
+        let g = ground_panel(.Settings,t)
+        ui_type(mut p,t,b,"Couldn’t apply font. Try again.",.Body,g.hue(t,t.palette.red))
+        b.y += 46.0
+    }
+    let g = settings_group_bg(mut p,t,rect(b.x,b.y,b.w,46.0*a.fonts.len().to_f32()))
+    for i in 0..a.fonts.len() {
+        let row = rect(b.x,b.y+i.to_f32()*46.0,b.w,46.0)
+        if row.y >= pane.y+pane.h { break }
+        if !intersects(row,pane) { continue }
+        if i > 0 { settings_group_divider(mut p,g,row.x,row.y,row.w) }
+        let active = a.fonts[i] == a.current_font
+        ui_type(mut p,t,rect(row.x+16.0,row.y,row.w-56.0,row.h),a.fonts[i],.Body,if active { g.subtext(t) } else { g.text })
+        if active { icon_check(mut p,row.x+row.w-20.0,row.y+23.0,g.hue(t,t.palette.accent)) }
+        if !a.font_busy { ui_hit(mut hits,row,.SettingsFont(i)) }
+    }
+}
+
 priv fn settings_content(mut p: Painter,m: Model,mut hits: Vec<Hit>,pane: Rect) needs { GlSys } {
     let b = settings_body(m,pane)
     match m.settings.page {
         .Theme | .Background => settings_gallery(mut p,m,mut hits,pane),
+        .Font => settings_fonts(mut p,m,mut hits,pane),
         .Appearance => settings_appearance(mut p,m,mut hits,pane),
         .Display => settings_display(mut p,m,mut hits,b),
         .Power => settings_power(mut p,m,mut hits,pane),
         .Wifi | .Bluetooth => settings_radios(mut p,m,mut hits,pane,m.settings.page == .Wifi),
         .Sound => settings_sound(mut p,m,mut hits,pane),
-        .Lock => {
-            settings_toggle(mut p,m,mut hits,b,"Require PIN on Wake",.SettingsToggleRequirePin,m.require_pin)
-            b.y += 54.0
-            settings_idle(mut p,m,mut hits,b,true)
-            b.y += 68.0
-            settings_action(mut p,m,mut hits,b,.Lock,"Lock Now",true)
-        },
+        .Notifications => settings_notifications(mut p,m,mut hits,pane),
+        .Lock => settings_lock(mut p,m,mut hits,pane),
         .DateTime => settings_time(mut p,m,mut hits,pane),
         .Shortcuts => {
             settings_section(mut p,m,b,"Touch Gestures")

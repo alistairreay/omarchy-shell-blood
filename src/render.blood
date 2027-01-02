@@ -598,14 +598,31 @@ pub fn painter_shadow_alpha(mut p: Painter, r: Rect, radius: f32, sigma: f32, sh
     painter_rounded(mut p, rect_inset(box,-spread), radius * scale, 0.0, std.f32.max(spread, 1.0), ink(shadow_rgb,opacity), ink(0, 0.0))
 }
 
+priv fn pixel_snap(value: f32, scale: f32) -> f32 {
+    std.f32.round(value * scale) / scale
+}
+
 pub fn painter_line(
     mut p: Painter, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, rgb: u32,
 ) {
     let s = p.scale
     let dx = x1 - x0
     let dy = y1 - y0
+    if width <= 0.0 { return }
+    if dx == 0.0 || dy == 0.0 {
+        // Snap the leading edge, so odd pixel widths straddle a pixel centre.
+        let thick = std.f32.max(1.0, std.f32.round(width * s))
+        let x = std.f32.round(std.f32.min(x0,x1) * s - if dx == 0.0 { thick * 0.5 } else { 0.0 })
+        let y = std.f32.round(std.f32.min(y0,y1) * s - if dy == 0.0 { thick * 0.5 } else { 0.0 })
+        let right = if dx == 0.0 { x + thick } else { std.f32.round(std.f32.max(x0,x1) * s) }
+        let bottom = if dy == 0.0 { y + thick } else { std.f32.round(std.f32.max(y0,y1) * s) }
+        if right > x && bottom > y && (dx != 0.0 || dy != 0.0) {
+            painter_opaque_quad(mut p,x,y,right,y,right,bottom,x,bottom,ink(rgb,p.opacity),true)
+        }
+        return
+    }
     let len = std.f32.sqrt(dx * dx + dy * dy)
-    if len <= 0.0 || width <= 0.0 { return }
+    if len <= 0.0 { return }
     let half = 0.5 * width * s / len
     let nx = -dy * half
     let ny = dx * half
@@ -666,7 +683,7 @@ priv fn painter_fit_face(mut p: Painter, max_w: f32, text: str, size: f32, bold:
 }
 
 priv fn painter_draw_text(
-    mut p: Painter, r: Rect, text: str, size: f32, rgb: u32, center: bool, bold_left: bool = false,
+    mut p: Painter, r: Rect, text: str, size: f32, rgb: u32, center: bool, bold: bool = false,
 ) needs { GlSys } {
     if text.is_empty() || size <= 0.0 { return }
     let bounds = rect_pixels(r, p.scale)
@@ -676,9 +693,7 @@ priv fn painter_draw_text(
     let y1 = std.f32.min(bounds.y + bounds.h, p.h * p.scale)
     if x0 >= x1 || y0 >= y1 { return }
 
-    let bold = center || bold_left
-    // Centered UI text uses the heavier face. Allocate a new string only
-    // when the first pass finds an overflow.
+    // Allocate a new string only when the first pass finds an overflow.
     let px = std.f32.max(std.f32.round(size * p.scale), 1.0).to_u32()
     let (width, height) = text_measure_to(mut p.text, text, px, bold, bounds.w)
     let fitted = ""
@@ -734,7 +749,11 @@ pub fn painter_label(mut p: Painter, r: Rect, text: str, size: f32, rgb: u32) ne
 }
 
 pub fn painter_center(mut p: Painter, r: Rect, text: str, size: f32, rgb: u32) needs { GlSys } {
-    painter_draw_text(mut p, r, text, size, rgb, true)
+    painter_draw_text(mut p, r, text, size, rgb, true, true)
+}
+
+pub fn painter_center_regular(mut p: Painter, r: Rect, text: str, size: f32, rgb: u32) needs { GlSys } {
+    painter_draw_text(mut p, r, text, size, rgb, true, false)
 }
 
 pub struct SurfaceRenderer {

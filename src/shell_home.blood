@@ -105,6 +105,9 @@ priv fn shell_search(mut s: Shell, mode: IpcMode) needs { std.sys.Fs, OsSys, WlS
         return
     }
     close_all_panels(mut s)
+    if s.model.osk.visible && s.model.osk.owner is .App(_) {
+        osk_suspend_for_app_leave(mut s, true)
+    }
     home_cancel_input(mut s.model.home, mut s.model.today)
     s.model.home.menu = .None
     s.model.home.home_menu = .None
@@ -114,17 +117,45 @@ priv fn shell_search(mut s: Shell, mode: IpcMode) needs { std.sys.Fs, OsSys, WlS
 
 priv fn shell_home_reset(mut s: Shell) needs { std.sys.Fs, OsSys, WlSys, GlSys } {
     shell_home_close(mut s)
+    osk_dismiss_for_navigation(mut s)
     home_resume(mut s)
     home_return(mut s.model.home)
 }
 
 priv fn shell_home_effect(mut s: Shell, effect: HomeEffect) needs { std.sys.Fs, WlSys, GlSys, OsSys } {
     if effect == .None || s.locked { return }
-    if effect == .GoHome { shell_home_reset(mut s) }
+    if effect == .GoHome {
+        shell_home_reset(mut s)
+    } else {
+        osk_dismiss_for_navigation(mut s)
+        if effect == .LabwcOverview { s.last_focused_toplevel = 0 }
+    }
     if !s.opts.self_test {
         let arg = if effect == .LabwcOverview { "--overview" } else { "--home" }
-        shell_spawn(mut s, move ["labwc", move arg])
+        let live = labwc_pid_live(s.labwc_pid, labwc_pid_comm(s.labwc_pid))
+        shell_spawn(mut s, labwc_nav_argv(arg, live))
     }
+}
+
+priv fn labwc_pid_comm(pid: str) -> Option<str> needs { std.sys.Fs } {
+    let n = std.num.parse_u64(pid) ?? return .None
+    if n < 2 { return .None }
+    try std.sys.Fs.read_text("/proc/$n/comm")
+}
+
+// `labwc --home` and `labwc --overview` signal the compositor named by LABWC_PID.
+// The inherited value is unset outside a labwc session and stale after a
+// compositor restart, so it must name a live process whose comm is labwc.
+priv fn labwc_pid_live(pid: str, comm: Option<str>) -> bool {
+    let n = std.num.parse_u64(pid) ?? return false
+    n >= 2 && "$n" == pid && (comm ?? "") == "labwc\n"
+}
+
+// A live LABWC_PID keeps the direct exec. Otherwise resolve the newest labwc of
+// this user at spawn time, when the restarted compositor is already running.
+priv fn labwc_nav_argv(arg: str, live: bool) -> Vec<str> {
+    if live { return ["labwc", arg.clone()] }
+    ["sh", "-c", "LABWC_PID=$$(pgrep -nxu \"$$(id -u)\" labwc) && export LABWC_PID && exec labwc \"$$1\"", "--", arg.clone()]
 }
 
 priv fn shell_home_press(mut s: Shell, overview: str, stamp: u64)
@@ -134,6 +165,9 @@ priv fn shell_home_press(mut s: Shell, overview: str, stamp: u64)
     let dismissed = shell_panel(s).is_some() || home_keyboard(s.model.home)
     close_all_panels(mut s)
     shell_home_close(mut s)
+    if s.model.osk.visible && s.model.osk.owner is .App(_) {
+        osk_suspend_for_app_leave(mut s, true)
+    }
     let now = OsSys.monotonic_ms()
     shell_cancel_launch(mut s, now)
     let effect = home_press(mut s.home_press, now, stamp, false, dismissed, overview == "1" || s.overview.overview_open)
@@ -299,6 +333,7 @@ priv fn shell_empty_trash(mut s: Shell) needs { std.sys.Env, std.sys.Fs, OsSys, 
 priv fn shell_set_dock_size(mut s: Shell, size: DockSize) needs { std.sys.Env, std.sys.Fs, OsSys, WlSys, GlSys } {
     s.model.home.dock_size = size
     let _ = persist_dock_size(size)
+    shell_sync_icon_px(mut s)
     if s.model.home.home_menu == .DockPrefs { shell_home_close(mut s) }
     shell_dirty(mut s, .Home)
     shell_dirty(mut s, .Settings)
@@ -410,11 +445,20 @@ priv fn shell_dock_click(mut s: Shell, index: u64) needs { std.sys.Fs, OsSys, Wl
         close_all_panels(mut s)
         shell_home_close(mut s)
         if is_min {
+            if s.model.osk.visible && s.model.osk.owner is .App(oh) && oh != handle {
+                osk_suspend_for_app_leave(mut s, true)
+            }
             WlSys.toplevel_set_minimized(c_u64(handle), 0)
             if s.seat != 0 { WlSys.toplevel_activate(c_u64(handle), c_u64(s.seat)) }
         } else if is_active {
+            if s.model.osk.visible && s.model.osk.owner is .App(_) {
+                osk_suspend_for_app_leave(mut s, true)
+            }
             WlSys.toplevel_set_minimized(c_u64(handle), 1)
         } else {
+            if s.model.osk.visible && s.model.osk.owner is .App(oh) && oh != handle {
+                osk_suspend_for_app_leave(mut s, true)
+            }
             if s.seat != 0 { WlSys.toplevel_activate(c_u64(handle), c_u64(s.seat)) }
         }
         shell_dirty(mut s, .Home)
@@ -443,9 +487,16 @@ priv fn shell_launch(mut s: Shell, index: u64, action: Option<u64>) needs { std.
     }
     close_all_panels(mut s)
     shell_home_close(mut s)
+    if s.model.osk.visible && s.model.osk.owner is .App(_) {
+        osk_suspend_for_app_leave(mut s, true)
+    }
     if action.is_none() && toplevel_find_for_app(s.toplevels, app) is .Some(handle) {
         WlSys.toplevel_set_minimized(c_u64(handle), 0)
         if s.seat != 0 { WlSys.toplevel_activate(c_u64(handle), c_u64(s.seat)) }
+        return
+    }
+    if action.is_none() && std.text.eq_ignore_ascii_case(app.id, "org.omarchy.settings") && shell_has(s, .Settings) {
+        let _ = settings_activate_existing(s)
         return
     }
     s.model.launch = launch_start(s.toplevels, app, index, origin, OsSys.monotonic_ms())
@@ -475,6 +526,7 @@ priv fn shell_launch_update(mut s: Shell, worker: HwWorker, now: u64) needs { Os
         if now >= at + launch_dismiss_duration(s.model.launch) {
             if s.model.launch.card { remove_kind(mut s, .LaunchCard) }
             s.model.launch = LaunchState {}
+            if toplevel_focused_visible_handle(s.toplevels) != 0 { home_bar_wake(mut s, now) }
             shell_dirty(mut s, .Home)
         }
         return
@@ -542,6 +594,12 @@ priv fn shell_dirty_icons(mut s: Shell) {
     }
 }
 
+// Re-rasterize at the Dock's physical tile size. The current atlas stays on
+// screen while the new generation decodes into staging.
+priv fn shell_sync_icon_px(mut s: Shell) {
+    if icon_set_px(mut s.model.icons, icon_target_px(s.model.home.dock_size)) { shell_invalidate_icons(mut s) }
+}
+
 priv fn shell_invalidate_icons(mut s: Shell) {
     if s.model.catalog.apps.is_empty() {
         icon_invalidate(mut s.model.icons)
@@ -605,7 +663,7 @@ priv fn shell_queue_icons(mut s: Shell, jobs: std.sync.Channel<IconJob>) {
             requests.push((app.id.clone(), app.icon.clone()))
         }
         let expected = std.num.min(requests.len(), ICON_CAPACITY)
-        let job = IconJob { generation: s.model.icons.generation, requests: move requests }
+        let job = IconJob { generation: s.model.icons.generation, requests: move requests, px: s.model.icons.px }
         s.model.icons.page = app_page
         s.model.icons.staging_expected = if s.model.icons.staging { expected } else { 0 }
         s.model.icons.queued = jobs.try_send(move job).is_ok()
