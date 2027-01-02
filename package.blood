@@ -1,6 +1,6 @@
 Package {
     name: "omarchy_shell"
-    version: "0.2.0"
+    version: "0.2.1"
     entry: "omarchy_shell.main"
     ffi: Ffi {
         symbols: ["omarchy_*"]

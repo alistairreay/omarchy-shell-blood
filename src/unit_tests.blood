@@ -1090,3 +1090,8 @@ test "Wave 14.2: decoupled OSK themes, Super key, 5-row Terminal, CapsLock isola
     let ok = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, OsSys, ImgSys, GlSys, WlSys } { check_wave14_2_osk_and_menu() }
     assert ok
 }
+
+test "Stay Awake idle-only inhibitor and 30s respawn backoff" {
+    let ok = provide { OsSys } { check_inhibit_idle_and_backoff() }
+    assert ok
+}

@@ -4,7 +4,7 @@
 #
 # The Blood compiler is fetched for the build only; nothing of it is installed.
 pkgname=omarchy-shell-blood
-pkgver=0.2.0
+pkgver=0.2.1
 pkgrel=1
 pkgdesc='Native Blood OpenGL ES 2.0 and Wayland shell for Omarchy A'
 arch=('x86_64' 'aarch64')
